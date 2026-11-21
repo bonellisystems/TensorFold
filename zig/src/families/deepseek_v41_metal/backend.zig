@@ -18,12 +18,12 @@ pub const Options = struct { capacity: usize, chunk: usize = 1024, shared_chunk:
 /// The widest window: the pending row and the head's five drafts.
 pub const window_rows = 1 + c.draft_block;
 /// Streams a shared forward takes at most.
-pub const max_streams = 16;
+pub const max_streams = 32;
 /// Shared forwards timed at load: streams and their total rows, split evenly over the streams.
 /// Prompts of at most this many tokens go several in one pass when they arrive together (TF_DS_NO_BATCH_PROMPTS: off).
 const many_rows = 1024;
 var batch_prompts = true;
-const shared_runs = [_][2]usize{ .{ 4, 8 }, .{ 4, 12 }, .{ 4, 16 }, .{ 4, 24 }, .{ 8, 32 }, .{ 8, 48 }, .{ 16, 64 }, .{ 16, 96 } };
+const shared_runs = [_][2]usize{ .{ 4, 8 }, .{ 4, 12 }, .{ 4, 16 }, .{ 4, 24 }, .{ 8, 32 }, .{ 8, 48 }, .{ 16, 64 }, .{ 16, 96 }, .{ 32, 128 }, .{ 32, 192 } };
 
 pub const Metal = struct {
     gpa: std.mem.Allocator,
@@ -169,7 +169,7 @@ pub const Metal = struct {
             const n = run[0];
             const each = run[1] / n;
             var segs: [max_streams]fwd.Seg = undefined;
-            for (segs[0..n], caches[0..n], 0..) |*g, cc, k| g.* = .{ .cache = cc, .tokens = ids[k * 13 ..][0..each], .r0 = k * each }; // each stream its own tokens (its own experts)
+            for (segs[0..n], caches[0..n], 0..) |*g, cc, k| g.* = .{ .cache = cc, .tokens = ids[(k * 7) % 240 ..][0..each], .r0 = k * each }; // each stream its own tokens (its own experts)
             best = std.math.floatMax(f64);
             for (0..3) |_| {
                 const t0 = now();
@@ -183,7 +183,7 @@ pub const Metal = struct {
             var outs: [max_streams][c.draft_block]u32 = undefined;
             var dr: [max_streams]fwd.DraftSeg = undefined;
             for (&dr, caches, &outs) |*d, cc, *o| d.* = .{ .cache = cc, .token = ids[0], .at = base - 1, .out = o };
-            for ([_]usize{ 4, 8, max_streams }) |n| {
+            for ([_]usize{ 4, 8, 16, max_streams }) |n| {
                 best = std.math.floatMax(f64);
                 for (0..3) |_| {
                     const t0 = now();
@@ -200,7 +200,7 @@ pub const Metal = struct {
                 const n = run[0];
                 const each = run[1] / n;
                 var segs: [max_streams]fwd.Seg = undefined;
-                for (segs[0..n], caches[0..n], 0..) |*g, cc, k| g.* = .{ .cache = cc, .tokens = ids[k * 13 ..][0..each], .r0 = k * each }; // each stream its own tokens (its own experts)
+                for (segs[0..n], caches[0..n], 0..) |*g, cc, k| g.* = .{ .cache = cc, .tokens = ids[(k * 7) % 240 ..][0..each], .r0 = k * each }; // each stream its own tokens (its own experts)
                 var sections: [fwd.sections.len]f64 = @splat(0);
                 fwd.profile = &sections;
                 const reps = 3;
