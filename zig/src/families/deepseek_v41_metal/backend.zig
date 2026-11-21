@@ -79,7 +79,7 @@ pub const Metal = struct {
         errdefer out.scratch.deinit();
         if (std.c.getenv("TF_DS_GROUP")) |v| {
             fwd.group_experts = true;
-            fwd.group_single = std.mem.eql(u8, std.mem.span(v), "2");
+            fwd.group_single = if (std.mem.eql(u8, std.mem.span(v), "2")) 1 else if (std.mem.eql(u8, std.mem.span(v), "3")) 2 else 0;
         }
         if (std.c.getenv("TF_DS_NO_BATCH_PROMPTS") != null) batch_prompts = false;
         if (std.c.getenv("TF_DS_ENGRAM_RESIDENT") != null) model.engram.makeResident();

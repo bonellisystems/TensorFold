@@ -84,7 +84,7 @@ pub var index_nax = true;
 pub var route_stats: ?*[3]u64 = null;
 /// A window's routed slots grouped by expert, so slots that share one read its weights once (TF_DS_GROUP turns it on: measured slower, the row kernels being compute-bound).
 pub var group_experts = false;
-pub var group_single = false;
+pub var group_single: i32 = 0; // 1: every slot alone (a check); 2: pairs and singles only
 /// Rows under which a wide shared round's shared expert stays on the row kernels, beside the routed experts.
 pub var side_rows: usize = 512;
 /// A check (TF_DS_DUMMY): this many extra trivial dispatches, each behind its own barrier, a layer: what a stage costs.
@@ -99,6 +99,8 @@ pub var wide_rows: usize = 24;
 /// The streams from which a shared forward goes wide: fewer read too few rows a round to pay for a round's experts,
 /// which on real text are most of a layer's (measured: the row kernels win under about ten streams).
 pub var wide_streams: usize = 12;
+/// Draft rows (five a stream) from which a wide engine's draft round takes the tensor units.
+pub var wide_draft_rows: usize = 40;
 
 /// The chunk after this call's, its engram rows gathered on the host while this one runs on the GPU (`runChunk`).
 pub const Next = struct { tokens: []const u32, vis: ?*const Vis = null };
@@ -113,6 +115,7 @@ pub const Enc = struct {
     r0: usize = 0, // a stream's view: its first scratch row, where its row-indexed buffers bind
     units: bool = false, // a lone stream's prompt chunk: the tensor units (shared forwards keep the row kernels)
     segs: []const Seg = &.{}, // the streams of the forward, in scratch row order
+    prompts: bool = false, // several streams' prompts in one pass: every row as its stream's lone chunk takes it
     comp_off: usize = 0, // a draft stream's view: where its own keys start in the compressed keys `attend` reads
 
     /// The view of one stream's rows: its position, its scratch rows.
@@ -610,7 +613,7 @@ fn runSegs(m: *Model, s: *st.Scratch, segs: []const Seg, head: Head, dump: ?Dump
     var e = cb.compute(.concurrent);
     pending_expand = false;
     pending_topk = 0;
-    const x: Enc = .{ .ep = &e, .cbp = &cb, .m = m, .s = s, .rows = rows, .base = segs[0].cache.len, .units = rows >= nax_rows and (segs.len == 1 or prompts or (wide and segs.len >= wide_streams and rows >= wide_rows)), .segs = segs };
+    const x: Enc = .{ .ep = &e, .cbp = &cb, .m = m, .s = s, .rows = rows, .base = segs[0].cache.len, .units = rows >= nax_rows and (segs.len == 1 or prompts or (wide and segs.len >= wide_streams and rows >= wide_rows)), .prompts = prompts, .segs = segs };
     x.pipe("ds_embed");
     x.buf(s.ids, 0, 0);
     x.tensor(w.embed, 1);

@@ -23,7 +23,7 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
     const slots = rows * topk;
     // decode-sized: the shared expert runs beside the routed path, on the row kernels (a wide shared round's too:
     // its rows are few for the tensor units, where the shared expert measured three times the time)
-    const side = !x.units or (x.segs.len > 1 and rows < fwd.side_rows);
+    const side = !x.units or (x.segs.len > 1 and !x.prompts and rows < fwd.side_rows);
     var xs = x; // the shared expert's view: never the tensor units
     xs.units = false;
     if (rows >= fwd.nax_rows) {
@@ -124,7 +124,7 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
         x.pipe("ds_group_units");
         x.buf(s.route_pick, 0, 0);
         x.buf(s.units, 0, 1);
-        x.args(GroupArgs{ .slots = @intCast(slots), .experts = @intCast(experts), .nx1 = @intCast(mo.w1.one.n / (row.columns * row.groups)), .nx2 = @intCast(mo.w2.one.n / (row.columns * row.groups)), .single = @intFromBool(fwd.group_single) }, 2);
+        x.args(GroupArgs{ .slots = @intCast(slots), .experts = @intCast(experts), .nx1 = @intCast(mo.w1.one.n / (row.columns * row.groups)), .nx2 = @intCast(mo.w2.one.n / (row.columns * row.groups)), .single = fwd.group_single }, 2);
         x.groups(.{ 1, 1, 1 }, .{ 1024, 1, 1 });
         x.grouped(mo.w1, slots, s.normed, s.units, s.gate, false);
         x.with();

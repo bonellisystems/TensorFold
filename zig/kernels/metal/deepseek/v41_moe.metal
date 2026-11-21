@@ -128,7 +128,7 @@ struct GroupArgs { int slots; int experts; int nx1; int nx2; int single; };
   atomic_store_explicit(&cnt[t], 0, memory_order_relaxed);
   atomic_store_explicit(&seen[t], 0, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (a.single) {  // a check: every slot its own unit (no shared reads), to time the listed kernels' own cost
+  if (a.single == 1) {  // a check: every slot its own unit (no shared reads), to time the listed kernels' own cost
     if (t == 0)
       for (int m = 0; m < 2; m++)
         for (int k = 0; k < 3; k++) {
@@ -150,6 +150,11 @@ struct GroupArgs { int slots; int experts; int nx1; int nx2; int single; };
     for (int e = 0; e < E; e++) {
       const int c = atomic_load_explicit(&cnt[e], memory_order_relaxed), r = c % 4;
       ua[e] = ushort(na); ub[e] = ushort(nb); uc[e] = ushort(nc);
+      if (a.single == 2) {  // pairs and singles only
+        nb += c / 2;
+        na += c % 2;
+        continue;
+      }
       nc += c / 4 + (r == 3 ? 1 : 0);
       nb += r == 2 ? 1 : 0;
       na += r == 1 ? 1 : 0;
@@ -170,6 +175,18 @@ struct GroupArgs { int slots; int experts; int nx1; int nx2; int single; };
     const int e = min(int(PICK[i]), E - 1);
     const int c = atomic_load_explicit(&cnt[e], memory_order_relaxed), full = c / 4, r = c % 4;
     const int k = atomic_fetch_add_explicit(&seen[e], 1, memory_order_relaxed);
+    if (a.single == 2) {
+      if (k < (c / 2) * 2) {
+        device uint* un = lb + size_t(int(ub[e]) + k / 2) * 3;
+        un[0] = uint(e);
+        un[1 + k % 2] = uint(i);
+      } else {
+        device uint* un = la + size_t(ua[e]) * 2;
+        un[0] = uint(e);
+        un[1] = uint(i);
+      }
+      continue;
+    }
     if (k < full * 4 || r == 3) {
       device uint* un = lc + size_t(int(uc[e]) + k / 4) * 6;
       un[0] = uint(e);

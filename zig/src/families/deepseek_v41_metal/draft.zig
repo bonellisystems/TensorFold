@@ -60,7 +60,8 @@ pub fn draftMany(m: *Model, ds: *st.Scratch, reqs: []const DraftSeg) !void {
     var e = cb.compute(.concurrent);
     fwd.pending_expand = false;
     fwd.pending_topk = 0;
-    const x: Enc = .{ .ep = &e, .cbp = &cb, .m = m, .s = ds, .rows = rows, .base = reqs[0].at + 1 };
+    // many streams' rounds in a wide engine: the stages' projections and experts on the tensor units
+    const x: Enc = .{ .ep = &e, .cbp = &cb, .m = m, .s = ds, .rows = rows, .base = reqs[0].at + 1, .units = fwd.wide and rows >= fwd.wide_draft_rows };
     x.pipe("ds_embed");
     x.buf(ds.ids, 0, 0);
     x.tensor(m.weights.embed, 1);

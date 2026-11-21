@@ -8,9 +8,10 @@ inline void am_codes(thread const Codes& c, threadgroup int8_t* out) {
   for (short i = 0; i < 2; i++) { // byte j of a word holds codes 4j..4j+3, two bits each from the low end
     const uint w = c.v[i];
     TF_UNROLL
-    for (short j = 0; j < 4; j++) {
+    for (short j = 0; j < 4; j++) { // a byte's four codes spread to four bytes in two steps
       const uint b = (w >> (8 * j)) & 0xffu;
-      o[4 * i + j] = (b & 3u) | (((b >> 2) & 3u) << 8) | (((b >> 4) & 3u) << 16) | ((b >> 6) << 24);
+      const uint x = (b | (b << 12)) & 0x000f000fu;
+      o[4 * i + j] = (x | (x << 6)) & 0x03030303u;
     }
   }
 #elif TF_BITS == 8
@@ -23,6 +24,16 @@ inline void am_codes(thread const Codes& c, threadgroup int8_t* out) {
     const uint lo = w & 0x0f0f0f0fu, hi = (w >> 4) & 0x0f0f0f0fu; // byte j: codes 2j (low nibble) and 2j + 1
     o[2 * i] = (lo & 0xffu) | ((hi & 0xffu) << 8) | (((lo >> 8) & 0xffu) << 16) | (((hi >> 8) & 0xffu) << 24);
     o[2 * i + 1] = ((lo >> 16) & 0xffu) | (((hi >> 16) & 0xffu) << 8) | ((lo >> 24) << 16) | ((hi >> 24) << 24);
+  }
+#elif TF_BITS == 3
+  TF_UNROLL
+  for (short i = 0; i < 8; i++) { // codes 4i..4i+3: twelve bits of the stream, spread to four bytes in two steps
+    const short at = 12 * i, word = at / 32, shift = at % 32;
+    uint t = c.v[word] >> shift;
+    if (shift > 20) t |= c.v[word + 1] << (32 - shift);
+    t &= 0xfffu;
+    const uint x = (t | (t << 10)) & 0x003f003fu;
+    o[i] = (x | (x << 5)) & 0x07070707u;
   }
 #else
   TF_UNROLL
