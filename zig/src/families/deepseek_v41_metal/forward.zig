@@ -85,6 +85,12 @@ pub var route_stats: ?*[3]u64 = null;
 /// A window's routed slots grouped by expert, so slots that share one read its weights once (TF_DS_GROUP turns it on: measured slower, the row kernels being compute-bound).
 pub var group_experts = false;
 pub var group_single = false;
+/// Rows under which a wide shared round's shared expert stays on the row kernels, beside the routed experts.
+pub var side_rows: usize = 512;
+/// A check (TF_DS_DUMMY): this many extra trivial dispatches, each behind its own barrier, a layer: what a stage costs.
+pub var dummy_stages: usize = 0;
+/// Barriers and dispatches a forward encodes, counted when `profile` or `timing` is set.
+pub var counts: [2]usize = .{ 0, 0 };
 /// Shared forwards of `nax_rows` rows or more take the tensor units, as a lone prompt chunk does (TF_DS_WIDE): their
 /// logits then differ from the row kernels' (the prompt path's arithmetic), so a stream no longer matches itself alone.
 pub var wide = false;
@@ -143,10 +149,12 @@ pub const Enc = struct {
 
     /// A concurrent encoder: each dispatch waits on all before it, unless `with` was called just before it.
     pub fn fence(self: Enc) void {
+        counts[1] += 1;
         if (joined) {
             joined = false;
             return;
         }
+        counts[0] += 1;
         self.ep.*.barrier();
     }
     /// A left-out dispatch (DS_SKIP) still takes a `with` meant for it, so the next one keeps its barrier.
@@ -631,6 +639,13 @@ fn runSegs(m: *Model, s: *st.Scratch, segs: []const Seg, head: Head, dump: ?Dump
             x.buf(s.mh, 0, 1);
             x.args([2]i32{ @intCast(t * c.hidden), @intCast(c.draft_targets.len * c.hidden) }, 2);
             x.threads(.{ c.hidden, rows, 1 }, .{ 256, 1, 1 });
+        };
+        if (i < c.draft_targets[0]) for (0..dummy_stages) |_| {
+            x.pipe("ds_stream_mean");
+            x.buf(s.x, 0, 0);
+            x.buf(s.mh, 0, 1);
+            x.args([2]i32{ 0, @intCast(c.draft_targets.len * c.hidden) }, 2);
+            x.threads(.{ c.hidden, 1, 1 }, .{ 256, 1, 1 });
         };
         try layer.block(x, i, l);
         if (dump) |d| { // the streams after each block: the buffers are untracked, so each block completes first

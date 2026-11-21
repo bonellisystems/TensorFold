@@ -21,15 +21,19 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
     const s = x.s;
     const rows = x.rows;
     const slots = rows * topk;
-    const side = !x.units; // decode-sized: the shared expert runs beside the routed path
+    // decode-sized: the shared expert runs beside the routed path, on the row kernels (a wide shared round's too:
+    // its rows are few for the tensor units, where the shared expert measured three times the time)
+    const side = !x.units or (x.segs.len > 1 and rows < fwd.side_rows);
+    var xs = x; // the shared expert's view: never the tensor units
+    xs.units = false;
     if (rows >= fwd.nax_rows) {
         router(x, mo.router, rows, experts);
     } else x.gemv(true, mo.router, s.normed, 0, c.hidden, s.router, 0, rows, experts, c.hidden, experts);
     if (side) {
         x.with();
-        x.linear(mo.shared.w1, s.normed, 0, s.sh_gate, 0, rows);
+        xs.linear(mo.shared.w1, s.normed, 0, s.sh_gate, 0, rows);
         x.with();
-        x.linear(mo.shared.w3, s.normed, 0, s.sh_up, 0, rows);
+        xs.linear(mo.shared.w3, s.normed, 0, s.sh_up, 0, rows);
     }
     x.pipe("ds_route");
     x.buf(s.router, 0, 0);
@@ -99,6 +103,10 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
         const order = fwd.Ref{ .buf = s.order };
         const xq = fwd.Ref{ .buf = s.xq };
         const xa = fwd.Ref{ .buf = s.xa };
+        if (side) {
+            x.with();
+            xs.linear(mo.shared.w2, s.sh_act, 0, s.shared, 0, rows);
+        }
         x.fence();
         const normed = fwd.Ref{ .buf = s.normed };
         const act = fwd.Ref{ .buf = s.act };

@@ -82,6 +82,7 @@ pub const Metal = struct {
             fwd.group_single = std.mem.eql(u8, std.mem.span(v), "2");
         }
         if (std.c.getenv("TF_DS_NO_BATCH_PROMPTS") != null) batch_prompts = false;
+        if (std.c.getenv("TF_DS_ENGRAM_RESIDENT") != null) model.engram.makeResident();
         if (std.c.getenv("TF_DS_ROUNDS") != null) out.stat = .{ .on = true, .start = now(), .profile = std.mem.eql(u8, std.mem.span(std.c.getenv("TF_DS_ROUNDS").?), "2") };
         if (std.c.getenv("TF_DS_WIDE")) |v| {
             fwd.wide = true;
@@ -143,7 +144,10 @@ pub const Metal = struct {
         try fwd.run(self.model, &self.scratch, &cache, &ids, .last, null);
         const base = cache.len;
         var held: [c.draft_block]u32 = undefined;
+        if (std.c.getenv("TF_DS_DUMMY")) |v| fwd.dummy_stages = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         for (&self.costs, 1..) |*cost, w| {
+            fwd.counts = .{ 0, 0 };
+            defer if (w == 1 or w == 6) std.log.info("deepseek_v41: a {d}-row window: {d} barriers, {d} dispatches a forward", .{ w, fwd.counts[0] / 3, fwd.counts[1] / 3 });
             var best: f64 = std.math.floatMax(f64);
             for (0..3) |_| {
                 const t0 = now();
@@ -201,6 +205,33 @@ pub const Metal = struct {
         }
         std.log.info("deepseek_v41: window ms by width 1 {d:.1}, 2 {d:.1}, 4 {d:.1}, 6 {d:.1}; a draft round {d:.1} ms", .{ self.costs[0].ms, self.costs[1].ms, self.costs[3].ms, self.costs[5].ms, self.draft_ms });
         for (self.shared, shared_runs) |cost, run| std.log.info("deepseek_v41: shared forward, {d} streams {d} rows: {d:.1} ms", .{ run[0], run[1], cost.ms });
+        if (std.c.getenv("TF_DS_ABLATE") != null) { // a window's ms without each kernel's dispatches (what each costs)
+            const keys = [_][]const u8{ "indexed", "rows", "ds_route", "ds_swiglu", "ds_gemv_bf_f32", "ds_gemv_bf_bf", "ds_hc_boundary", "ds_hc_expand_mix", "ds_hc_mix_part", "ds_hc_collapse", "ds_hc_expand", "ds_attend_split", "ds_attend_merge", "ds_kv_finish", "ds_rms", "ds_rope", "ds_fp8_qdq", "ds_fp4_qdq", "ds_put_rows", "ds_put_rows_f32", "ds_pool2", "ds_index_scores_1x8", "ds_index_scores_2x16", "ds_index_scores_kept", "ds_kept_keys", "ds_block_max", "ds_topk", "ds_topk_bf", "ds_engram", "ds_embed", "ds_stream_mean", "ds_scale" };
+            for ([_]usize{ 1, 6 }) |w| {
+                var base_ms: f64 = std.math.floatMax(f64);
+                for (0..5) |_| {
+                    const t0 = now();
+                    try fwd.run(self.model, &self.scratch, &cache, ids[0..w], .all, null);
+                    base_ms = @min(base_ms, now() - t0);
+                    cache.len = base;
+                }
+                std.log.info("deepseek_v41 ablate: a {d}-row window {d:.2} ms", .{ w, base_ms });
+                for (keys) |key| {
+                    fwd.skip = key;
+                    var ms: f64 = std.math.floatMax(f64);
+                    for (0..5) |_| {
+                        const t0 = now();
+                        fwd.run(self.model, &self.scratch, &cache, ids[0..w], .all, null) catch {};
+                        ms = @min(ms, now() - t0);
+                        cache.len = base;
+                    }
+                    fwd.skip = null;
+                    if (base_ms - ms > 0.05) std.log.info("deepseek_v41 ablate:   {d} rows without {s}: -{d:.2} ms", .{ w, key, base_ms - ms });
+                }
+            }
+            try fwd.run(self.model, &self.scratch, &cache, ids[0..1], .all, null); // the cache's rows back to real values
+            cache.len = base;
+        }
         if (std.c.getenv("TF_DS_PROFILE_CHUNK") != null) { // a lone prompt chunk by section, at depth one chunk
             const n = self.scratch.rows;
             var big = try st.Cache.initWith(self.gpa, self.model.device, 3 * n, true);

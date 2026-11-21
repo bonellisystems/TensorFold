@@ -29,6 +29,24 @@ const Table = struct {
     }
 };
 
+/// Set once every table part is locked in memory (`Engram.makeResident`): lookups then skip their page requests.
+pub var resident = std.atomic.Value(bool).init(false);
+var locked_parts = std.atomic.Value(usize).init(0);
+
+fn lockPart(map: []align(std.heap.page_size_min) const u8, parts: usize) void {
+    var t0: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &t0);
+    if (std.c.mlock(map.ptr, map.len) != 0) {
+        std.log.warn("deepseek_v41: an engram part of {d:.1} GiB could not be locked in memory; it stays on disk", .{@as(f64, @floatFromInt(map.len)) / (1 << 30)});
+        return;
+    }
+    var t1: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &t1);
+    const done = locked_parts.fetchAdd(1, .monotonic) + 1;
+    std.log.info("deepseek_v41: engram part {d} of {d} in memory ({d:.1} GiB, {d} s)", .{ done, parts, @as(f64, @floatFromInt(map.len)) / (1 << 30), t1.sec - t0.sec });
+    if (done == parts) resident.store(true, .monotonic);
+}
+
 pub const Hash = struct {
     token_map: []i32, // [vocab] compressed ids
     multipliers: [c.engram_layers.len][c.engram_ngram]i64,
@@ -52,6 +70,16 @@ pub const Engram = struct {
             opened += 1;
         }
         return out;
+    }
+
+    /// The tables read into memory and kept there (189 GiB), a thread a part; lookups go on from disk meanwhile.
+    pub fn makeResident(self: *const Engram) void {
+        var parts: usize = 0;
+        for (self.tables) |t| parts += t.n;
+        for (self.tables) |t| for (t.parts[0..t.n]) |p| {
+            const th = std.Thread.spawn(.{}, lockPart, .{ p.map, parts }) catch continue;
+            th.detach();
+        };
     }
 
     pub fn deinit(self: *Engram) void {
@@ -87,7 +115,7 @@ pub const Engram = struct {
     /// Rows `first..first + count` of a call into `dsts`: all their pages asked for first (madvise), then dequantized.
     pub fn gatherRows(self: *const Engram, ids: []const i32, first: usize, count: usize, dsts: [c.engram_layers.len][]u16) !void {
         const page = std.heap.pageSize();
-        for (0..c.engram_layers.len) |e| {
+        if (!resident.load(.monotonic)) for (0..c.engram_layers.len) |e| {
             const t = self.tables[e];
             for (0..count) |r| {
                 var rows: [c.engram_cols]u64 = undefined;
@@ -100,7 +128,7 @@ pub const Engram = struct {
                     _ = std.c.madvise(@ptrFromInt(lo), hi - lo, std.c.MADV.WILLNEED);
                 }
             }
-        }
+        };
         for (0..c.engram_layers.len) |e| for (0..count) |r| {
             try self.gather(e, ids, first + r, dsts[e][r * c.engram_cols * c.engram_dim ..][0 .. c.engram_cols * c.engram_dim]);
         };
