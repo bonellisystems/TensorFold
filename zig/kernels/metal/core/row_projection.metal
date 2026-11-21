@@ -191,74 +191,78 @@ template <int RPS, int SG, bool RELU2, int BITS, bool BF16SUM>
     for (int j = 0; j < RPS; j++) out[j] = tf_rp_out<RELU2>(acc[0][j]);
 }
 
-// Slots grouped by expert: UNITS[0] units, unit u at 1 + u * (GMB + 2): its expert, its slot count n (1..GMB), its slots.
-// A unit's slots share one read of the expert's weights; each slot's sums are the indexed kernel's (a row's are its own).
-// dims as the indexed kernel's; slot y takes x row y / repeat; an expert past the count gives zero rows.
-template <int RPS, int SG, int GMB, int BITS, bool BF16SUM>
-[[kernel]] void tf_row_projection_grouped(const device bfloat* X [[buffer(0)]],
-                                          const device uint32_t* W [[buffer(1)]],
-                                          const device bfloat* S [[buffer(2)]],
-                                          const device bfloat* B [[buffer(3)]],
-                                          constant int* dims [[buffer(4)]],
-                                          device bfloat* OUT [[buffer(5)]],
-                                          const device uint* UNITS [[buffer(6)]],
-                                          uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
-                                          uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
-                                          uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]) {
-  const int K = dims[0], N = dims[1], GS = dims[2], experts = dims[4], repeat = dims[5];
+// Slots grouped by expert, a kernel a unit size (MB slots that share one read of the expert's weights): LIST holds a
+// unit every (MB == 1 ? 2 : MB == 2 ? 3 : 6) words: its expert, (MB 4: its slot count 3 or 4,) its slots. The grid's y
+// is the unit (an indirect dispatch: exactly the units there are). A slot's sums are the indexed kernel's.
+// dims as the indexed kernel's; slot y takes x row y / repeat.
+template <int RPS, int SG, int MB, int BITS, bool BF16SUM>
+[[kernel]] void tf_row_projection_listed(const device bfloat* X [[buffer(0)]],
+                                         const device uint32_t* W [[buffer(1)]],
+                                         const device bfloat* S [[buffer(2)]],
+                                         const device bfloat* B [[buffer(3)]],
+                                         constant int* dims [[buffer(4)]],
+                                         device bfloat* OUT [[buffer(5)]],
+                                         const device uint* LIST [[buffer(6)]],
+                                         uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+                                         uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+                                         uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]) {
+  const int K = dims[0], N = dims[1], GS = dims[2], repeat = dims[5];
   const uint lane = thread_index_in_simdgroup;
   const int row0 = (int(threadgroup_position_in_grid.x) * SG + int(simdgroup_index_in_threadgroup)) * RPS;
   if (row0 >= N) return;
-  const uint u = threadgroup_position_in_grid.y;
-  if (u >= UNITS[0]) return;
-  const device uint* un = UNITS + 1 + size_t(u) * (GMB + 2);
-  const uint expert = un[0];
-  const int n = int(un[1]);
-  if (expert >= uint(experts)) {
-    if (lane < uint(RPS))
-      for (int b = 0; b < n; b++) OUT[size_t(un[2 + b]) * N + row0 + lane] = bfloat(0.0f);
-    return;
-  }
-  const size_t at = size_t(expert) * N + size_t(row0);
+  const int stride = MB == 1 ? 2 : MB == 2 ? 3 : 6;
+  const device uint* un = LIST + size_t(threadgroup_position_in_grid.y) * stride;
+  const device uint* slots = un + (MB == 4 ? 2 : 1);
+  const int n = MB == 4 ? int(un[1]) : MB;
+  const size_t at = size_t(un[0]) * N + size_t(row0);
   const device uint8_t* wr = (const device uint8_t*)W + at * (K * BITS / 8);
   const device bfloat* sr = S + at * (K / GS);
   const device bfloat* br = B + at * (K / GS);
-  if (n == 1) {
-    float acc[1][RPS];
-    tf_rp_rows<RPS, 1, BITS, BF16SUM>(wr, sr, br, X + size_t(un[2] / uint(repeat)) * K, K, GS, lane, acc);
-    if (lane == 0)
-      for (int j = 0; j < RPS; j++) OUT[size_t(un[2]) * N + row0 + j] = bfloat(acc[0][j]);
-  } else if (n == 2) {
-    TfRpRows<2> x;
-    for (int b = 0; b < 2; b++) x.x[b] = X + size_t(un[2 + b] / uint(repeat)) * K;
-    float acc[2][RPS];
-    tf_rp_rows_at<RPS, 2, BITS, BF16SUM>(wr, sr, br, x, K, GS, lane, acc);
-    if (lane == 0)
-      for (int b = 0; b < 2; b++)
-        for (int j = 0; j < RPS; j++) OUT[size_t(un[2 + b]) * N + row0 + j] = bfloat(acc[b][j]);
-  } else {
-    TfRpRows<GMB> x;
-    for (int b = 0; b < GMB; b++) x.x[b] = X + size_t(un[2 + (b < n ? b : 0)] / uint(repeat)) * K;
-    float acc[GMB][RPS];
-    tf_rp_rows_at<RPS, GMB, BITS, BF16SUM>(wr, sr, br, x, K, GS, lane, acc);
-    if (lane == 0)
-      for (int b = 0; b < n; b++)
-        for (int j = 0; j < RPS; j++) OUT[size_t(un[2 + b]) * N + row0 + j] = bfloat(acc[b][j]);
-  }
+  TfRpRows<MB> x;
+  for (int b = 0; b < MB; b++) x.x[b] = X + size_t(slots[b < n ? b : 0] / uint(repeat)) * K;
+  float acc[MB][RPS];
+  tf_rp_rows_at<RPS, MB, BITS, BF16SUM>(wr, sr, br, x, K, GS, lane, acc);
+  if (lane == 0)
+    for (int b = 0; b < n; b++)
+      for (int j = 0; j < RPS; j++) OUT[size_t(slots[b]) * N + row0 + j] = bfloat(acc[b][j]);
 }
 
-template [[host_name("tf_row_projection_grouped_q2_f32")]] [[kernel]] decltype(tf_row_projection_grouped<4, 2, 4, 2, false>) tf_row_projection_grouped<4, 2, 4, 2, false>;
-template [[host_name("tf_row_projection_grouped_q2_bf16")]] [[kernel]] decltype(tf_row_projection_grouped<4, 2, 4, 2, true>) tf_row_projection_grouped<4, 2, 4, 2, true>;
-template [[host_name("tf_row_projection_grouped_q3_f32")]] [[kernel]] decltype(tf_row_projection_grouped<4, 2, 4, 3, false>) tf_row_projection_grouped<4, 2, 4, 3, false>;
-template [[host_name("tf_row_projection_grouped_q3_bf16")]] [[kernel]] decltype(tf_row_projection_grouped<4, 2, 4, 3, true>) tf_row_projection_grouped<4, 2, 4, 3, true>;
-template [[host_name("tf_row_projection_grouped_q4_f32")]] [[kernel]] decltype(tf_row_projection_grouped<4, 2, 4, 4, false>) tf_row_projection_grouped<4, 2, 4, 4, false>;
-template [[host_name("tf_row_projection_grouped_q4_bf16")]] [[kernel]] decltype(tf_row_projection_grouped<4, 2, 4, 4, true>) tf_row_projection_grouped<4, 2, 4, 4, true>;
-template [[host_name("tf_row_projection_grouped_q5_f32")]] [[kernel]] decltype(tf_row_projection_grouped<4, 2, 4, 5, false>) tf_row_projection_grouped<4, 2, 4, 5, false>;
-template [[host_name("tf_row_projection_grouped_q5_bf16")]] [[kernel]] decltype(tf_row_projection_grouped<4, 2, 4, 5, true>) tf_row_projection_grouped<4, 2, 4, 5, true>;
-template [[host_name("tf_row_projection_grouped_q6_f32")]] [[kernel]] decltype(tf_row_projection_grouped<4, 2, 4, 6, false>) tf_row_projection_grouped<4, 2, 4, 6, false>;
-template [[host_name("tf_row_projection_grouped_q6_bf16")]] [[kernel]] decltype(tf_row_projection_grouped<4, 2, 4, 6, true>) tf_row_projection_grouped<4, 2, 4, 6, true>;
-template [[host_name("tf_row_projection_grouped_q8_f32")]] [[kernel]] decltype(tf_row_projection_grouped<4, 2, 4, 8, false>) tf_row_projection_grouped<4, 2, 4, 8, false>;
-template [[host_name("tf_row_projection_grouped_q8_bf16")]] [[kernel]] decltype(tf_row_projection_grouped<4, 2, 4, 8, true>) tf_row_projection_grouped<4, 2, 4, 8, true>;
+template [[host_name("tf_row_projection_listed1_q2_f32")]] [[kernel]] decltype(tf_row_projection_listed<4, 2, 1, 2, false>) tf_row_projection_listed<4, 2, 1, 2, false>;
+template [[host_name("tf_row_projection_listed2_q2_f32")]] [[kernel]] decltype(tf_row_projection_listed<4, 2, 2, 2, false>) tf_row_projection_listed<4, 2, 2, 2, false>;
+template [[host_name("tf_row_projection_listed4_q2_f32")]] [[kernel]] decltype(tf_row_projection_listed<4, 2, 4, 2, false>) tf_row_projection_listed<4, 2, 4, 2, false>;
+template [[host_name("tf_row_projection_listed1_q2_bf16")]] [[kernel]] decltype(tf_row_projection_listed<4, 2, 1, 2, true>) tf_row_projection_listed<4, 2, 1, 2, true>;
+template [[host_name("tf_row_projection_listed2_q2_bf16")]] [[kernel]] decltype(tf_row_projection_listed<4, 2, 2, 2, true>) tf_row_projection_listed<4, 2, 2, 2, true>;
+template [[host_name("tf_row_projection_listed4_q2_bf16")]] [[kernel]] decltype(tf_row_projection_listed<4, 2, 4, 2, true>) tf_row_projection_listed<4, 2, 4, 2, true>;
+template [[host_name("tf_row_projection_listed1_q3_f32")]] [[kernel]] decltype(tf_row_projection_listed<4, 2, 1, 3, false>) tf_row_projection_listed<4, 2, 1, 3, false>;
+template [[host_name("tf_row_projection_listed2_q3_f32")]] [[kernel]] decltype(tf_row_projection_listed<4, 2, 2, 3, false>) tf_row_projection_listed<4, 2, 2, 3, false>;
+template [[host_name("tf_row_projection_listed4_q3_f32")]] [[kernel]] decltype(tf_row_projection_listed<4, 2, 4, 3, false>) tf_row_projection_listed<4, 2, 4, 3, false>;
+template [[host_name("tf_row_projection_listed1_q3_bf16")]] [[kernel]] decltype(tf_row_projection_listed<4, 2, 1, 3, true>) tf_row_projection_listed<4, 2, 1, 3, true>;
+template [[host_name("tf_row_projection_listed2_q3_bf16")]] [[kernel]] decltype(tf_row_projection_listed<4, 2, 2, 3, true>) tf_row_projection_listed<4, 2, 2, 3, true>;
+template [[host_name("tf_row_projection_listed4_q3_bf16")]] [[kernel]] decltype(tf_row_projection_listed<4, 2, 4, 3, true>) tf_row_projection_listed<4, 2, 4, 3, true>;
+template [[host_name("tf_row_projection_listed1_q4_f32")]] [[kernel]] decltype(tf_row_projection_listed<4, 2, 1, 4, false>) tf_row_projection_listed<4, 2, 1, 4, false>;
+template [[host_name("tf_row_projection_listed2_q4_f32")]] [[kernel]] decltype(tf_row_projection_listed<4, 2, 2, 4, false>) tf_row_projection_listed<4, 2, 2, 4, false>;
+template [[host_name("tf_row_projection_listed4_q4_f32")]] [[kernel]] decltype(tf_row_projection_listed<4, 2, 4, 4, false>) tf_row_projection_listed<4, 2, 4, 4, false>;
+template [[host_name("tf_row_projection_listed1_q4_bf16")]] [[kernel]] decltype(tf_row_projection_listed<4, 2, 1, 4, true>) tf_row_projection_listed<4, 2, 1, 4, true>;
+template [[host_name("tf_row_projection_listed2_q4_bf16")]] [[kernel]] decltype(tf_row_projection_listed<4, 2, 2, 4, true>) tf_row_projection_listed<4, 2, 2, 4, true>;
+template [[host_name("tf_row_projection_listed4_q4_bf16")]] [[kernel]] decltype(tf_row_projection_listed<4, 2, 4, 4, true>) tf_row_projection_listed<4, 2, 4, 4, true>;
+template [[host_name("tf_row_projection_listed1_q5_f32")]] [[kernel]] decltype(tf_row_projection_listed<4, 2, 1, 5, false>) tf_row_projection_listed<4, 2, 1, 5, false>;
+template [[host_name("tf_row_projection_listed2_q5_f32")]] [[kernel]] decltype(tf_row_projection_listed<4, 2, 2, 5, false>) tf_row_projection_listed<4, 2, 2, 5, false>;
+template [[host_name("tf_row_projection_listed4_q5_f32")]] [[kernel]] decltype(tf_row_projection_listed<4, 2, 4, 5, false>) tf_row_projection_listed<4, 2, 4, 5, false>;
+template [[host_name("tf_row_projection_listed1_q5_bf16")]] [[kernel]] decltype(tf_row_projection_listed<4, 2, 1, 5, true>) tf_row_projection_listed<4, 2, 1, 5, true>;
+template [[host_name("tf_row_projection_listed2_q5_bf16")]] [[kernel]] decltype(tf_row_projection_listed<4, 2, 2, 5, true>) tf_row_projection_listed<4, 2, 2, 5, true>;
+template [[host_name("tf_row_projection_listed4_q5_bf16")]] [[kernel]] decltype(tf_row_projection_listed<4, 2, 4, 5, true>) tf_row_projection_listed<4, 2, 4, 5, true>;
+template [[host_name("tf_row_projection_listed1_q6_f32")]] [[kernel]] decltype(tf_row_projection_listed<4, 2, 1, 6, false>) tf_row_projection_listed<4, 2, 1, 6, false>;
+template [[host_name("tf_row_projection_listed2_q6_f32")]] [[kernel]] decltype(tf_row_projection_listed<4, 2, 2, 6, false>) tf_row_projection_listed<4, 2, 2, 6, false>;
+template [[host_name("tf_row_projection_listed4_q6_f32")]] [[kernel]] decltype(tf_row_projection_listed<4, 2, 4, 6, false>) tf_row_projection_listed<4, 2, 4, 6, false>;
+template [[host_name("tf_row_projection_listed1_q6_bf16")]] [[kernel]] decltype(tf_row_projection_listed<4, 2, 1, 6, true>) tf_row_projection_listed<4, 2, 1, 6, true>;
+template [[host_name("tf_row_projection_listed2_q6_bf16")]] [[kernel]] decltype(tf_row_projection_listed<4, 2, 2, 6, true>) tf_row_projection_listed<4, 2, 2, 6, true>;
+template [[host_name("tf_row_projection_listed4_q6_bf16")]] [[kernel]] decltype(tf_row_projection_listed<4, 2, 4, 6, true>) tf_row_projection_listed<4, 2, 4, 6, true>;
+template [[host_name("tf_row_projection_listed1_q8_f32")]] [[kernel]] decltype(tf_row_projection_listed<4, 2, 1, 8, false>) tf_row_projection_listed<4, 2, 1, 8, false>;
+template [[host_name("tf_row_projection_listed2_q8_f32")]] [[kernel]] decltype(tf_row_projection_listed<4, 2, 2, 8, false>) tf_row_projection_listed<4, 2, 2, 8, false>;
+template [[host_name("tf_row_projection_listed4_q8_f32")]] [[kernel]] decltype(tf_row_projection_listed<4, 2, 4, 8, false>) tf_row_projection_listed<4, 2, 4, 8, false>;
+template [[host_name("tf_row_projection_listed1_q8_bf16")]] [[kernel]] decltype(tf_row_projection_listed<4, 2, 1, 8, true>) tf_row_projection_listed<4, 2, 1, 8, true>;
+template [[host_name("tf_row_projection_listed2_q8_bf16")]] [[kernel]] decltype(tf_row_projection_listed<4, 2, 2, 8, true>) tf_row_projection_listed<4, 2, 2, 8, true>;
+template [[host_name("tf_row_projection_listed4_q8_bf16")]] [[kernel]] decltype(tf_row_projection_listed<4, 2, 4, 8, true>) tf_row_projection_listed<4, 2, 4, 8, true>;
 template [[host_name("tf_row_projection_q2_f32")]] [[kernel]] decltype(tf_row_projection<4, 2, 2, false, 2, false>) tf_row_projection<4, 2, 2, false, 2, false>;
 template [[host_name("tf_row_projection_indexed_q2_f32")]] [[kernel]] decltype(tf_row_projection_indexed<4, 2, false, 2, false>) tf_row_projection_indexed<4, 2, false, 2, false>;
 template [[host_name("tf_row_projection_relu2_q2_f32")]] [[kernel]] decltype(tf_row_projection<4, 2, 2, true, 2, false>) tf_row_projection<4, 2, 2, true, 2, false>;

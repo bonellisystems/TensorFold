@@ -66,7 +66,8 @@ pub const Pipelines = struct {
     indexed: [variants]mtl.Pipeline,
     indexed_relu2: [variants]mtl.Pipeline,
     strided: [variants]mtl.Pipeline,
-    grouped: [variants]mtl.Pipeline,
+    /// Units of 1, 2 and 3-4 slots that share an expert (the listed kernels).
+    listed: [3][variants]mtl.Pipeline,
 
     pub fn load(device: mtl.Device) !Pipelines {
         const pool = mtl.objc.Pool.push();
@@ -74,6 +75,7 @@ pub const Pipelines = struct {
         const lib = try mtl.Library.fromSource(device, sources.core_row_projection, mtl.CompileOptions.mlx());
         defer lib.deinit();
         var p: Pipelines = undefined;
+        @setEvalBranchQuota(400000);
         inline for (bit_widths, 0..) |bits, b| inline for (.{ "f32", "bf16" }, 0..) |sum, m| {
             const i = b * 2 + m;
             p.plain[i] = try mtl.Pipeline.init(device, lib, std.fmt.comptimePrint("tf_row_projection_q{d}_{s}", .{ bits, sum }), false);
@@ -81,7 +83,7 @@ pub const Pipelines = struct {
             p.indexed[i] = try mtl.Pipeline.init(device, lib, std.fmt.comptimePrint("tf_row_projection_indexed_q{d}_{s}", .{ bits, sum }), false);
             p.indexed_relu2[i] = try mtl.Pipeline.init(device, lib, std.fmt.comptimePrint("tf_row_projection_indexed_relu2_q{d}_{s}", .{ bits, sum }), false);
             p.strided[i] = try mtl.Pipeline.init(device, lib, std.fmt.comptimePrint("tf_row_projection_strided_q{d}_{s}", .{ bits, sum }), false);
-            p.grouped[i] = try mtl.Pipeline.init(device, lib, std.fmt.comptimePrint("tf_row_projection_grouped_q{d}_{s}", .{ bits, sum }), false);
+            inline for (.{ 1, 2, 4 }, 0..) |mb, cls| p.listed[cls][i] = try mtl.Pipeline.init(device, lib, std.fmt.comptimePrint("tf_row_projection_listed{d}_q{d}_{s}", .{ mb, bits, sum }), false);
         };
         return p;
     }
@@ -92,7 +94,7 @@ pub const Pipelines = struct {
         for (p.indexed) |x| x.deinit();
         for (p.indexed_relu2) |x| x.deinit();
         for (p.strided) |x| x.deinit();
-        for (p.grouped) |x| x.deinit();
+        for (p.listed) |set| for (set) |x| x.deinit();
     }
 };
 
@@ -123,15 +125,29 @@ pub fn callIndexed(p: *const Pipelines, x: Experts, slots: usize, relu2: bool) !
     return .{ .pipeline = if (relu2) p.indexed_relu2[i] else p.indexed[i], .dims = .{ @intCast(x.one.k), @intCast(x.one.n), @intCast(x.one.group), @intCast(slots), @intCast(x.experts), @intCast(x.repeat) }, .groups = x.one.n / (columns * groups), .slots = slots };
 }
 
-/// Slots a grouped unit holds at most (the kernel's GMB), and a unit's words in the units buffer (after its count word).
-pub const unit_slots = 4;
-pub const unit_words = unit_slots + 2;
+/// The units buffer a grouping kernel writes (deepseek's ds_group_units), in u32 words: six indirect dispatch triples
+/// (classes 1, 2, 3-4 slots for a matrix of `n` outputs, then for one of `n2`), then each class's list.
+pub const units_header = 32;
+pub fn unitsWords(slots: usize) usize {
+    return units_header + listOffset(3, slots);
+}
+/// Class `cls`'s list's first word after the header (3: the end): at most slots, slots / 2 and slots / 3 units.
+pub fn listOffset(cls: usize, slots: usize) usize {
+    const a = 2 * slots;
+    const b = 3 * (slots / 2 + 1);
+    const cc = 6 * (slots / 3 + 1);
+    return switch (cls) {
+        0 => 0,
+        1 => a,
+        2 => a + b,
+        else => a + b + cc,
+    };
+}
 
-/// `callIndexed` over units of slots that share an expert (the grid's y is the unit, at most one a slot): each unit
-/// reads its expert's weights once for its slots; a slot's sums are the indexed kernel's.
-pub fn callGrouped(p: *const Pipelines, x: Experts, slots: usize) !Call {
+/// `callIndexed` for the listed kernels' class `cls` (0, 1, 2: units of 1, 2, 3-4 slots); the dispatch is indirect.
+pub fn callListed(p: *const Pipelines, x: Experts, slots: usize, cls: usize) !Call {
     var c = try callIndexed(p, x, slots, false);
-    c.pipeline = p.grouped[x.one.variant()];
+    c.pipeline = p.listed[cls][x.one.variant()];
     return c;
 }
 

@@ -79,8 +79,12 @@ pub var pending_topk: i32 = 0;
 pub const sections = [_][]const u8{ "boundaries", "attn proj", "compress+index", "attend", "attn out", "route", "experts", "shared", "engram", "head", "host engram (CPU)", "engram ahead (CPU)" };
 /// A lone stream's prompt chunk scores its index keys on the tensor units (a check turns them off: DS_INDEX_ROWS).
 pub var index_nax = true;
+/// With `profile`: routed slots and the distinct (row-group, expert) reads they need, summed over layers and calls
+/// (slots, distinct experts a layer, slots a row beyond its stream's first that repeat an expert of that stream's call).
+pub var route_stats: ?*[3]u64 = null;
 /// A window's routed slots grouped by expert, so slots that share one read its weights once (TF_DS_GROUP turns it on: measured slower, the row kernels being compute-bound).
 pub var group_experts = false;
+pub var group_single = false;
 /// Shared forwards of `nax_rows` rows or more take the tensor units, as a lone prompt chunk does (TF_DS_WIDE): their
 /// logits then differ from the row kernels' (the prompt path's arithmetic), so a stream no longer matches itself alone.
 pub var wide = false;
@@ -236,20 +240,25 @@ pub const Enc = struct {
         self.threads(.{ call.groups * call.threads, call.slots, 1 }, .{ call.threads, 1, 1 });
     }
 
-    /// `indexed` with the slots grouped by expert (`units`, ds_group_units): an expert's weights read once a unit.
-    pub fn grouped(self: Enc, x: row.Experts, slots: usize, in: Buffer, units: Buffer, out: Buffer) void {
+    /// `indexed` with the slots grouped by expert (`units`, ds_group_units): an expert's weights read once a unit, the
+    /// three unit sizes side by side; `second`: the units' dispatch counts for the wider matrix (w2).
+    pub fn grouped(self: Enc, x: row.Experts, slots: usize, in: Buffer, units: Buffer, out: Buffer, second: bool) void {
         skipping = skips("indexed");
         if (skipped()) return;
-        const call = row.callGrouped(&self.m.kernels.rows, x, slots) catch unreachable;
-        self.ep.*.setPipeline(call.pipeline);
-        self.buf(in, 0, 0);
-        self.buf(x.one.w, x.one.w_off, 1);
-        self.buf(x.one.scales, x.one.s_off, 2);
-        self.buf(x.one.biases, x.one.b_off, 3);
-        self.ep.*.setBytes(std.mem.asBytes(&call.dims), 4);
-        self.buf(out, 0, 5);
-        self.buf(units, 0, 6);
-        self.threads(.{ call.groups * call.threads, call.slots, 1 }, .{ call.threads, 1, 1 });
+        for (0..3) |cls| {
+            const call = row.callListed(&self.m.kernels.rows, x, slots, cls) catch unreachable;
+            self.ep.*.setPipeline(call.pipeline);
+            self.buf(in, 0, 0);
+            self.buf(x.one.w, x.one.w_off, 1);
+            self.buf(x.one.scales, x.one.s_off, 2);
+            self.buf(x.one.biases, x.one.b_off, 3);
+            self.ep.*.setBytes(std.mem.asBytes(&call.dims), 4);
+            self.buf(out, 0, 5);
+            self.buf(units, (row.units_header + row.listOffset(cls, slots)) * 4, 6);
+            if (cls > 0) joined = true; // the classes write their own slots
+            self.fence();
+            self.ep.*.dispatchIndirect(units, ((if (second) @as(usize, 3) else 0) + cls) * 12, mtl.Size.of(call.threads, 1, 1));
+        }
     }
 
     /// s.oa [rows, 8 x 1024] = each group's 4,096 of s.o [rows, 64 x 512] times its block of wo_a.

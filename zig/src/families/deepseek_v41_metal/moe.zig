@@ -14,7 +14,7 @@ const am = @import("../../core/affine_mm.zig");
 const RouteArgs = extern struct { experts: i32, topk: i32, scale: f32 };
 const GluArgs = extern struct { width: i32, weighted: i32, limit: f32 };
 const SortArgs = extern struct { slots: i32, experts: i32 };
-const GroupArgs = extern struct { slots: i32, experts: i32, mb: i32 };
+const GroupArgs = extern struct { slots: i32, experts: i32, nx1: i32, nx2: i32, single: i32 };
 
 /// Routed experts (row kernels by id) and the shared expert, summed in expert order as the reference does.
 pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
@@ -45,6 +45,27 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
         gluTo(x, rows, false, s.route_weight, s.sh_gate, s.sh_up, s.sh_act);
     }
     try x.cut(5);
+    if (fwd.route_stats) |rs| if (fwd.profile != null and experts <= 1024) { // the cut waited: the picks are readable
+        const picks = s.route_pick.slice(u32, slots);
+        var seen: [1024]bool = @splat(false);
+        var distinct: u64 = 0;
+        for (picks) |e| if (e < 1024 and !seen[e]) {
+            seen[e] = true;
+            distinct += 1;
+        };
+        rs[0] += slots;
+        rs[1] += distinct;
+        // within each stream's rows: slots whose expert an earlier row of the same stream already read
+        var again: u64 = 0;
+        for (x.segs) |g| {
+            var mine: [1024]bool = @splat(false);
+            for (picks[g.r0 * topk ..][0 .. g.tokens.len * topk]) |e| if (e < 1024) {
+                if (mine[e]) again += 1;
+                mine[e] = true;
+            };
+        }
+        rs[2] += again;
+    };
     if (x.nax(mo.w1.one)) |p_bf| {
         // the experts' inputs as int8 when that form loaded (kernels.int8_experts), so the MMAs run int8 x int8
         const p8: ?am.Pipes = if (x.units) x.m.kernels.nax_i8[mo.w1.one.bits] else null;
@@ -90,22 +111,22 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
         x.fence();
         if (int8) am.bindScales(e, xa);
         am.gatherTo(e, p, if (int8) xq else act, sums, fwd.matrix(mo.w2.one), offs, fwd.Ref{ .buf = s.experts }, order, @intCast(slots), @intCast(experts));
-    } else if (fwd.group_experts and rows > 1 and experts <= 1024) {
+    } else if (fwd.group_experts and rows > 1 and experts <= 1024 and mo.w1.one.n == mo.w3.one.n) {
         // a window's (or several streams') slots grouped by expert: the slots that share one read its weights once
         x.pipe("ds_group_units");
         x.buf(s.route_pick, 0, 0);
         x.buf(s.units, 0, 1);
-        x.args(GroupArgs{ .slots = @intCast(slots), .experts = @intCast(experts), .mb = row.unit_slots }, 2);
-        x.threads(.{ 1, 1, 1 }, .{ 1, 1, 1 });
-        x.grouped(mo.w1, slots, s.normed, s.units, s.gate);
+        x.args(GroupArgs{ .slots = @intCast(slots), .experts = @intCast(experts), .nx1 = @intCast(mo.w1.one.n / (row.columns * row.groups)), .nx2 = @intCast(mo.w2.one.n / (row.columns * row.groups)), .single = @intFromBool(fwd.group_single) }, 2);
+        x.groups(.{ 1, 1, 1 }, .{ 1024, 1, 1 });
+        x.grouped(mo.w1, slots, s.normed, s.units, s.gate, false);
         x.with();
-        x.grouped(mo.w3, slots, s.normed, s.units, s.up);
+        x.grouped(mo.w3, slots, s.normed, s.units, s.up, false);
         if (side) {
             x.with();
             x.linear(mo.shared.w2, s.sh_act, 0, s.shared, 0, rows);
         }
         glu(x, slots, true);
-        x.grouped(mo.w2, slots, s.act, s.units, s.experts);
+        x.grouped(mo.w2, slots, s.act, s.units, s.experts, true);
     } else {
         x.indexed(mo.w1, slots, s.normed, s.route_pick, s.gate);
         x.with();

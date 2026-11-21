@@ -114,32 +114,76 @@ constant int SORT_BLOCK = 256;
 
 // Each block's count of each expert's slots.
 
-// A window's routed slots grouped by expert, one thread: UNITS[0] the unit count, unit u at 1 + u * (mb + 2) its
-// expert, its slot count (1..mb) and its slots in slot order (core/row_projection.metal's grouped kernel reads them).
-struct GroupArgs { int slots; int experts; int mb; };
+// A window's routed slots grouped by expert, one thread, for core/row_projection.metal's listed kernels: units of
+// 1, 2 and 3-4 slots that share an expert. UNITS: six indirect dispatch triples (the three classes' unit counts for a
+// matrix of nx1 threadgroups across, then nx2), then from word 32 the classes' lists (core/row_projection.zig).
+struct GroupArgs { int slots; int experts; int nx1; int nx2; int single; };
+// One threadgroup of 1024 threads: thread t counts and places slots t, t + 1024, ...; thread 0 sums the experts' units.
 [[kernel]] void ds_group_units(const device uint* PICK [[buffer(0)]], device uint* UNITS [[buffer(1)]],
-                               constant GroupArgs& a [[buffer(2)]]) {
-  ushort base[1025];  // an expert's first unit; the last entry takes ids past the count
-  ushort seen[1025];
+                               constant GroupArgs& a [[buffer(2)]], uint t [[thread_position_in_threadgroup]]) {
+  threadgroup atomic_int cnt[1024];
+  threadgroup atomic_int seen[1024];
+  threadgroup ushort ua[1024], ub[1024], uc[1024];
   const int E = min(a.experts, 1024);
-  for (int e = 0; e <= E; e++) seen[e] = 0;
-  for (int i = 0; i < a.slots; i++) seen[min(int(PICK[i]), E)]++;
-  int units = 0;
-  for (int e = 0; e <= E; e++) {
-    base[e] = ushort(units);
-    units += (int(seen[e]) + a.mb - 1) / a.mb;
-    seen[e] = 0;
+  atomic_store_explicit(&cnt[t], 0, memory_order_relaxed);
+  atomic_store_explicit(&seen[t], 0, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (a.single) {  // a check: every slot its own unit (no shared reads), to time the listed kernels' own cost
+    if (t == 0)
+      for (int m = 0; m < 2; m++)
+        for (int k = 0; k < 3; k++) {
+          UNITS[(m * 3 + k) * 3] = uint(m == 0 ? a.nx1 : a.nx2);
+          UNITS[(m * 3 + k) * 3 + 1] = k == 0 ? uint(a.slots) : 0u;
+          UNITS[(m * 3 + k) * 3 + 2] = 1u;
+        }
+    for (int i = int(t); i < a.slots; i += 1024) {
+      UNITS[32 + 2 * i] = uint(min(int(PICK[i]), E - 1));
+      UNITS[32 + 2 * i + 1] = uint(i);
+    }
+    return;
   }
-  UNITS[0] = uint(units);
-  const int stride = a.mb + 2;
-  for (int i = 0; i < a.slots; i++) {
-    const uint id = PICK[i];
-    const int e = min(int(id), E);
-    const int k = int(seen[e]++);
-    device uint* un = UNITS + 1 + size_t(int(base[e]) + k / a.mb) * stride;
-    un[0] = id;
-    un[1] = uint(k % a.mb + 1);
-    un[2 + k % a.mb] = uint(i);
+  for (int i = int(t); i < a.slots; i += 1024)
+    atomic_fetch_add_explicit(&cnt[min(int(PICK[i]), E - 1)], 1, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (t == 0) {
+    int na = 0, nb = 0, nc = 0;
+    for (int e = 0; e < E; e++) {
+      const int c = atomic_load_explicit(&cnt[e], memory_order_relaxed), r = c % 4;
+      ua[e] = ushort(na); ub[e] = ushort(nb); uc[e] = ushort(nc);
+      nc += c / 4 + (r == 3 ? 1 : 0);
+      nb += r == 2 ? 1 : 0;
+      na += r == 1 ? 1 : 0;
+    }
+    const int counts[3] = {na, nb, nc};
+    for (int m = 0; m < 2; m++)
+      for (int k = 0; k < 3; k++) {
+        UNITS[(m * 3 + k) * 3] = uint(m == 0 ? a.nx1 : a.nx2);
+        UNITS[(m * 3 + k) * 3 + 1] = uint(counts[k]);
+        UNITS[(m * 3 + k) * 3 + 2] = 1u;
+      }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  device uint* la = UNITS + 32;
+  device uint* lb = la + 2 * a.slots;
+  device uint* lc = lb + 3 * (a.slots / 2 + 1);
+  for (int i = int(t); i < a.slots; i += 1024) {
+    const int e = min(int(PICK[i]), E - 1);
+    const int c = atomic_load_explicit(&cnt[e], memory_order_relaxed), full = c / 4, r = c % 4;
+    const int k = atomic_fetch_add_explicit(&seen[e], 1, memory_order_relaxed);
+    if (k < full * 4 || r == 3) {
+      device uint* un = lc + size_t(int(uc[e]) + k / 4) * 6;
+      un[0] = uint(e);
+      un[1] = k < full * 4 ? 4u : 3u;
+      un[2 + k % 4] = uint(i);
+    } else if (r == 2) {
+      device uint* un = lb + size_t(ub[e]) * 3;
+      un[0] = uint(e);
+      un[1 + (k - full * 4)] = uint(i);
+    } else {
+      device uint* un = la + size_t(ua[e]) * 2;
+      un[0] = uint(e);
+      un[1] = uint(i);
+    }
   }
 }
 

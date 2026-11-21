@@ -55,6 +55,7 @@ pub const Metal = struct {
         start: f64 = 0,
         profile: bool = false, // TF_DS_ROUNDS=2: each round's forward by section (slower: a waited buffer a section)
         sections: [fwd.sections.len]f64 = @splat(0),
+        route: [3]u64 = @splat(0),
 
         fn flush(t: *Stat) void {
             if (!t.on or t.rounds < 50) return;
@@ -62,6 +63,7 @@ pub const Metal = struct {
             const wall = now() - t.start;
             const known = t.fwd_ms + t.pick_ms + t.draft_ms + t.keep_ms + t.chunk_ms;
             std.log.info("deepseek_v41 rounds: {d} rounds, {d:.1} streams {d:.1} rows a round; ms a round: {d:.1} in all, forward {d:.1}, picks {d:.1}, drafts {d:.1}, keep {d:.1}, prompt chunks {d:.1}, other {d:.1}", .{ t.rounds, @as(f64, @floatFromInt(t.streams)) / n, @as(f64, @floatFromInt(t.rows)) / n, wall / n, t.fwd_ms / n, t.pick_ms / n, t.draft_ms / n, t.keep_ms / n, t.chunk_ms / n, (wall - known) / n });
+            if (t.profile and t.route[0] > 0) std.log.info("deepseek_v41 rounds:   routed slots a layer-round {d:.1}, distinct experts {d:.1} ({d:.0}% of slots), repeats inside a stream's window {d:.0}% of slots", .{ @as(f64, @floatFromInt(t.route[0])) / n / 40, @as(f64, @floatFromInt(t.route[1])) / n / 40, 100.0 * @as(f64, @floatFromInt(t.route[1])) / @as(f64, @floatFromInt(t.route[0])), 100.0 * @as(f64, @floatFromInt(t.route[2])) / @as(f64, @floatFromInt(t.route[0])) });
             if (t.profile) for (t.sections, fwd.sections) |v, name| std.log.info("deepseek_v41 rounds:   {s}: {d:.2} ms", .{ name, v * 1e3 / n });
             t.* = .{ .on = true, .start = now(), .profile = t.profile };
         }
@@ -75,7 +77,10 @@ pub const Metal = struct {
         errdefer gpa.destroy(out);
         out.* = .{ .gpa = gpa, .model = model, .options = options, .scratch = try st.Scratch.init(gpa, model.device, @min(options.chunk, st.max_rows)), .drafts = null };
         errdefer out.scratch.deinit();
-        if (std.c.getenv("TF_DS_GROUP") != null) fwd.group_experts = true;
+        if (std.c.getenv("TF_DS_GROUP")) |v| {
+            fwd.group_experts = true;
+            fwd.group_single = std.mem.eql(u8, std.mem.span(v), "2");
+        }
         if (std.c.getenv("TF_DS_NO_BATCH_PROMPTS") != null) batch_prompts = false;
         if (std.c.getenv("TF_DS_ROUNDS") != null) out.stat = .{ .on = true, .start = now(), .profile = std.mem.eql(u8, std.mem.span(std.c.getenv("TF_DS_ROUNDS").?), "2") };
         if (std.c.getenv("TF_DS_WIDE")) |v| {
@@ -491,8 +496,12 @@ pub const Metal = struct {
             r0 += rows;
         }
         const t0 = now();
-        if (self.stat.profile) fwd.profile = &self.stat.sections;
+        if (self.stat.profile) {
+            fwd.profile = &self.stat.sections;
+            fwd.route_stats = &self.stat.route;
+        }
         defer fwd.profile = null;
+        defer fwd.route_stats = null;
         try fwd.many(self.model, &self.scratch, segs[0..windows.len], .all);
         fwd.profile = null;
         const t1 = now();
