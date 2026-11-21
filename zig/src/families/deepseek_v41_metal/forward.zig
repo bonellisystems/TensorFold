@@ -86,6 +86,9 @@ pub var group_experts = false;
 pub var wide = false;
 /// The rows from which a shared forward goes wide (below, the row kernels are as fast).
 pub var wide_rows: usize = 24;
+/// The streams from which a shared forward goes wide: fewer read too few rows a round to pay for a round's experts,
+/// which on real text are most of a layer's (measured: the row kernels win under about ten streams).
+pub var wide_streams: usize = 12;
 
 /// The chunk after this call's, its engram rows gathered on the host while this one runs on the GPU (`runChunk`).
 pub const Next = struct { tokens: []const u32, vis: ?*const Vis = null };
@@ -590,7 +593,7 @@ fn runSegs(m: *Model, s: *st.Scratch, segs: []const Seg, head: Head, dump: ?Dump
     var e = cb.compute(.concurrent);
     pending_expand = false;
     pending_topk = 0;
-    const x: Enc = .{ .ep = &e, .cbp = &cb, .m = m, .s = s, .rows = rows, .base = segs[0].cache.len, .units = rows >= nax_rows and (segs.len == 1 or prompts or (wide and rows >= wide_rows)), .segs = segs };
+    const x: Enc = .{ .ep = &e, .cbp = &cb, .m = m, .s = s, .rows = rows, .base = segs[0].cache.len, .units = rows >= nax_rows and (segs.len == 1 or prompts or (wide and segs.len >= wide_streams and rows >= wide_rows)), .segs = segs };
     x.pipe("ds_embed");
     x.buf(s.ids, 0, 0);
     x.tensor(w.embed, 1);

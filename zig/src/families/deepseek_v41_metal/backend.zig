@@ -83,6 +83,7 @@ pub const Metal = struct {
             const n = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
             if (n >= fwd.nax_rows) fwd.wide_rows = n;
         }
+        if (std.c.getenv("TF_DS_WIDE_STREAMS")) |v| fwd.wide_streams = std.fmt.parseInt(usize, std.mem.span(v), 10) catch fwd.wide_streams;
         if (std.c.getenv("TF_DS_BF16") != null) @import("kernels.zig").int8_experts = false;
         if (model.weights.stages != null) {
             out.drafts = try st.Scratch.initDraft(gpa, model.device, max_streams * c.draft_block);
@@ -195,6 +196,26 @@ pub const Metal = struct {
         }
         std.log.info("deepseek_v41: window ms by width 1 {d:.1}, 2 {d:.1}, 4 {d:.1}, 6 {d:.1}; a draft round {d:.1} ms", .{ self.costs[0].ms, self.costs[1].ms, self.costs[3].ms, self.costs[5].ms, self.draft_ms });
         for (self.shared, shared_runs) |cost, run| std.log.info("deepseek_v41: shared forward, {d} streams {d} rows: {d:.1} ms", .{ run[0], run[1], cost.ms });
+        if (std.c.getenv("TF_DS_PROFILE_CHUNK") != null) { // a lone prompt chunk by section, at depth one chunk
+            const n = self.scratch.rows;
+            var big = try st.Cache.initWith(self.gpa, self.model.device, 3 * n, true);
+            defer big.deinit();
+            const toks = try self.gpa.alloc(u32, 3 * n);
+            defer self.gpa.free(toks);
+            for (toks, 0..) |*id, i| id.* = @intCast((i * 7919 + 13) % c.vocab);
+            try fwd.run(self.model, &self.scratch, &big, toks[0..n], .none, null);
+            var sections: [fwd.sections.len]f64 = @splat(0);
+            const t0 = now();
+            try fwd.run(self.model, &self.scratch, &big, toks[n .. 2 * n], .none, null);
+            const plain = now() - t0;
+            fwd.profile = &sections;
+            try fwd.run(self.model, &self.scratch, &big, toks[2 * n ..], .none, null);
+            fwd.profile = null;
+            var total: f64 = 0;
+            for (sections) |v| total += v;
+            std.log.info("deepseek_v41 profile: a lone chunk of {d} rows: {d:.0} ms ({d:.0} tok/s); by section {d:.0} ms in all", .{ n, plain, @as(f64, @floatFromInt(n)) * 1e3 / plain, total * 1e3 });
+            for (sections, fwd.sections) |v, name| std.log.info("deepseek_v41 profile:   {s}: {d:.1} ms", .{ name, v * 1e3 });
+        }
         if (std.c.getenv("TF_DS_PROFILE") != null) { // GPU ms by section of shared forwards (each section its own waited buffer)
             for ([_][2]usize{ .{ 1, 1 }, .{ 1, 6 }, .{ 4, 4 }, .{ 16, 16 }, .{ 16, 64 }, .{ 1, 16 }, .{ 1, 32 }, .{ 1, 64 }, .{ 1, 96 } }) |run| {
                 const n = run[0];
