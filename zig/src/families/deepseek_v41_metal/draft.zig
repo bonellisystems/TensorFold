@@ -120,14 +120,15 @@ pub fn stageAttention(x: Enc, l: *const wts.Layer, reqs: []const DraftSeg, stage
     x.with();
     x.kvFinish(s.kv, a.kv_norm, freq, null);
     x.linear(a.wq_b, s.qr, 0, s.q, 0, n);
-    for (reqs, 0..) |r, i| {
+    for ([_]bool{ true, false }) |first| for (reqs, 0..) |r, i| {
         var v = x;
         v.rows = c.draft_block;
         v.base = r.at + 1;
         v.r0 = i * c.draft_block;
         v.comp_off = v.r0 * c.head_dim * 2;
-        v.attend(s.q, r.cache.stage_rings.?[stage], s.kv, s.draft_picks, c.draft_block, a.sink, s.o, @intCast(r.at), freq);
-    }
+        if (i > 0) x.with(); // the streams' halves side by side
+        if (first) v.attendSplit(s.q, r.cache.stage_rings.?[stage], s.kv, s.draft_picks, c.draft_block, @intCast(r.at), freq, true) else v.attendMerge(c.draft_block, a.sink, s.o, freq, true);
+    };
     x.woA(a.wo_a, n);
     x.linear(a.wo_b, s.oa, 0, s.branch, 0, n);
 }

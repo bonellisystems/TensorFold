@@ -36,6 +36,33 @@ pub const Metal = struct {
     draft_ms: f64 = 0,
     /// Prompt passes under way, a chunk a `prefillStepFn` call.
     fills: std.AutoHashMapUnmanaged(*lanes.Stream, Fill) = .empty,
+    /// TF_DS_ROUNDS: shared rounds' ms by part, logged every 50 (forward, picks, drafts, keep, between calls, chunks).
+    stat: Stat = .{},
+
+    const Stat = struct {
+        on: bool = false,
+        rounds: usize = 0,
+        rows: usize = 0,
+        streams: usize = 0,
+        fwd_ms: f64 = 0,
+        pick_ms: f64 = 0,
+        draft_ms: f64 = 0,
+        keep_ms: f64 = 0,
+        chunk_ms: f64 = 0,
+        start: f64 = 0,
+        profile: bool = false, // TF_DS_ROUNDS=2: each round's forward by section (slower: a waited buffer a section)
+        sections: [fwd.sections.len]f64 = @splat(0),
+
+        fn flush(t: *Stat) void {
+            if (!t.on or t.rounds < 50) return;
+            const n: f64 = @floatFromInt(t.rounds);
+            const wall = now() - t.start;
+            const known = t.fwd_ms + t.pick_ms + t.draft_ms + t.keep_ms + t.chunk_ms;
+            std.log.info("deepseek_v41 rounds: {d} rounds, {d:.1} streams {d:.1} rows a round; ms a round: {d:.1} in all, forward {d:.1}, picks {d:.1}, drafts {d:.1}, keep {d:.1}, prompt chunks {d:.1}, other {d:.1}", .{ t.rounds, @as(f64, @floatFromInt(t.streams)) / n, @as(f64, @floatFromInt(t.rows)) / n, wall / n, t.fwd_ms / n, t.pick_ms / n, t.draft_ms / n, t.keep_ms / n, t.chunk_ms / n, (wall - known) / n });
+            if (t.profile) for (t.sections, fwd.sections) |v, name| std.log.info("deepseek_v41 rounds:   {s}: {d:.2} ms", .{ name, v * 1e3 / n });
+            t.* = .{ .on = true, .start = now(), .profile = t.profile };
+        }
+    };
 
     /// A prompt pass's next row and its images' rows.
     const Fill = struct { at: usize, vis: ?fwd.Vis };
@@ -46,6 +73,7 @@ pub const Metal = struct {
         out.* = .{ .gpa = gpa, .model = model, .options = options, .scratch = try st.Scratch.init(gpa, model.device, @min(options.chunk, st.max_rows)), .drafts = null };
         errdefer out.scratch.deinit();
         if (std.c.getenv("TF_DS_GROUP") != null) fwd.group_experts = true;
+        if (std.c.getenv("TF_DS_ROUNDS") != null) out.stat = .{ .on = true, .start = now(), .profile = std.mem.eql(u8, std.mem.span(std.c.getenv("TF_DS_ROUNDS").?), "2") };
         if (std.c.getenv("TF_DS_WIDE")) |v| {
             fwd.wide = true;
             const n = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
@@ -211,6 +239,8 @@ pub const Metal = struct {
     /// The next chunk of the stream's prompt, its caches made (and a kept prefix restored) before the first.
     fn chunk(self: *Metal, stream: *lanes.Stream) !bool {
         errdefer releaseFn(self, stream);
+        const t0 = now();
+        defer self.stat.chunk_ms += now() - t0;
         const ids = stream.prompt();
         const fill = self.fills.getPtr(stream) orelse try self.begin(stream);
         // a lone stream takes the widest chunk; beside other streams (they decode between chunks) the shared one
@@ -340,14 +370,14 @@ pub const Metal = struct {
         const self = cast(ptr);
         const cache = try self.cacheOf(stream);
         if (position != cache.len) return error.InvalidDeepseekPosition;
-        return try draw(self.gpa, cache.logits.slice(u16, c.vocab), stream.sampling, position, &.{});
+        return try pick(self.gpa, cache.logits.slice(u16, c.vocab), stream.sampling, position, &.{});
     }
 
     fn firstMaskedFn(ptr: *anyopaque, stream: *lanes.Stream, position: u64, mask: []const u32) !u64 {
         const self = cast(ptr);
         const cache = try self.cacheOf(stream);
         if (position != cache.len) return error.InvalidDeepseekPosition;
-        return try draw(self.gpa, cache.logits.slice(u16, c.vocab), stream.sampling, position, mask);
+        return try pick(self.gpa, cache.logits.slice(u16, c.vocab), stream.sampling, position, mask);
     }
 
     fn queueFn(ptr: *anyopaque, stream: *lanes.Stream, feed: be.Feed, position: u64) !u64 {
@@ -359,7 +389,7 @@ pub const Metal = struct {
             .handle => |h| @intCast(h),
         };
         try fwd.run(self.model, &self.scratch, cache, &.{token}, .last, null);
-        return try draw(self.gpa, cache.logits.slice(u16, c.vocab), stream.sampling, position, &.{});
+        return try pick(self.gpa, cache.logits.slice(u16, c.vocab), stream.sampling, position, &.{});
     }
 
     fn readFn(_: *anyopaque, handle: u64) !u32 {
@@ -396,13 +426,26 @@ pub const Metal = struct {
             g.* = .{ .cache = cache, .tokens = row_ids[0..rows], .r0 = r0 };
             r0 += rows;
         }
+        const t0 = now();
+        if (self.stat.profile) fwd.profile = &self.stat.sections;
+        defer fwd.profile = null;
         try fwd.many(self.model, &self.scratch, segs[0..windows.len], .all);
+        fwd.profile = null;
+        const t1 = now();
+        defer {
+            self.stat.rounds += 1;
+            self.stat.rows += r0;
+            self.stat.streams += windows.len;
+            self.stat.fwd_ms += t1 - t0;
+            self.stat.pick_ms += now() - t1;
+            self.stat.flush();
+        }
         for (windows, out, segs[0..windows.len]) |w, o, g| {
             const rows = g.tokens.len;
             const logits = self.scratch.logits.slice(u16, (g.r0 + rows) * c.vocab)[g.r0 * c.vocab ..];
             for (o.sampled, w.positions, 0..) |*t, p, r| {
                 const mask = if (w.masks.len > 0) w.masks[r * mask_words ..][0..mask_words] else &.{};
-                t.* = try draw(self.gpa, logits[r * c.vocab ..][0..c.vocab], w.stream.sampling, p, mask);
+                t.* = try pick(self.gpa, logits[r * c.vocab ..][0..c.vocab], w.stream.sampling, p, mask);
             }
             @memcpy(o.drafts, g.tokens[1..rows]);
             g.cache.held_n = 0;
@@ -412,6 +455,8 @@ pub const Metal = struct {
     /// A window's kept rows are a prefix of it: the cache goes back to them (everything it holds is by position).
     fn keepFn(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) !void {
         const self = cast(ptr);
+        const t0 = now();
+        defer self.stat.keep_ms += now() - t0;
         for (windows, paths) |w, path| {
             for (path, 0..) |r, k| if (r != k) return error.UnsupportedDeepseekTree;
             const cache = try self.cacheOf(w.stream);
@@ -451,6 +496,8 @@ pub const Metal = struct {
             n += 1;
         }
         if (n == 0) return;
+        const t0 = now();
+        defer self.stat.draft_ms += now() - t0;
         try fwd.draftMany(self.model, &self.drafts.?, reqs[0..n]);
         for (reqs[0..n], depths[0..n]) |r, d| r.cache.held_n = d;
     }
@@ -488,6 +535,39 @@ pub const Snaps = struct {
         snapshot.drop(metal(ptr).gpa, @ptrCast(@alignCast(saved)));
     }
 };
+
+/// `draw`, its greedy unmasked case vectorized (the same token: the first of the largest logits).
+fn pick(gpa: std.mem.Allocator, logits: []const u16, settings: ?lanes.Sampling, position: u64, mask: []const u32) !u32 {
+    const greedy = if (settings) |x| x.temperature <= 0 else true;
+    if (!greedy or mask.len != 0) return draw(gpa, logits, settings, position, mask);
+    const W = 32;
+    const V = @Vector(W, f32);
+    const U = @Vector(W, u32);
+    var best: f32 = -std.math.inf(f32);
+    var bad: @Vector(W, bool) = @splat(false);
+    var i: usize = 0;
+    while (i + W <= logits.len) : (i += W) {
+        const words: @Vector(W, u16) = logits[i..][0..W].*;
+        const bits: U = @as(U, words) << @splat(16);
+        bad = bad | ((bits & @as(U, @splat(0x7f800000))) == @as(U, @splat(0x7f800000)));
+        best = @max(best, @reduce(.Max, @as(V, @bitCast(bits))));
+    }
+    if (@reduce(.Or, bad)) return error.NonfiniteLfmLogits;
+    for (logits[i..]) |word| {
+        const x: f32 = @bitCast(@as(u32, word) << 16);
+        if (!std.math.isFinite(x)) return error.NonfiniteLfmLogits;
+        best = @max(best, x);
+    }
+    i = 0;
+    while (i + W <= logits.len) : (i += W) {
+        const words: @Vector(W, u16) = logits[i..][0..W].*;
+        const vals: V = @bitCast(@as(U, words) << @splat(16));
+        const hit = vals == @as(V, @splat(best));
+        if (@reduce(.Or, hit)) return @intCast(i + std.simd.firstTrue(hit).?);
+    }
+    for (logits[i..], i..) |word, id| if (@as(f32, @bitCast(@as(u32, word) << 16)) == best) return @intCast(id);
+    return error.NoAllowedLfmToken;
+}
 
 fn now() f64 {
     var t: std.c.timespec = undefined;

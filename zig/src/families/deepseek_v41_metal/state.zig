@@ -12,6 +12,8 @@ pub const max_rows = ring - c.window;
 pub const picks = c.index_topk;
 /// Rows that take the split attention (decode, windows, drafts), and its 16-key chunks a row.
 pub const split_rows = 16;
+/// Rows whose split attention partials the scratch holds side by side (several streams' windows, encoded together).
+pub const split_cap = 96;
 pub const split_chunks = (c.window + picks + 15) / 16;
 /// Routed slots a threadgroup of the prompt chunk's expert sort takes (v41_moe.metal's SORT_BLOCK).
 pub const sort_block = 256;
@@ -217,8 +219,8 @@ pub const Scratch = struct {
         out.iw = try m.alloc(rows * c.index_heads * 2);
         out.ik = try m.alloc(rows * c.index_dim * 2);
         out.scores = try m.alloc(score_bytes);
-        out.attn_po = try m.alloc(@min(rows, split_rows) * @as(usize, c.heads) * split_chunks * c.head_dim * 4);
-        out.attn_ml = try m.alloc(@min(rows, split_rows) * @as(usize, c.heads) * split_chunks * 8);
+        out.attn_po = try m.alloc(@min(rows, split_cap) * @as(usize, c.heads) * split_chunks * c.head_dim * 4);
+        out.attn_ml = try m.alloc(@min(rows, split_cap) * @as(usize, c.heads) * split_chunks * 8);
         out.blocks = try m.alloc(if (score_bytes == 0) 0 else score_bytes / 4 + rows * 4); // rows by keys / 8 + 1
         out.keep = try m.alloc(rows * c.candidate_blocks * 4);
         out.picks = try m.alloc(rows * picks * 4);

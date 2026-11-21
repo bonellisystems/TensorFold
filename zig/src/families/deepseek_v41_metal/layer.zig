@@ -59,9 +59,24 @@ fn attention(x: Enc, layer: usize, l: *const wts.Layer) !void {
     }
     try x.cut(2);
     // sparse attention over each stream's window and picks, then the output's RoPE taken back
-    for (x.segs) |g| {
+    const picks: usize = if (si != null) st.picks else 0;
+    const apart = x.segs.len > 1 and for (x.segs) |g| {
+        if (!x.of(g).splitApart()) break false;
+    } else true;
+    if (apart) {
+        // several streams: their halves side by side, each stream's partials at its own scratch rows
+        for (x.segs, 0..) |g, i| {
+            const comp = if (si) |k| g.cache.sources[k].latents else g.cache.windows[layer];
+            if (i > 0) x.with();
+            x.of(g).attendSplit(s.q, g.cache.windows[layer], comp, s.picks, picks, -1, freq, true);
+        }
+        for (x.segs, 0..) |g, i| {
+            if (i > 0) x.with();
+            x.of(g).attendMerge(picks, a.sink, s.o, freq, true);
+        }
+    } else for (x.segs) |g| {
         const comp = if (si) |k| g.cache.sources[k].latents else g.cache.windows[layer]; // unread without picks
-        x.of(g).attend(s.q, g.cache.windows[layer], comp, s.picks, if (si != null) st.picks else 0, a.sink, s.o, -1, freq);
+        x.of(g).attend(s.q, g.cache.windows[layer], comp, s.picks, picks, a.sink, s.o, -1, freq);
     }
     try x.cut(3);
     // the grouped low-rank output: block-diagonal wo_a, wo_b

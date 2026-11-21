@@ -283,7 +283,6 @@ pub const Enc = struct {
     pub fn attend(self: Enc, q: Buffer, ring: Buffer, comp: Buffer, picks_buf: Buffer, picks: usize, sink: wts.Tensor, o: Buffer, window_end: i32, freq: Buffer) void {
         const s = self.s;
         const aa = AttnArgs{ .first_pos = @intCast(self.base), .ring = st.ring, .window = c.window, .picks = @intCast(picks), .scale = 1.0 / @sqrt(@as(f32, c.head_dim)), .window_end = window_end };
-        const qo = c.heads * c.head_dim * 2;
         if (self.units and self.rows >= nax_rows) {
             self.rope(q, self.rows, c.heads, c.head_dim, s.pos, freq, false);
             const tensor_attend = self.m.kernels.attend_nax; // on the tensor units when the GPU has them
@@ -303,23 +302,45 @@ pub const Enc = struct {
             self.fp8(o, self.rows, c.heads * c.head_dim);
             return;
         }
+        self.attendSplit(q, ring, comp, picks_buf, picks, window_end, freq, false);
+        self.attendMerge(picks, sink, o, freq, false);
+    }
+
+    /// Whether this view's rows take the split attention with their partials at their own scratch rows (`apart`).
+    pub fn splitApart(self: Enc) bool {
+        return !(self.units and self.rows >= nax_rows) and self.r0 + self.rows <= st.split_cap and self.r0 + self.rows <= self.s.rows;
+    }
+
+    /// The split attention's first half: the rows' chunk partials. `apart`: at the view's own scratch rows, so several
+    /// streams' halves run side by side (`with`).
+    pub fn attendSplit(self: Enc, q: Buffer, ring: Buffer, comp: Buffer, picks_buf: Buffer, picks: usize, window_end: i32, freq: Buffer, apart: bool) void {
+        const s = self.s;
+        const aa = AttnArgs{ .first_pos = @intCast(self.base), .ring = st.ring, .window = c.window, .picks = @intCast(picks), .scale = 1.0 / @sqrt(@as(f32, c.head_dim)), .window_end = window_end };
         const chunks: usize = (c.window + picks + 15) / 16;
+        const r: usize = if (apart) self.r0 else 0;
         self.pipe("ds_attend_split");
-        self.at(q, qo, 0);
+        self.at(q, c.heads * c.head_dim * 2, 0);
         self.buf(ring, 0, 1);
         self.buf(comp, self.comp_off, 2);
         self.at(picks_buf, picks * 4, 3);
-        self.buf(s.attn_po, 0, 4);
-        self.buf(s.attn_ml, 0, 5);
+        self.buf(s.attn_po, r * c.heads * st.split_chunks * c.head_dim * 4, 4);
+        self.buf(s.attn_ml, r * c.heads * st.split_chunks * 8, 5);
         self.args(aa, 6);
         self.at(s.pos, 4, 7);
         self.buf(freq, 0, 8);
         self.groups(.{ c.heads / split_heads, chunks, self.rows }, .{ split_heads * 32, 1, 1 });
+    }
+
+    /// The split attention's second half: the partials merged into the rows' outputs.
+    pub fn attendMerge(self: Enc, picks: usize, sink: wts.Tensor, o: Buffer, freq: Buffer, apart: bool) void {
+        const s = self.s;
+        const chunks: usize = (c.window + picks + 15) / 16;
+        const r: usize = if (apart) self.r0 else 0;
         self.pipe("ds_attend_merge");
-        self.buf(s.attn_po, 0, 0);
-        self.buf(s.attn_ml, 0, 1);
+        self.buf(s.attn_po, r * c.heads * st.split_chunks * c.head_dim * 4, 0);
+        self.buf(s.attn_ml, r * c.heads * st.split_chunks * 8, 1);
         self.tensor(sink, 2);
-        self.at(o, qo, 3);
+        self.at(o, c.heads * c.head_dim * 2, 3);
         self.args(@as(i32, @intCast(chunks)), 4);
         self.at(s.pos, 4, 5);
         self.buf(freq, 0, 6);
