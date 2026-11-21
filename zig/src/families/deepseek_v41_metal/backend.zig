@@ -187,7 +187,8 @@ pub const Metal = struct {
                 best = @min(best, now() - t0);
                 for (caches[0..n]) |cc| cc.len = base;
             }
-            cost.* = .{ .width = @intCast(run[1]), .ms = best };
+            const went_wide = fwd.wide and n >= fwd.wide_streams and run[1] >= fwd.wide_rows;
+            cost.* = .{ .width = @intCast(run[1]), .ms = if (went_wide) best * fwd.wide_real else best };
         }
         { // every stream's draft round in one batch
             var outs: [max_streams][c.draft_block]u32 = undefined;
