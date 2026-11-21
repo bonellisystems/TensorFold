@@ -19,6 +19,8 @@ pub const Head = enum { last, all, none };
 
 /// One DSpark round (draft.zig).
 pub const draft = dspark.draft;
+pub const draftMany = dspark.draftMany;
+pub const DraftSeg = dspark.DraftSeg;
 
 /// Per-layer outputs a check reads back (the streams after each block), or null.
 pub const Dump = struct { layers: []Buffer };
@@ -76,8 +78,13 @@ pub var pending_topk: i32 = 0;
 pub const sections = [_][]const u8{ "boundaries", "attn proj", "compress+index", "attend", "attn out", "route", "experts", "shared", "engram", "head", "host engram (CPU)", "engram ahead (CPU)" };
 /// A lone stream's prompt chunk scores its index keys on the tensor units (a check turns them off: DS_INDEX_ROWS).
 pub var index_nax = true;
-/// A window's routed slots grouped by expert, so slots that share one read its weights once (TF_DS_NO_GROUP turns it off).
-pub var group_experts = true;
+/// A window's routed slots grouped by expert, so slots that share one read its weights once (TF_DS_GROUP turns it on: measured slower, the row kernels being compute-bound).
+pub var group_experts = false;
+/// Shared forwards of `nax_rows` rows or more take the tensor units, as a lone prompt chunk does (TF_DS_WIDE): their
+/// logits then differ from the row kernels' (the prompt path's arithmetic), so a stream no longer matches itself alone.
+pub var wide = false;
+/// The rows from which a shared forward goes wide (below, the row kernels are as fast).
+pub var wide_rows: usize = 24;
 
 /// The chunk after this call's, its engram rows gathered on the host while this one runs on the GPU (`runChunk`).
 pub const Next = struct { tokens: []const u32, vis: ?*const Vis = null };
@@ -92,6 +99,7 @@ pub const Enc = struct {
     r0: usize = 0, // a stream's view: its first scratch row, where its row-indexed buffers bind
     units: bool = false, // a lone stream's prompt chunk: the tensor units (shared forwards keep the row kernels)
     segs: []const Seg = &.{}, // the streams of the forward, in scratch row order
+    comp_off: usize = 0, // a draft stream's view: where its own keys start in the compressed keys `attend` reads
 
     /// The view of one stream's rows: its position, its scratch rows.
     pub fn of(self: Enc, g: Seg) Enc {
@@ -299,7 +307,7 @@ pub const Enc = struct {
         self.pipe("ds_attend_split");
         self.at(q, qo, 0);
         self.buf(ring, 0, 1);
-        self.buf(comp, 0, 2);
+        self.buf(comp, self.comp_off, 2);
         self.at(picks_buf, picks * 4, 3);
         self.buf(s.attn_po, 0, 4);
         self.buf(s.attn_ml, 0, 5);
@@ -533,7 +541,7 @@ fn runSegs(m: *Model, s: *st.Scratch, segs: []const Seg, head: Head, dump: ?Dump
     var e = cb.compute(.concurrent);
     pending_expand = false;
     pending_topk = 0;
-    const x: Enc = .{ .ep = &e, .cbp = &cb, .m = m, .s = s, .rows = rows, .base = segs[0].cache.len, .units = segs.len == 1 and rows >= nax_rows, .segs = segs };
+    const x: Enc = .{ .ep = &e, .cbp = &cb, .m = m, .s = s, .rows = rows, .base = segs[0].cache.len, .units = rows >= nax_rows and (segs.len == 1 or (wide and rows >= wide_rows)), .segs = segs };
     x.pipe("ds_embed");
     x.buf(s.ids, 0, 0);
     x.tensor(w.embed, 1);

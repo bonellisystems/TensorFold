@@ -45,9 +45,15 @@ pub const Metal = struct {
         errdefer gpa.destroy(out);
         out.* = .{ .gpa = gpa, .model = model, .options = options, .scratch = try st.Scratch.init(gpa, model.device, @min(options.chunk, st.max_rows)), .drafts = null };
         errdefer out.scratch.deinit();
-        if (std.c.getenv("TF_DS_NO_GROUP") != null) fwd.group_experts = false;
+        if (std.c.getenv("TF_DS_GROUP") != null) fwd.group_experts = true;
+        if (std.c.getenv("TF_DS_WIDE")) |v| {
+            fwd.wide = true;
+            const n = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
+            if (n >= fwd.nax_rows) fwd.wide_rows = n;
+        }
+        if (std.c.getenv("TF_DS_BF16") != null) @import("kernels.zig").int8_experts = false;
         if (model.weights.stages != null) {
-            out.drafts = try st.Scratch.initDraft(gpa, model.device, 8);
+            out.drafts = try st.Scratch.initDraft(gpa, model.device, max_streams * c.draft_block);
             try out.time();
         }
         return out;
@@ -85,7 +91,7 @@ pub const Metal = struct {
             .batch_rows = max_streams * window_rows,
             .max_streams = max_streams,
             .shared_costs = &self.shared,
-            .draft_step_ms = self.draft_ms, // the head drafts a shared round's streams one after another
+            .draft_streams = true, // a shared round's streams draft in one batch (forward.draftMany)
             .streams_exact = true,
         };
     }
@@ -141,10 +147,24 @@ pub const Metal = struct {
             }
             cost.* = .{ .width = @intCast(run[1]), .ms = best };
         }
+        { // every stream's draft round in one batch
+            var outs: [max_streams][c.draft_block]u32 = undefined;
+            var dr: [max_streams]fwd.DraftSeg = undefined;
+            for (&dr, caches, &outs) |*d, cc, *o| d.* = .{ .cache = cc, .token = ids[0], .at = base - 1, .out = o };
+            for ([_]usize{ 4, 8, max_streams }) |n| {
+                best = std.math.floatMax(f64);
+                for (0..3) |_| {
+                    const t0 = now();
+                    try fwd.draftMany(self.model, &self.drafts.?, dr[0..n]);
+                    best = @min(best, now() - t0);
+                }
+                std.log.info("deepseek_v41: a draft round of {d} streams: {d:.1} ms", .{ n, best });
+            }
+        }
         std.log.info("deepseek_v41: window ms by width 1 {d:.1}, 2 {d:.1}, 4 {d:.1}, 6 {d:.1}; a draft round {d:.1} ms", .{ self.costs[0].ms, self.costs[1].ms, self.costs[3].ms, self.costs[5].ms, self.draft_ms });
         for (self.shared, shared_runs) |cost, run| std.log.info("deepseek_v41: shared forward, {d} streams {d} rows: {d:.1} ms", .{ run[0], run[1], cost.ms });
         if (std.c.getenv("TF_DS_PROFILE") != null) { // GPU ms by section of shared forwards (each section its own waited buffer)
-            for ([_][2]usize{ .{ 1, 1 }, .{ 1, 6 }, .{ 4, 4 }, .{ 16, 16 }, .{ 16, 64 } }) |run| {
+            for ([_][2]usize{ .{ 1, 1 }, .{ 1, 6 }, .{ 4, 4 }, .{ 16, 16 }, .{ 16, 64 }, .{ 1, 16 }, .{ 1, 32 }, .{ 1, 64 }, .{ 1, 96 } }) |run| {
                 const n = run[0];
                 const each = run[1] / n;
                 var segs: [max_streams]fwd.Seg = undefined;
@@ -402,9 +422,13 @@ pub const Metal = struct {
         }
     }
 
-    /// The head drafts from the stream's last kept row with its pending token; `depth` of the five are held.
+    /// The head drafts from each stream's last kept row with its pending token, the streams in one batch; `depth` of
+    /// a stream's five are held.
     fn draftFn(ptr: *anyopaque, requests: []const be.DraftRequest) !void {
         const self = cast(ptr);
+        var reqs: [max_streams]fwd.DraftSeg = undefined;
+        var depths: [max_streams]usize = undefined;
+        var n: usize = 0;
         for (requests) |r| {
             if (r.early or r.lanes != null or r.ranks) return error.UnsupportedDeepseekDraft;
             const cache = try self.cacheOf(r.stream);
@@ -416,15 +440,19 @@ pub const Metal = struct {
             }
             if (r.depth == 0) continue;
             if (self.drafts == null) return error.DeepseekCheckpointHasNoDraftHead;
-            const ds = &self.drafts.?;
             const token: u32 = if (r.first) |f| switch (f) {
                 .value => |v| v,
                 .handle => |h| @intCast(h),
             } else if (r.follow.len > 0) r.follow[r.follow.len - 1] else return error.DeepseekDraftOutOfStep;
             if (r.position != cache.len + 1) return error.DeepseekDraftOutOfStep;
-            try fwd.draft(self.model, ds, cache, token, cache.len - 1, &cache.held);
-            cache.held_n = @min(r.depth, c.draft_block);
+            if (n == max_streams) return error.UnsupportedDeepseekDraft;
+            reqs[n] = .{ .cache = cache, .token = token, .at = cache.len - 1, .out = &cache.held };
+            depths[n] = @min(r.depth, c.draft_block);
+            n += 1;
         }
+        if (n == 0) return;
+        try fwd.draftMany(self.model, &self.drafts.?, reqs[0..n]);
+        for (reqs[0..n], depths[0..n]) |r, d| r.cache.held_n = d;
     }
 
     fn releaseFn(ptr: *anyopaque, stream: *lanes.Stream) void {

@@ -259,10 +259,12 @@ pub const Scratch = struct {
         out.img = try m.alloc(rows * 4);
         out.img_code = try m.alloc(rows * 4);
         out.mainx = try m.alloc(rows * c.hidden * 2);
-        out.draft_ids = try m.alloc((c.draft_block + 1) * 4);
-        out.draft_picks = try m.alloc(c.draft_block * c.draft_block * 4);
-        for (out.draft_picks.slice(i32, c.draft_block * c.draft_block), 0..) |*v, i| v.* = @intCast(i % c.draft_block);
-        out.markov_part = try m.alloc((c.vocab + 255) / 256 * 8);
+        // a draft round's streams, five rows each: their ids, own-key picks and argmax parts side by side
+        const dstreams = @max(1, rows / c.draft_block);
+        out.draft_ids = try m.alloc(dstreams * (c.draft_block + 1) * 4);
+        out.draft_picks = try m.alloc(@max(rows, c.draft_block) * c.draft_block * 4);
+        for (out.draft_picks.slice(i32, @max(rows, c.draft_block) * c.draft_block), 0..) |*v, i| v.* = @intCast(i % c.draft_block);
+        out.markov_part = try m.alloc(dstreams * ((c.vocab + 255) / 256) * 8);
         return out;
     }
 
