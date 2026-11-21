@@ -15,7 +15,8 @@ const kern = @import("kernels.zig");
 const ahead = @import("ahead.zig");
 const Buffer = mtl.Buffer;
 
-pub const Head = enum { last, all, none };
+/// `lasts`: each stream's last row (several prompts in one pass), stream i's logits at scratch row i.
+pub const Head = enum { last, all, none, lasts };
 
 /// One DSpark round (draft.zig).
 pub const draft = dspark.draft;
@@ -306,6 +307,26 @@ pub const Enc = struct {
         self.attendMerge(picks, sink, o, freq, false);
     }
 
+    /// A wide shared forward's attention for one stream's rows on the tensor units (the prompt path's kernel), q
+    /// already RoPE'd and o's RoPE and fp8 still to take back (layer.attention does both over all the rows).
+    pub fn attendTensor(self: Enc, q: Buffer, ring: Buffer, comp: Buffer, picks_buf: Buffer, picks: usize, sink: wts.Tensor, o: Buffer) void {
+        const aa = AttnArgs{ .first_pos = @intCast(self.base), .ring = st.ring, .window = c.window, .picks = @intCast(picks), .scale = 1.0 / @sqrt(@as(f32, c.head_dim)), .window_end = -1 };
+        const qo = c.heads * c.head_dim * 2;
+        const tensor_attend = self.m.kernels.attend_nax;
+        if (tensor_attend) |p| {
+            skipping = skips("ds_attend_nax");
+            self.ep.*.setPipeline(p);
+        } else self.pipe("ds_attend_rows");
+        self.at(q, qo, 0);
+        self.buf(ring, 0, 1);
+        self.buf(comp, 0, 2);
+        self.at(picks_buf, picks * 4, 3);
+        self.tensor(sink, 4);
+        self.at(o, qo, 5);
+        self.args(aa, 6);
+        if (tensor_attend != null) self.groups(.{ c.heads / 16, self.rows, 1 }, .{ 128, 1, 1 }) else self.groups(.{ c.heads / 8, self.rows, 1 }, .{ 512, 1, 1 });
+    }
+
     /// Whether this view's rows take the split attention with their partials at their own scratch rows (`apart`).
     pub fn splitApart(self: Enc) bool {
         return !(self.units and self.rows >= nax_rows) and self.r0 + self.rows <= st.split_cap and self.r0 + self.rows <= self.s.rows;
@@ -494,12 +515,12 @@ pub fn run(m: *Model, s: *st.Scratch, cache: *st.Cache, tokens: []const u32, hea
 
 /// `run` over prompt rows that may lie in image spans (`vis`): their rows are the tower's, not the token embedding.
 pub fn runWith(m: *Model, s: *st.Scratch, cache: *st.Cache, tokens: []const u32, head: Head, dump: ?Dump, vis: ?*const Vis) !void {
-    return runSegs(m, s, &.{.{ .cache = cache, .tokens = tokens }}, head, dump, vis, null);
+    return runSegs(m, s, &.{.{ .cache = cache, .tokens = tokens }}, head, dump, vis, null, false);
 }
 
 /// `runWith` for a prompt pass's chunk: `next`, the chunk after it, has its engram rows gathered while this one runs.
 pub fn runChunk(m: *Model, s: *st.Scratch, cache: *st.Cache, tokens: []const u32, head: Head, vis: ?*const Vis, next: ?Next) !void {
-    return runSegs(m, s, &.{.{ .cache = cache, .tokens = tokens }}, head, null, vis, next);
+    return runSegs(m, s, &.{.{ .cache = cache, .tokens = tokens }}, head, null, vis, next, false);
 }
 
 /// A stream's rows in a forward: its cache, its tokens, from scratch row `r0` (the rows of the streams before it).
@@ -507,10 +528,17 @@ pub const Seg = struct { cache: *st.Cache, tokens: []const u32, r0: usize = 0 };
 
 /// Several streams' rows in one forward, each stream's attention on its own rows (row kernels: each matches alone).
 pub fn many(m: *Model, s: *st.Scratch, segs: []const Seg, head: Head) !void {
-    return runSegs(m, s, segs, head, null, null, null);
+    return runSegs(m, s, segs, head, null, null, null, false);
 }
 
-fn runSegs(m: *Model, s: *st.Scratch, segs: []const Seg, head: Head, dump: ?Dump, vis: ?*const Vis, next: ?Next) !void {
+/// Several streams' whole prompts in one pass on the tensor units, as each alone takes them (each of `nax_rows`
+/// rows or more): every stream's last row's logits to its cache.
+pub fn manyPrompts(m: *Model, s: *st.Scratch, segs: []const Seg) !void {
+    for (segs) |g| if (g.tokens.len < nax_rows) return error.DeepseekSharedForward;
+    return runSegs(m, s, segs, .lasts, null, null, null, true);
+}
+
+fn runSegs(m: *Model, s: *st.Scratch, segs: []const Seg, head: Head, dump: ?Dump, vis: ?*const Vis, next: ?Next, prompts: bool) !void {
     var rows: usize = 0;
     for (segs) |g| {
         if (g.r0 != rows or g.tokens.len == 0 or g.tokens.len > st.max_rows) return error.DeepseekRowsExceeded;
@@ -562,7 +590,7 @@ fn runSegs(m: *Model, s: *st.Scratch, segs: []const Seg, head: Head, dump: ?Dump
     var e = cb.compute(.concurrent);
     pending_expand = false;
     pending_topk = 0;
-    const x: Enc = .{ .ep = &e, .cbp = &cb, .m = m, .s = s, .rows = rows, .base = segs[0].cache.len, .units = rows >= nax_rows and (segs.len == 1 or (wide and rows >= wide_rows)), .segs = segs };
+    const x: Enc = .{ .ep = &e, .cbp = &cb, .m = m, .s = s, .rows = rows, .base = segs[0].cache.len, .units = rows >= nax_rows and (segs.len == 1 or prompts or (wide and rows >= wide_rows)), .segs = segs };
     x.pipe("ds_embed");
     x.buf(s.ids, 0, 0);
     x.tensor(w.embed, 1);
@@ -612,6 +640,7 @@ fn runSegs(m: *Model, s: *st.Scratch, segs: []const Seg, head: Head, dump: ?Dump
         .none => {},
         .last => x.linear(w.head, s.normed, (rows - 1) * c.hidden * 2, s.logits, 0, 1),
         .all => x.linear(w.head, s.normed, 0, s.logits, 0, rows),
+        .lasts => for (segs, 0..) |g, i| x.linear(w.head, s.normed, (g.r0 + g.tokens.len - 1) * c.hidden * 2, s.logits, i * c.vocab * 2, 1),
     }
     e.end();
     var t_commit: std.c.timespec = undefined;
@@ -638,11 +667,11 @@ fn runSegs(m: *Model, s: *st.Scratch, segs: []const Seg, head: Head, dump: ?Dump
         if (cb.failure()) |why| std.log.err("deepseek_v41: the forward failed: {s}", .{why});
         return error.DeepseekGpuFailed;
     }
-    for (segs) |g| {
+    for (segs, 0..) |g, seg_i| {
         const n = g.tokens.len;
         g.cache.len += n;
         if (head != .none) {
-            const last = if (head == .last) 0 else g.r0 + n - 1;
+            const last = if (head == .last) 0 else if (head == .lasts) seg_i else g.r0 + n - 1;
             @memcpy(g.cache.logits.contents()[0 .. c.vocab * 2], (s.logits.contents() + last * c.vocab * 2)[0 .. c.vocab * 2]);
         }
         g.cache.last_start = g.cache.len - n;

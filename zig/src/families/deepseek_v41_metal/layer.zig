@@ -63,7 +63,17 @@ fn attention(x: Enc, layer: usize, l: *const wts.Layer) !void {
     const apart = x.segs.len > 1 and for (x.segs) |g| {
         if (!x.of(g).splitApart()) break false;
     } else true;
-    if (apart) {
+    if (x.units and x.segs.len > 1) {
+        // a wide shared forward: each stream's rows over its own keys on the tensor units, side by side
+        x.rope(s.q, rows, c.heads, c.head_dim, s.pos, freq, false);
+        for (x.segs, 0..) |g, i| {
+            const comp = if (si) |k| g.cache.sources[k].latents else g.cache.windows[layer];
+            if (i > 0) x.with();
+            x.of(g).attendTensor(s.q, g.cache.windows[layer], comp, s.picks, picks, a.sink, s.o);
+        }
+        x.rope(s.o, rows, c.heads, c.head_dim, s.pos, freq, true);
+        x.fp8(s.o, rows, c.heads * c.head_dim);
+    } else if (apart) {
         // several streams: their halves side by side, each stream's partials at its own scratch rows
         for (x.segs, 0..) |g, i| {
             const comp = if (si) |k| g.cache.sources[k].latents else g.cache.windows[layer];

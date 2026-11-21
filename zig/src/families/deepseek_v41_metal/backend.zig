@@ -20,6 +20,9 @@ pub const window_rows = 1 + c.draft_block;
 /// Streams a shared forward takes at most.
 pub const max_streams = 16;
 /// Shared forwards timed at load: streams and their total rows, split evenly over the streams.
+/// Prompts of at most this many tokens go several in one pass when they arrive together (TF_DS_NO_BATCH_PROMPTS: off).
+const many_rows = 1024;
+var batch_prompts = true;
 const shared_runs = [_][2]usize{ .{ 4, 8 }, .{ 4, 12 }, .{ 4, 16 }, .{ 4, 24 }, .{ 8, 32 }, .{ 8, 48 }, .{ 16, 64 }, .{ 16, 96 } };
 
 pub const Metal = struct {
@@ -73,6 +76,7 @@ pub const Metal = struct {
         out.* = .{ .gpa = gpa, .model = model, .options = options, .scratch = try st.Scratch.init(gpa, model.device, @min(options.chunk, st.max_rows)), .drafts = null };
         errdefer out.scratch.deinit();
         if (std.c.getenv("TF_DS_GROUP") != null) fwd.group_experts = true;
+        if (std.c.getenv("TF_DS_NO_BATCH_PROMPTS") != null) batch_prompts = false;
         if (std.c.getenv("TF_DS_ROUNDS") != null) out.stat = .{ .on = true, .start = now(), .profile = std.mem.eql(u8, std.mem.span(std.c.getenv("TF_DS_ROUNDS").?), "2") };
         if (std.c.getenv("TF_DS_WIDE")) |v| {
             fwd.wide = true;
@@ -214,7 +218,7 @@ pub const Metal = struct {
     }
 
     pub fn backend(self: *Metal) be.Backend {
-        return .{ .ptr = self, .vtable = &.{ .prefill = prefillFn, .prefill_step = prefillStepFn, .first = firstFn, .first_masked = firstMaskedFn, .queue = queueFn, .read = readFn, .verify = verifyFn, .keep = keepFn, .draft = draftFn, .held = heldFn, .release = releaseFn, .reports_fill = true } };
+        return .{ .ptr = self, .vtable = &.{ .prefill = prefillFn, .prefill_step = prefillStepFn, .prefill_many = prefillManyFn, .many_rows = many_rows, .first = firstFn, .first_masked = firstMaskedFn, .queue = queueFn, .read = readFn, .verify = verifyFn, .keep = keepFn, .draft = draftFn, .held = heldFn, .release = releaseFn, .reports_fill = true } };
     }
 
     fn cast(ptr: *anyopaque) *Metal {
@@ -228,6 +232,45 @@ pub const Metal = struct {
     /// The whole prompt pass: the chunks `prefillStepFn` takes one a call, run back to back.
     fn prefillFn(ptr: *anyopaque, stream: *lanes.Stream) !void {
         while (!try cast(ptr).chunk(stream)) {}
+    }
+
+    /// Several short prompts in one pass (each as it would go alone: whole, on the tensor units); false: each alone.
+    fn prefillManyFn(ptr: *anyopaque, ss: []const *lanes.Stream) !bool {
+        const self = cast(ptr);
+        if (!batch_prompts or ss.len < 2 or ss.len > max_streams) return false;
+        var total: usize = 0;
+        for (ss) |s| {
+            const n = s.prompt().len;
+            if (n < fwd.nax_rows or n > many_rows or s.images.len > 0 or s.reuse.saved != null or self.caches.contains(s)) return false;
+            for (s.reuse.marks) |m| if (m < n) return false; // a state to keep inside the prompt: it goes alone, in chunks
+            total += n;
+        }
+        if (total > self.scratch.rows) return false;
+        const t0 = now();
+        defer self.stat.chunk_ms += now() - t0;
+        var begun: usize = 0;
+        errdefer for (ss[0..begun]) |s| releaseFn(self, s);
+        for (ss) |s| {
+            _ = self.begin(s) catch |e| {
+                for (ss[0..begun]) |b| releaseFn(self, b);
+                begun = 0;
+                if (e == error.LaneMemory) return false;
+                return e;
+            };
+            begun += 1;
+        }
+        var segs: [max_streams]fwd.Seg = undefined;
+        var r0: usize = 0;
+        for (ss, segs[0..ss.len]) |s, *g| {
+            g.* = .{ .cache = try self.cacheOf(s), .tokens = s.prompt(), .r0 = r0 };
+            r0 += s.prompt().len;
+        }
+        try fwd.manyPrompts(self.model, &self.scratch, segs[0..ss.len]);
+        for (ss) |s| {
+            s.fill_at.store(@intCast(s.prompt().len), .monotonic);
+            self.endFill(s);
+        }
+        return true;
     }
 
     /// One chunk of the prompt pass, the other streams' rounds running between calls; true once the prompt is in.
