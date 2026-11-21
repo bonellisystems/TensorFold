@@ -14,6 +14,7 @@ const am = @import("../../core/affine_mm.zig");
 const RouteArgs = extern struct { experts: i32, topk: i32, scale: f32 };
 const GluArgs = extern struct { width: i32, weighted: i32, limit: f32 };
 const SortArgs = extern struct { slots: i32, experts: i32 };
+const GroupArgs = extern struct { slots: i32, experts: i32, mb: i32 };
 
 /// Routed experts (row kernels by id) and the shared expert, summed in expert order as the reference does.
 pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
@@ -89,6 +90,22 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
         x.fence();
         if (int8) am.bindScales(e, xa);
         am.gatherTo(e, p, if (int8) xq else act, sums, fwd.matrix(mo.w2.one), offs, fwd.Ref{ .buf = s.experts }, order, @intCast(slots), @intCast(experts));
+    } else if (fwd.group_experts and rows > 1 and experts <= 1024) {
+        // a window's (or several streams') slots grouped by expert: the slots that share one read its weights once
+        x.pipe("ds_group_units");
+        x.buf(s.route_pick, 0, 0);
+        x.buf(s.units, 0, 1);
+        x.args(GroupArgs{ .slots = @intCast(slots), .experts = @intCast(experts), .mb = row.unit_slots }, 2);
+        x.threads(.{ 1, 1, 1 }, .{ 1, 1, 1 });
+        x.grouped(mo.w1, slots, s.normed, s.units, s.gate);
+        x.with();
+        x.grouped(mo.w3, slots, s.normed, s.units, s.up);
+        if (side) {
+            x.with();
+            x.linear(mo.shared.w2, s.sh_act, 0, s.shared, 0, rows);
+        }
+        glu(x, slots, true);
+        x.grouped(mo.w2, slots, s.act, s.units, s.experts);
     } else {
         x.indexed(mo.w1, slots, s.normed, s.route_pick, s.gate);
         x.with();

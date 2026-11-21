@@ -141,6 +141,8 @@ pub const Scratch = struct {
     /// u32 [rows * 8]: slot i's wo_a group (i % 8), the decode path's expert ids for the stacked wo_a.
     wo_ids: mtl.Buffer,
     route_weight: mtl.Buffer,
+    /// u32: a window's routed slots grouped by expert (v41_moe.metal's ds_group_units; core/row_projection's units).
+    units: mtl.Buffer,
     gate: mtl.Buffer,
     up: mtl.Buffer,
     act: mtl.Buffer,
@@ -228,6 +230,7 @@ pub const Scratch = struct {
         out.wo_ids = try m.alloc(rows * c.o_groups * 4);
         for (out.wo_ids.slice(u32, rows * c.o_groups), 0..) |*v, i| v.* = @intCast(i % c.o_groups);
         out.route_weight = try m.alloc(slots * 4);
+        out.units = try m.alloc((1 + slots * @import("../../core/row_projection.zig").unit_words) * 4);
         out.gate = try m.alloc(slots * c.moe_inter * 2);
         out.up = try m.alloc(slots * c.moe_inter * 2);
         out.act = try m.alloc(slots * c.moe_inter * 2);

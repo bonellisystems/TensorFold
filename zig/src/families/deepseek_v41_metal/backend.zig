@@ -18,9 +18,9 @@ pub const Options = struct { capacity: usize, chunk: usize = 1024, shared_chunk:
 /// The widest window: the pending row and the head's five drafts.
 pub const window_rows = 1 + c.draft_block;
 /// Streams a shared forward takes at most.
-pub const max_streams = 4;
-/// Shared forwards timed at load: their total rows, split evenly over `max_streams` streams.
-const shared_rows = [_]usize{ 8, 12, 16, 24 };
+pub const max_streams = 16;
+/// Shared forwards timed at load: streams and their total rows, split evenly over the streams.
+const shared_runs = [_][2]usize{ .{ 4, 8 }, .{ 4, 12 }, .{ 4, 16 }, .{ 4, 24 }, .{ 8, 32 }, .{ 8, 48 }, .{ 16, 64 }, .{ 16, 96 } };
 
 pub const Metal = struct {
     gpa: std.mem.Allocator,
@@ -32,7 +32,7 @@ pub const Metal = struct {
     caches: std.AutoHashMapUnmanaged(*lanes.Stream, *st.Cache) = .empty,
     /// Forward ms by window width and one draft round's, timed at load: the lane core weighs depths against them.
     costs: [window_rows]lanes.config.Cost = undefined,
-    shared: [shared_rows.len]lanes.config.Cost = undefined,
+    shared: [shared_runs.len]lanes.config.Cost = undefined,
     draft_ms: f64 = 0,
     /// Prompt passes under way, a chunk a `prefillStepFn` call.
     fills: std.AutoHashMapUnmanaged(*lanes.Stream, Fill) = .empty,
@@ -45,6 +45,7 @@ pub const Metal = struct {
         errdefer gpa.destroy(out);
         out.* = .{ .gpa = gpa, .model = model, .options = options, .scratch = try st.Scratch.init(gpa, model.device, @min(options.chunk, st.max_rows)), .drafts = null };
         errdefer out.scratch.deinit();
+        if (std.c.getenv("TF_DS_NO_GROUP") != null) fwd.group_experts = false;
         if (model.weights.stages != null) {
             out.drafts = try st.Scratch.initDraft(gpa, model.device, 8);
             try out.time();
@@ -123,21 +124,45 @@ pub const Metal = struct {
             made += 1;
             try fwd.run(self.model, &self.scratch, m, &ids, .last, null);
         }
-        const caches = [max_streams]*st.Cache{ &cache, &more[0], &more[1], &more[2] };
-        for (&self.shared, shared_rows) |*cost, total| {
-            const each = total / max_streams;
+        var caches: [max_streams]*st.Cache = undefined;
+        caches[0] = &cache;
+        for (caches[1..], &more) |*cc, *m| cc.* = m;
+        for (&self.shared, shared_runs) |*cost, run| {
+            const n = run[0];
+            const each = run[1] / n;
             var segs: [max_streams]fwd.Seg = undefined;
-            for (&segs, caches, 0..) |*g, cc, k| g.* = .{ .cache = cc, .tokens = ids[0..each], .r0 = k * each };
+            for (segs[0..n], caches[0..n], 0..) |*g, cc, k| g.* = .{ .cache = cc, .tokens = ids[k * 13 ..][0..each], .r0 = k * each }; // each stream its own tokens (its own experts)
             best = std.math.floatMax(f64);
             for (0..3) |_| {
                 const t0 = now();
-                try fwd.many(self.model, &self.scratch, &segs, .all);
+                try fwd.many(self.model, &self.scratch, segs[0..n], .all);
                 best = @min(best, now() - t0);
-                for (caches) |cc| cc.len = base;
+                for (caches[0..n]) |cc| cc.len = base;
             }
-            cost.* = .{ .width = @intCast(total), .ms = best };
+            cost.* = .{ .width = @intCast(run[1]), .ms = best };
         }
-        std.log.info("deepseek_v41: window ms by width 1 {d:.1}, 2 {d:.1}, 4 {d:.1}, 6 {d:.1}; shared over 4 streams 8 rows {d:.1}, 16 {d:.1}, 24 {d:.1}; a draft round {d:.1} ms", .{ self.costs[0].ms, self.costs[1].ms, self.costs[3].ms, self.costs[5].ms, self.shared[0].ms, self.shared[2].ms, self.shared[3].ms, self.draft_ms });
+        std.log.info("deepseek_v41: window ms by width 1 {d:.1}, 2 {d:.1}, 4 {d:.1}, 6 {d:.1}; a draft round {d:.1} ms", .{ self.costs[0].ms, self.costs[1].ms, self.costs[3].ms, self.costs[5].ms, self.draft_ms });
+        for (self.shared, shared_runs) |cost, run| std.log.info("deepseek_v41: shared forward, {d} streams {d} rows: {d:.1} ms", .{ run[0], run[1], cost.ms });
+        if (std.c.getenv("TF_DS_PROFILE") != null) { // GPU ms by section of shared forwards (each section its own waited buffer)
+            for ([_][2]usize{ .{ 1, 1 }, .{ 1, 6 }, .{ 4, 4 }, .{ 16, 16 }, .{ 16, 64 } }) |run| {
+                const n = run[0];
+                const each = run[1] / n;
+                var segs: [max_streams]fwd.Seg = undefined;
+                for (segs[0..n], caches[0..n], 0..) |*g, cc, k| g.* = .{ .cache = cc, .tokens = ids[k * 13 ..][0..each], .r0 = k * each }; // each stream its own tokens (its own experts)
+                var sections: [fwd.sections.len]f64 = @splat(0);
+                fwd.profile = &sections;
+                const reps = 3;
+                for (0..reps) |_| {
+                    try fwd.many(self.model, &self.scratch, segs[0..n], .all);
+                    for (caches[0..n]) |cc| cc.len = base;
+                }
+                fwd.profile = null;
+                var total: f64 = 0;
+                for (sections) |v| total += v;
+                std.log.info("deepseek_v41 profile: {d} streams {d} rows, {d:.1} ms in all", .{ n, run[1], total * 1e3 / reps });
+                for (sections, fwd.sections) |v, name| std.log.info("deepseek_v41 profile:   {s}: {d:.2} ms", .{ name, v * 1e3 / reps });
+            }
+        }
     }
 
     pub fn backend(self: *Metal) be.Backend {

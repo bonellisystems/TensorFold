@@ -66,6 +66,7 @@ pub const Pipelines = struct {
     indexed: [variants]mtl.Pipeline,
     indexed_relu2: [variants]mtl.Pipeline,
     strided: [variants]mtl.Pipeline,
+    grouped: [variants]mtl.Pipeline,
 
     pub fn load(device: mtl.Device) !Pipelines {
         const pool = mtl.objc.Pool.push();
@@ -80,6 +81,7 @@ pub const Pipelines = struct {
             p.indexed[i] = try mtl.Pipeline.init(device, lib, std.fmt.comptimePrint("tf_row_projection_indexed_q{d}_{s}", .{ bits, sum }), false);
             p.indexed_relu2[i] = try mtl.Pipeline.init(device, lib, std.fmt.comptimePrint("tf_row_projection_indexed_relu2_q{d}_{s}", .{ bits, sum }), false);
             p.strided[i] = try mtl.Pipeline.init(device, lib, std.fmt.comptimePrint("tf_row_projection_strided_q{d}_{s}", .{ bits, sum }), false);
+            p.grouped[i] = try mtl.Pipeline.init(device, lib, std.fmt.comptimePrint("tf_row_projection_grouped_q{d}_{s}", .{ bits, sum }), false);
         };
         return p;
     }
@@ -90,6 +92,7 @@ pub const Pipelines = struct {
         for (p.indexed) |x| x.deinit();
         for (p.indexed_relu2) |x| x.deinit();
         for (p.strided) |x| x.deinit();
+        for (p.grouped) |x| x.deinit();
     }
 };
 
@@ -118,6 +121,18 @@ pub fn callIndexed(p: *const Pipelines, x: Experts, slots: usize, relu2: bool) !
     if (slots == 0 or slots % x.repeat != 0 or slots > std.math.maxInt(u16)) return error.NoRows;
     const i = x.one.variant();
     return .{ .pipeline = if (relu2) p.indexed_relu2[i] else p.indexed[i], .dims = .{ @intCast(x.one.k), @intCast(x.one.n), @intCast(x.one.group), @intCast(slots), @intCast(x.experts), @intCast(x.repeat) }, .groups = x.one.n / (columns * groups), .slots = slots };
+}
+
+/// Slots a grouped unit holds at most (the kernel's GMB), and a unit's words in the units buffer (after its count word).
+pub const unit_slots = 4;
+pub const unit_words = unit_slots + 2;
+
+/// `callIndexed` over units of slots that share an expert (the grid's y is the unit, at most one a slot): each unit
+/// reads its expert's weights once for its slots; a slot's sums are the indexed kernel's.
+pub fn callGrouped(p: *const Pipelines, x: Experts, slots: usize) !Call {
+    var c = try callIndexed(p, x, slots, false);
+    c.pipeline = p.grouped[x.one.variant()];
+    return c;
 }
 
 test {

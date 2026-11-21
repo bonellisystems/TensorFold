@@ -114,6 +114,35 @@ constant int SORT_BLOCK = 256;
 
 // Each block's count of each expert's slots.
 
+// A window's routed slots grouped by expert, one thread: UNITS[0] the unit count, unit u at 1 + u * (mb + 2) its
+// expert, its slot count (1..mb) and its slots in slot order (core/row_projection.metal's grouped kernel reads them).
+struct GroupArgs { int slots; int experts; int mb; };
+[[kernel]] void ds_group_units(const device uint* PICK [[buffer(0)]], device uint* UNITS [[buffer(1)]],
+                               constant GroupArgs& a [[buffer(2)]]) {
+  ushort base[1025];  // an expert's first unit; the last entry takes ids past the count
+  ushort seen[1025];
+  const int E = min(a.experts, 1024);
+  for (int e = 0; e <= E; e++) seen[e] = 0;
+  for (int i = 0; i < a.slots; i++) seen[min(int(PICK[i]), E)]++;
+  int units = 0;
+  for (int e = 0; e <= E; e++) {
+    base[e] = ushort(units);
+    units += (int(seen[e]) + a.mb - 1) / a.mb;
+    seen[e] = 0;
+  }
+  UNITS[0] = uint(units);
+  const int stride = a.mb + 2;
+  for (int i = 0; i < a.slots; i++) {
+    const uint id = PICK[i];
+    const int e = min(int(id), E);
+    const int k = int(seen[e]++);
+    device uint* un = UNITS + 1 + size_t(int(base[e]) + k / a.mb) * stride;
+    un[0] = id;
+    un[1] = uint(k % a.mb + 1);
+    un[2 + k % a.mb] = uint(i);
+  }
+}
+
 [[kernel]] void ds_sort_count(const device uint* PICK [[buffer(0)]], device int* COUNTS [[buffer(1)]],
                               constant SortArgs& a [[buffer(2)]], uint t [[thread_position_in_threadgroup]],
                               uint b [[threadgroup_position_in_grid]]) {
