@@ -42,12 +42,12 @@ fn attention(x: Enc, layer: usize, l: *const wts.Layer) !void {
     const a = &l.attn;
     const freq = m.freq(layer);
     // q = wq_b(q_norm(wq_a(x))) and the window key kv_norm(wkv(x)) into the ring, the two chains side by side
-    x.linear(a.wq_a, s.normed, 0, s.qr, 0, rows);
-    x.with();
-    x.linear(a.wkv, s.normed, 0, s.kv, 0, rows);
+    x.linearPair(a.wq_a, a.wkv, s.normed, 0, s.qr, s.kv, rows);
     x.rms(s.qr, 0, a.q_norm, s.qr, 0, rows, c.q_rank);
-    x.with();
-    for (x.segs) |g| x.of(g).kvFinish(s.kv, a.kv_norm, freq, g.cache.windows[layer]);
+    for (x.segs) |g| { // each stream's keys to its own ring: side by side
+        x.with();
+        x.of(g).kvFinish(s.kv, a.kv_norm, freq, g.cache.windows[layer]);
+    }
     x.linear(a.wq_b, s.qr, 0, s.q, 0, rows);
     try x.cut(1);
 

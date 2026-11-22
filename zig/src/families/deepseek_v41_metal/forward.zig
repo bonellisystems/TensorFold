@@ -43,6 +43,8 @@ pub const GemvArgs = extern struct { rows: i32, n: i32, k: i32, group_n: i32, x_
 const RopeArgs = extern struct { heads: i32, stride: i32, offset: i32, inverse: i32 };
 const CopyArgs = extern struct { width: i32, ring: i32 };
 const AttnArgs = extern struct { first_pos: i32, ring: i32, window: i32, picks: i32, scale: f32, window_end: i32 = -1 };
+/// Streams a forward takes at most (backend.max_streams).
+pub const max_segs = 32;
 /// Rows from which a call's projections take the tensor units (core/affine_mm), on GPUs that have them.
 pub const nax_rows = 16;
 /// A buffer and byte offset as core/affine_mm binds them.
@@ -80,8 +82,9 @@ pub const sections = [_][]const u8{ "boundaries", "attn proj", "compress+index",
 /// A lone stream's prompt chunk scores its index keys on the tensor units (a check turns them off: DS_INDEX_ROWS).
 pub var index_nax = true;
 /// With `profile`: routed slots and the distinct (row-group, expert) reads they need, summed over layers and calls
-/// (slots, distinct experts a layer, slots a row beyond its stream's first that repeat an expert of that stream's call).
-pub var route_stats: ?*[3]u64 = null;
+/// (slots, distinct experts a layer, slots a row beyond its stream's first that repeat an expert of that stream's call,
+/// then the experts with 1, 2, 3, 4, 5 to 8 and more slots).
+pub var route_stats: ?*[9]u64 = null;
 /// A window's routed slots grouped by expert, so slots that share one read its weights once (TF_DS_GROUP turns it on: measured slower, the row kernels being compute-bound).
 pub var group_experts = false;
 /// A wide round's experts of at most this many slots run on the row kernels beside the tiles (0: all on the tiles; at most 4).
@@ -106,6 +109,12 @@ pub var wide_streams: usize = 2;
 /// distinct experts, not its rows, so deeper drafts cost less than the timing's made-up tokens say: measured on code
 /// prompts at 16 streams, 0.5 to 0.9 gave 296 to 310 tok/s against 270 to 275 at 1.4 and over.
 pub var wide_real: f64 = 0.7;
+/// A wide round's tensor-unit projections go in depth stretches (TF_DS_NO_SPLIT: whole, a tile's 80 to 128 steps in a row).
+pub var split_depth = true;
+/// What a tile's 64-deep step costs in a row (us, measured: wo_b's 128 steps 195 us), and the bytes a us the GPU
+/// reads or writes (945 GB/s, measured): what `Enc.stretches` balances (TF_DS_SPLIT_STEP_US).
+pub var step_us: f64 = 1.6;
+const memory_bytes_us: f64 = 945e3;
 /// Draft rows (five a stream) from which a wide engine's draft round takes the tensor units.
 pub var wide_draft_rows: usize = 40;
 
@@ -124,6 +133,7 @@ pub const Enc = struct {
     segs: []const Seg = &.{}, // the streams of the forward, in scratch row order
     prompts: bool = false, // several streams' prompts in one pass: every row as its stream's lone chunk takes it
     comp_off: usize = 0, // a draft stream's view: where its own keys start in the compressed keys `attend` reads
+    split: bool = false, // a wide round: tensor-unit projections in depth stretches (their sums' order is then their own)
 
     /// The view of one stream's rows: its position, its scratch rows.
     pub fn of(self: Enc, g: Seg) Enc {
@@ -206,10 +216,84 @@ pub const Enc = struct {
         self.ep.*.dispatchGroups(mtl.Size.of(grid[0], grid[1], grid[2]), mtl.Size.of(group[0], group[1], group[2]));
     }
 
+    /// The stretches a projection's depth goes in and the float-output pipelines, when this call's go in stretches
+    /// and pay: a tile's steps in a row cost `step_us` each, a stretch more its sums written and read back
+    /// ([rows, `width`] fp32, `width` the outputs side by side: n, or a batch's), so the count balances the two.
+    /// `count`: the projections that share the sums' half (each [rows, n]).
+    fn stretches(self: Enc, w: row.Weights, rows: usize, count: usize, width: usize) ?struct { p: am.Pipes, segs: u32 } {
+        if (!self.split or w.group != 64 or w.n % 64 != 0 or w.k % 64 != 0) return null;
+        const p = self.m.kernels.nax_f32[w.bits] orelse return null;
+        const steps = w.k / 64;
+        const sums_us = @as(f64, @floatFromInt(rows * width * 8)) / memory_bytes_us;
+        var best: usize = 1;
+        var best_us = step_us * @as(f64, @floatFromInt(steps));
+        for (2..steps + 1) |segs| {
+            if (steps % segs != 0) continue;
+            const us = step_us * @as(f64, @floatFromInt(steps / segs)) + sums_us * @as(f64, @floatFromInt(segs));
+            if (us < best_us) {
+                best = segs;
+                best_us = us;
+            }
+        }
+        if (best < 2 or best_us > 0.8 * step_us * @as(f64, @floatFromInt(steps))) return null;
+        if (count * best * rows * w.n * 4 > self.s.parts.length() / 2) return null;
+        return .{ .p = p, .segs = @intCast(best) };
+    }
+
+    /// y [rows, n] (bf16, rows `pitch` apart) = the sum of `segs` stretches' sums at `parts`.
+    fn sumSegs(self: Enc, parts: Ref, y: Buffer, y_off: usize, rows: usize, n: usize, pitch: usize, segs: u32) void {
+        self.pipe("ds_sum_segs");
+        self.buf(parts.buf, parts.off, 0);
+        self.buf(y, y_off, 1);
+        self.args([4]i32{ @intCast(n), @intCast(rows), @intCast(segs), @intCast(pitch) }, 2);
+        self.threads(.{ n / 4, rows, 1 }, .{ 64, 1, 1 });
+    }
+
+    /// Two projections of the same rows side by side (a wide round's in three stages: the rows' sums once, the
+    /// stretches, their sums).
+    pub fn linearPair(self: Enc, wa: wts.Linear, wb: wts.Linear, x: Buffer, x_off: usize, ya: Buffer, yb: Buffer, rows: usize) void {
+        if (rows >= nax_rows and wa.k == wb.k and wa.group == wb.group and wa.bits == wb.bits) if (self.nax(wa)) |p| {
+            if (self.stretches(wa, rows, 1, wa.n + wb.n)) |sa| if (self.stretches(wb, rows, 1, wa.n + wb.n)) |sb| {
+                const xr = Ref{ .buf = x, .off = x_off };
+                const half_sums = self.s.sums.length() / 2 & ~@as(usize, 15);
+                const half = self.s.parts.length() / 2;
+                const sums = Ref{ .buf = self.s.sums, .off = if (joined) half_sums else 0 };
+                const pa = Ref{ .buf = self.s.parts, .off = 0 };
+                const pb = Ref{ .buf = self.s.parts, .off = half };
+                self.fence();
+                am.rowSums(self.ep.*, p, @intCast(wa.group), xr, sums, @intCast(rows), @intCast(wa.k));
+                self.fence();
+                am.denseSplit(self.ep.*, sa.p, xr, sums, matrix(wa), pa, @intCast(rows), sa.segs, @intCast(wa.group), 0, 0);
+                self.with();
+                self.fence();
+                am.denseSplit(self.ep.*, sb.p, xr, sums, matrix(wb), pb, @intCast(rows), sb.segs, @intCast(wb.group), 0, 0);
+                self.sumSegs(pa, ya, 0, rows, wa.n, wa.n, sa.segs);
+                self.with();
+                self.sumSegs(pb, yb, 0, rows, wb.n, wb.n, sb.segs);
+                return;
+            };
+        };
+        self.linear(wa, x, x_off, ya, 0, rows);
+        self.with();
+        self.linear(wb, x, x_off, yb, 0, rows);
+    }
+
     /// y[rows, n] = x[rows, k] W^T: the tensor units for a prompt chunk's rows, else the row kernels.
     pub fn linear(self: Enc, w: wts.Linear, x: Buffer, x_off: usize, y: Buffer, y_off: usize, rows: usize) void {
         if (rows >= nax_rows) if (self.nax(w)) |p| {
             const xr = Ref{ .buf = x, .off = x_off };
+            if (self.stretches(w, rows, 1, w.n)) |st_| {
+                // a wide round: the depth in stretches (a threadgroup each), then their sums
+                const half_sums = self.s.sums.length() / 2 & ~@as(usize, 15);
+                const sums = Ref{ .buf = self.s.sums, .off = if (joined) half_sums else 0 };
+                const parts = Ref{ .buf = self.s.parts, .off = if (joined) self.s.parts.length() / 2 else 0 };
+                self.fence();
+                am.rowSums(self.ep.*, p, @intCast(w.group), xr, sums, @intCast(rows), @intCast(w.k));
+                self.fence();
+                am.denseSplit(self.ep.*, st_.p, xr, sums, matrix(w), parts, @intCast(rows), st_.segs, @intCast(w.group), 0, 0);
+                self.sumSegs(parts, y, y_off, rows, w.n, w.n, st_.segs);
+                return;
+            }
             // one beside the projection before it (`with`) keeps its group sums apart: the buffer's second half
             const half = self.s.sums.length() / 2 & ~@as(usize, 15);
             std.debug.assert(!joined or rows * (w.k / w.group) * 4 <= half);
@@ -308,6 +392,25 @@ pub const Enc = struct {
                     const sums = Ref{ .buf = s.sums };
                     self.fence();
                     am.rowSums(self.ep.*, p, @intCast(x.one.group), xr, sums, @intCast(rows * c.o_groups), c.group_in);
+                    if (self.stretches(x.one, rows, 2 * c.o_groups, c.o_groups * c.o_rank)) |st_| {
+                        // a wide round: each group's block in depth stretches, the groups side by side
+                        const kg = c.group_in / x.one.group;
+                        const each = st_.segs * rows * c.o_rank * 4;
+                        for (0..c.o_groups) |gi| {
+                            var q = matrix(x.one);
+                            q.w.off += gi * c.o_rank * (c.group_in * @as(usize, x.one.bits) / 8);
+                            q.s.off += gi * c.o_rank * kg * 2;
+                            q.b.off += gi * c.o_rank * kg * 2;
+                            if (gi > 0) self.with();
+                            self.fence();
+                            am.denseSplit(self.ep.*, st_.p, Ref{ .buf = s.o, .off = gi * c.group_in * 2 }, Ref{ .buf = s.sums, .off = gi * kg * 4 }, q, Ref{ .buf = s.parts, .off = gi * each }, @intCast(rows), st_.segs, @intCast(x.one.group), c.o_groups * c.group_in, @intCast(c.o_groups * kg));
+                        }
+                        for (0..c.o_groups) |gi| {
+                            if (gi > 0) self.with();
+                            self.sumSegs(Ref{ .buf = s.parts, .off = gi * each }, s.oa, gi * c.o_rank * 2, rows, c.o_rank, c.o_groups * c.o_rank, st_.segs);
+                        }
+                        return;
+                    }
                     self.fence();
                     am.denseBatch(self.ep.*, p, xr, sums, matrix(x.one), Ref{ .buf = s.oa }, @intCast(rows), c.o_groups, .{ .x_row = g * c.group_in, .y_row = g * c.o_rank, .sums_row = g, .x_batch = c.group_in, .y_batch = c.o_rank, .sums_batch = 1, .w_batch = c.o_rank });
                     return;
@@ -637,7 +740,8 @@ fn runSegs(m: *Model, s: *st.Scratch, segs: []const Seg, head: Head, dump: ?Dump
     var e = cb.compute(.concurrent);
     pending_expand = false;
     pending_topk = 0;
-    const x: Enc = .{ .ep = &e, .cbp = &cb, .m = m, .s = s, .rows = rows, .base = segs[0].cache.len, .units = rows >= nax_rows and (segs.len == 1 or prompts or (wide and segs.len >= wide_streams and rows >= wide_rows)), .prompts = prompts, .segs = segs };
+    const wide_round = wide and !prompts and segs.len > 1 and segs.len >= wide_streams and rows >= wide_rows and rows >= nax_rows;
+    const x: Enc = .{ .ep = &e, .cbp = &cb, .m = m, .s = s, .rows = rows, .base = segs[0].cache.len, .units = rows >= nax_rows and (segs.len == 1 or prompts or wide_round), .prompts = prompts, .segs = segs, .split = wide_round and split_depth };
     x.pipe("ds_embed");
     x.buf(s.ids, 0, 0);
     x.tensor(w.embed, 1);

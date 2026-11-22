@@ -17,7 +17,7 @@ pub const names = [_][:0]const u8{
     "ds_markov_pick",       "ds_linear_bias",  "ds_bias",          "ds_add",              "ds_vit_rope",
     "ds_vit_attend",        "ds_vit_glu",      "ds_unfold",        "ds_put_image",        "ds_attend_split",
     "ds_attend_merge",      "ds_kv_finish",    "ds_hc_expand_mix", "ds_sort_place",       "ds_hc_expand_mix_rows",
-    "ds_gemv_cols_bf_f32",   "ds_group_units",  "ds_touch",
+    "ds_gemv_cols_bf_f32",   "ds_group_units",  "ds_touch",        "ds_sum_segs",
 };
 
 /// A prompt chunk's routed experts in int8 (x a 32 columns and the codes as int8, int32 sums); set before loading.
@@ -28,6 +28,8 @@ pub const Kernels = struct {
     rows: row.Pipelines,
     /// core/affine_mm by code width (group 64) for prompt chunks on the tensor units; null without them.
     nax: [9]?am.Pipes = @splat(null),
+    /// `nax`'s dense widths with fp32 outputs: a wide round's projections in depth stretches (affine_mm.denseSplit).
+    nax_f32: [9]?am.Pipes = @splat(null),
     /// The routed experts' widths in core/affine_mm's int8 form (int8_experts); null when off.
     nax_i8: [9]?am.Pipes = @splat(null),
     /// A prompt chunk's attention on the tensor units (v41_attend_nax.metal); null without them.
@@ -54,6 +56,7 @@ pub const Kernels = struct {
         for (self.pipelines) |p| p.deinit();
         for (self.nax) |set| if (set) |pipes| for (pipes) |p| p.deinit();
         for (self.nax_i8) |set| if (set) |pipes| for (pipes) |p| p.deinit();
+        for (self.nax_f32) |set| if (set) |pipes| for (pipes) |p| p.deinit();
         if (self.attend_nax) |p| p.deinit();
         if (self.index_nax) |p| p.deinit();
         if (self.tiles) |*t| t.deinit();
@@ -99,6 +102,7 @@ pub fn load(device: mtl.Device, config: *const cfg.Config, block_dense: cfg.Widt
     errdefer if (out.tiles) |*t| t.deinit();
     out.nax = @splat(null);
     out.nax_i8 = @splat(null);
+    out.nax_f32 = @splat(null);
     out.attend_nax = null;
     out.index_nax = null;
     if (device.tensorUnits()) {
@@ -130,6 +134,11 @@ pub fn load(device: mtl.Device, config: *const cfg.Config, block_dense: cfg.Widt
             if (w.group != 64 or out.nax[w.bits] != null) continue;
             out.nax[w.bits] = try naxLoad(device, w.bits, false);
         }
+        errdefer for (out.nax_f32) |set| if (set) |pipes| for (pipes) |p| p.deinit();
+        for (widths[0..2]) |w| { // the dense widths (the blocks' projections, the shared experts)
+            if (w.group != 64 or out.nax_f32[w.bits] != null) continue;
+            out.nax_f32[w.bits] = try naxLoadAs(device, .{ .bits = w.bits, .group = 64, .glu = .weighted, .out_f32 = true });
+        }
         errdefer for (out.nax_i8) |set| if (set) |pipes| for (pipes) |p| p.deinit();
         if (int8_experts) for (config.experts) |w| {
             if (w.group != 64 or out.nax_i8[w.bits] != null) continue;
@@ -141,8 +150,12 @@ pub fn load(device: mtl.Device, config: *const cfg.Config, block_dense: cfg.Widt
 
 /// core/affine_mm at `bits`, group 64, its gather GLU in DeepSeek's route-weighted form (the experts' gate and up).
 fn naxLoad(device: mtl.Device, bits: u8, int8: bool) !am.Pipes {
+    return naxLoadAs(device, .{ .bits = bits, .group = 64, .glu = .weighted, .int8 = int8 });
+}
+
+fn naxLoadAs(device: mtl.Device, format: am.Format) !am.Pipes {
     const a = std.heap.c_allocator;
-    const src = try am.source(device, a, .{ .bits = bits, .group = 64, .glu = .weighted, .int8 = int8 });
+    const src = try am.source(device, a, format);
     defer a.free(src);
     const lib = try mtl.Library.fromSource(device, src, mtl.CompileOptions.mlx());
     defer lib.deinit();

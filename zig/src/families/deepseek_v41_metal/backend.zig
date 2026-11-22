@@ -61,7 +61,7 @@ pub const Metal = struct {
         start: f64 = 0,
         profile: bool = false, // TF_DS_ROUNDS=2: each round's forward by section (slower: a waited buffer a section)
         sections: [fwd.sections.len]f64 = @splat(0),
-        route: [3]u64 = @splat(0),
+        route: [9]u64 = @splat(0),
 
         fn flush(t: *Stat) void {
             if (!t.on or t.rounds < 50) return;
@@ -70,6 +70,7 @@ pub const Metal = struct {
             const known = t.fwd_ms + t.pick_ms + t.draft_ms + t.keep_ms + t.chunk_ms;
             std.log.info("deepseek_v41 rounds: {d} rounds, {d:.1} streams {d:.1} rows a round; ms a round: {d:.1} in all, forward {d:.1}, picks {d:.1}, drafts {d:.1}, keep {d:.1}, prompt chunks {d:.1}, other {d:.1}", .{ t.rounds, @as(f64, @floatFromInt(t.streams)) / n, @as(f64, @floatFromInt(t.rows)) / n, wall / n, t.fwd_ms / n, t.pick_ms / n, t.draft_ms / n, t.keep_ms / n, t.chunk_ms / n, (wall - known) / n });
             if (t.profile and t.route[0] > 0) std.log.info("deepseek_v41 rounds:   routed slots a layer-round {d:.1}, distinct experts {d:.1} ({d:.0}% of slots), repeats inside a stream's window {d:.0}% of slots", .{ @as(f64, @floatFromInt(t.route[0])) / n / 40, @as(f64, @floatFromInt(t.route[1])) / n / 40, 100.0 * @as(f64, @floatFromInt(t.route[1])) / @as(f64, @floatFromInt(t.route[0])), 100.0 * @as(f64, @floatFromInt(t.route[2])) / @as(f64, @floatFromInt(t.route[0])) });
+            if (t.profile and t.route[0] > 0) std.log.info("deepseek_v41 rounds:   experts a layer-round with 1 slot {d:.1}, 2 {d:.1}, 3 {d:.1}, 4 {d:.1}, 5 to 8 {d:.1}, more {d:.1}", .{ @as(f64, @floatFromInt(t.route[3])) / n / 40, @as(f64, @floatFromInt(t.route[4])) / n / 40, @as(f64, @floatFromInt(t.route[5])) / n / 40, @as(f64, @floatFromInt(t.route[6])) / n / 40, @as(f64, @floatFromInt(t.route[7])) / n / 40, @as(f64, @floatFromInt(t.route[8])) / n / 40 });
             if (t.profile) for (t.sections, fwd.sections) |v, name| std.log.info("deepseek_v41 rounds:   {s}: {d:.2} ms", .{ name, v * 1e3 / n });
             t.* = .{ .on = true, .start = now(), .profile = t.profile };
         }
@@ -102,6 +103,8 @@ pub const Metal = struct {
         if (std.c.getenv("TF_DS_WIDE_REAL")) |v| fwd.wide_real = std.fmt.parseFloat(f64, std.mem.span(v)) catch fwd.wide_real;
         if (std.c.getenv("TF_DS_WIDE_STREAMS")) |v| fwd.wide_streams = std.fmt.parseInt(usize, std.mem.span(v), 10) catch fwd.wide_streams;
         if (std.c.getenv("TF_DS_BF16") != null) @import("kernels.zig").int8_experts = false;
+        if (std.c.getenv("TF_DS_NO_SPLIT") != null) fwd.split_depth = false;
+        if (std.c.getenv("TF_DS_SPLIT_STEP_US")) |v| fwd.step_us = std.fmt.parseFloat(f64, std.mem.span(v)) catch fwd.step_us;
         if (model.weights.stages != null) {
             out.drafts = try st.Scratch.initDraft(gpa, model.device, max_streams * c.draft_block);
             try out.time();
@@ -246,7 +249,10 @@ pub const Metal = struct {
             try fwd.run(self.model, &self.scratch, &cache, ids[0..1], .all, null); // the cache's rows back to real values
             cache.len = base;
         }
-        if (std.c.getenv("TF_DS_LAT") != null) try self.latency(&cache);
+        if (std.c.getenv("TF_DS_LAT") != null) {
+            try self.splitCheck(&cache);
+            try self.latency(&cache);
+        }
         if (std.c.getenv("TF_DS_PROFILE_CHUNK") != null) { // a lone prompt chunk by section, at depth one chunk
             const n = self.scratch.rows;
             var big = try st.Cache.initWith(self.gpa, self.model.device, 3 * n, true);
@@ -289,9 +295,68 @@ pub const Metal = struct {
         }
     }
 
+    /// TF_DS_LAT: a wide round's projections whole and in depth stretches on the same rows: how far their outputs
+    /// part (the stretches add in another order: a few bf16 steps at most).
+    fn splitCheck(self: *Metal, cache: *st.Cache) !void {
+        const m = self.model;
+        const s = &self.scratch;
+        const rows = 61;
+        const l = &m.weights.layers[7];
+        const a = &l.attn;
+        const Case = enum { wq_a_wkv, wq_b, wo_a, wo_b, shared };
+        for ([_]Case{ .wq_a_wkv, .wq_b, .wo_a, .wo_b, .shared }) |case| {
+            const outs: [2]struct { buf: mtl.Buffer, n: usize } = switch (case) {
+                .wq_a_wkv => .{ .{ .buf = s.qr, .n = c.q_rank }, .{ .buf = s.kv, .n = c.head_dim } },
+                .wq_b => .{ .{ .buf = s.q, .n = c.heads * c.head_dim }, .{ .buf = s.q, .n = 0 } },
+                .wo_a => .{ .{ .buf = s.oa, .n = c.o_groups * c.o_rank }, .{ .buf = s.oa, .n = 0 } },
+                .wo_b => .{ .{ .buf = s.branch, .n = c.hidden }, .{ .buf = s.branch, .n = 0 } },
+                .shared => .{ .{ .buf = s.sh_gate, .n = c.moe_inter }, .{ .buf = s.sh_up, .n = c.moe_inter } },
+            };
+            var whole: [2][]u16 = undefined;
+            for (&whole, outs) |*w, o| w.* = try self.gpa.alloc(u16, rows * o.n);
+            defer for (whole) |w| self.gpa.free(w);
+            for ([_]bool{ false, true }) |split| {
+                const pool = mtl.objc.Pool.push();
+                defer pool.pop();
+                var cb = m.queue.commandBuffer();
+                var e = cb.compute(.concurrent);
+                const x: fwd.Enc = .{ .ep = &e, .cbp = &cb, .m = m, .s = s, .rows = rows, .base = cache.len, .units = true, .split = split };
+                switch (case) {
+                    .wq_a_wkv => x.linearPair(a.wq_a, a.wkv, s.normed, 0, s.qr, s.kv, rows),
+                    .wq_b => x.linear(a.wq_b, s.qr, 0, s.q, 0, rows),
+                    .wo_a => x.woA(a.wo_a, rows),
+                    .wo_b => x.linear(a.wo_b, s.oa, 0, s.branch, 0, rows),
+                    .shared => x.linearPair(l.moe.shared.w1, l.moe.shared.w3, s.normed, 0, s.sh_gate, s.sh_up, rows),
+                }
+                e.end();
+                cb.commit();
+                cb.wait();
+                if (cb.status() != .completed) return error.DeepseekGpuFailed;
+                for (whole, outs) |w, o| {
+                    const got = o.buf.slice(u16, rows * o.n);
+                    if (!split) {
+                        @memcpy(w, got);
+                        continue;
+                    }
+                    var differ: usize = 0;
+                    var far: f32 = 0;
+                    var top: f32 = 0;
+                    for (w, got) |u, v| {
+                        const fu: f32 = @bitCast(@as(u32, u) << 16);
+                        const fv: f32 = @bitCast(@as(u32, v) << 16);
+                        differ += @intFromBool(u != v);
+                        far = @max(far, @abs(fu - fv));
+                        top = @max(top, @abs(fu));
+                    }
+                    if (o.n > 0) std.log.info("deepseek_v41 latency: {s} [{d}, {d}] in stretches: {d} of {d} values differ, by {e:.2} at most (largest value {e:.2})", .{ @tagName(case), rows, o.n, differ, w.len, far, top });
+                }
+            }
+        }
+    }
+
     /// TF_DS_LAT: a kernel's dispatch (or a few) 200 times behind barriers in one command buffer: GPU us a repetition.
     /// `cold`: each repetition its own weights (other experts, another layer's matrix), as a forward meets them.
-    const LatOp = enum { w1, w2, touch_w1, touch_then_w1, wq_b, touch_wq_b, touch_then_wq_b, boundary, boundary_then_wq_b, touch_with_boundary_then_wq_b, head, sh_w1, wo_b, rows_boundary, b_w1, w1_b, split, split_w1, merge, merge_w1, router, router_w1, wqb_w1, w1_wqb, wqb_rows, woa_rows, woa_w1, w13, b_w13, tile_glu, tile_w2 };
+    const LatOp = enum { w1, w2, touch_w1, touch_then_w1, wq_b, touch_wq_b, touch_then_wq_b, boundary, boundary_then_wq_b, touch_with_boundary_then_wq_b, head, sh_w1, wo_b, rows_boundary, b_w1, w1_b, split, split_w1, merge, merge_w1, router, router_w1, wqb_w1, w1_wqb, wqb_rows, woa_rows, woa_w1, w13, b_w13, tile_glu, tile_w2, u_wq_a, u_wkv, u_wq_b, u_wo_a, u_wo_b, u_sh_w1, u_boundary, u_rms, u_rope, u_fp8, u_sums_o, u_sums_x, u_head, u_qrows };
     const LatIds = enum { distinct, pairs, same };
     const LatCase = struct { op: LatOp, n: usize, layer: usize = 5, ids: LatIds = .distinct, cold: bool = false, stride: usize = 64, mode: u32 = 0, per: usize = 1 };
     fn latency(self: *Metal, cache: *st.Cache) !void {
@@ -301,22 +366,14 @@ pub const Metal = struct {
         const ids = try m.device.buffer(total * 4, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
         defer ids.deinit();
         const cases = [_]LatCase{
-            // the routed experts on the row kernels: memory-bound on experts met cold, ALU-bound on one read again
-            .{ .op = .w1, .n = 6, .cold = true },                  .{ .op = .w1, .n = 36, .cold = true },                 .{ .op = .w1, .n = 36, .cold = true, .layer = 15 },
-            .{ .op = .w1, .n = 36, .cold = true, .ids = .pairs },  .{ .op = .w1, .n = 36, .cold = true, .ids = .same },   .{ .op = .w1, .n = 36, .ids = .same },
-            .{ .op = .w13, .n = 36, .cold = true },                .{ .op = .w2, .n = 36, .cold = true },
-            // the same experts on the tensor units, by rows an expert
-            .{ .op = .tile_glu, .n = 36, .cold = true, .per = 1 }, .{ .op = .tile_glu, .n = 36, .per = 1 },               .{ .op = .tile_glu, .n = 36, .cold = true, .per = 3 },
-            .{ .op = .tile_glu, .n = 36, .cold = true, .per = 16 }, .{ .op = .tile_glu, .n = 36, .cold = true, .per = 32 }, .{ .op = .tile_glu, .n = 36, .cold = true, .per = 3, .layer = 15 },
-            .{ .op = .tile_w2, .n = 36, .cold = true, .per = 1 },  .{ .op = .tile_w2, .n = 36, .cold = true, .per = 3 },  .{ .op = .tile_w2, .n = 36, .cold = true, .per = 3, .layer = 15 },
-            // a dense projection cold, warm and after a read of its weights; the head
-            .{ .op = .wq_b, .n = 1 },                              .{ .op = .wq_b, .n = 1, .cold = true },                .{ .op = .touch_wq_b, .n = 1, .cold = true },
-            .{ .op = .touch_then_wq_b, .n = 1, .cold = true },     .{ .op = .wo_b, .n = 1, .cold = true },                .{ .op = .head, .n = 1 },
-            // small stages alone and beside the routed w1 of their rows' slots
-            .{ .op = .rows_boundary, .n = 18 },                    .{ .op = .w1, .n = 18, .cold = true },                 .{ .op = .b_w1, .n = 18, .cold = true },
-            .{ .op = .split, .n = 18 },                            .{ .op = .split_w1, .n = 18, .cold = true },           .{ .op = .merge, .n = 18 },
-            .{ .op = .merge_w1, .n = 18, .cold = true },           .{ .op = .router, .n = 18 },                           .{ .op = .router_w1, .n = 18, .cold = true },
-            .{ .op = .woa_rows, .n = 18 },                         .{ .op = .woa_w1, .n = 18, .cold = true },             .{ .op = .wqb_w1, .n = 18, .cold = true },
+            // a wide round's dense pieces at 64 rows (the tensor units), each layer's weights met cold
+            .{ .op = .u_wq_a, .n = 64, .cold = true },    .{ .op = .u_wkv, .n = 64, .cold = true },    .{ .op = .u_wq_b, .n = 64, .cold = true },
+            .{ .op = .u_wo_a, .n = 64, .cold = true },    .{ .op = .u_wo_b, .n = 64, .cold = true },   .{ .op = .u_sh_w1, .n = 64, .cold = true },
+            .{ .op = .u_boundary, .n = 64 },              .{ .op = .u_rms, .n = 64 },                  .{ .op = .u_rope, .n = 64 },
+            .{ .op = .u_fp8, .n = 64 },                   .{ .op = .u_sums_o, .n = 64 },               .{ .op = .u_sums_x, .n = 64 },
+            .{ .op = .u_head, .n = 64 },                  .{ .op = .u_qrows, .n = 64 },
+            .{ .op = .u_wq_b, .n = 16, .cold = true },    .{ .op = .u_wo_a, .n = 16, .cold = true },   .{ .op = .u_wo_b, .n = 16, .cold = true },
+            .{ .op = .u_wq_b, .n = 32, .cold = true },    .{ .op = .u_wo_a, .n = 32, .cold = true },   .{ .op = .u_wo_b, .n = 32, .cold = true },
         };
         const reps: usize = 200;
         // the tiles' sorted rows: repetition r's `n` experts (its own when cold) with `per` rows each, in expert order
@@ -359,6 +416,9 @@ pub const Metal = struct {
                     const qb = dl.attn.wq_b;
                     var xr = x;
                     xr.rows = @max(1, n / 6);
+                    var xu = x; // a wide round's view: the tensor units, in depth stretches unless TF_DS_NO_SPLIT
+                    xu.units = true;
+                    xu.split = fwd.split_depth;
                     const qb_bytes = qb.n * qb.k * qb.bits / 8;
                     switch (case.op) {
                         .w1 => x.indexedAt(mo.w1, n, s.normed, ids, off, s.gate),
@@ -386,6 +446,32 @@ pub const Metal = struct {
                             x.linear(qb, s.qr, 0, s.q, 0, n);
                         },
                         .head => x.linear(m.weights.head, s.normed, 0, s.logits, 0, n),
+                        .u_wq_a => xu.linear(dl.attn.wq_a, s.normed, 0, s.qr, 0, n),
+                        .u_wkv => xu.linear(dl.attn.wkv, s.normed, 0, s.kv, 0, n),
+                        .u_wq_b => xu.linear(qb, s.qr, 0, s.q, 0, n),
+                        .u_wo_a => xu.woA(dl.attn.wo_a, n),
+                        .u_wo_b => xu.linear(dl.attn.wo_b, s.oa, 0, s.branch, 0, n),
+                        .u_sh_w1 => x.linear(dl.moe.shared.w1, s.normed, 0, s.sh_gate, 0, n),
+                        .u_boundary => xu.boundary(l.hc_attn, s.pre[0], s.pre[1], l.attn_norm),
+                        .u_rms => xu.rms(s.qr, 0, l.attn.q_norm, s.qr, 0, n, c.q_rank),
+                        .u_rope => xu.rope(s.q, n, c.heads, c.head_dim, s.pos, m.freq(li), false),
+                        .u_fp8 => xu.fp8(s.o, n, c.heads * c.head_dim),
+                        .u_sums_o => {
+                            const pp = m.kernels.naxPipes(.{ .bits = qb.bits, .group = @intCast(qb.group) }).?;
+                            xu.fence();
+                            am.rowSums(e, pp, 64, fwd.Ref{ .buf = s.o }, fwd.Ref{ .buf = s.sums }, @intCast(n * c.o_groups), c.group_in);
+                        },
+                        .u_sums_x => {
+                            const pp = m.kernels.naxPipes(.{ .bits = qb.bits, .group = @intCast(qb.group) }).?;
+                            xu.fence();
+                            am.rowSums(e, pp, 64, fwd.Ref{ .buf = s.normed }, fwd.Ref{ .buf = s.sums }, @intCast(n), c.hidden);
+                        },
+                        .u_head => xu.linear(m.weights.head, s.normed, 0, s.logits, 0, n),
+                        .u_qrows => {
+                            const pp = m.kernels.nax_i8[one.bits].?;
+                            xu.fence();
+                            am.quantRows(e, pp, 64, fwd.Ref{ .buf = s.normed }, fwd.Ref{ .buf = s.sums }, fwd.Ref{ .buf = s.xq }, fwd.Ref{ .buf = s.xa }, @intCast(n), c.hidden);
+                        },
                         .tile_glu, .tile_w2 => {
                             const p = m.kernels.nax_i8[one.bits] orelse m.kernels.nax[one.bits].?;
                             const int8 = m.kernels.nax_i8[one.bits] != null;

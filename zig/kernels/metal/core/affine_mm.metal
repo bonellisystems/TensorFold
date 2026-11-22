@@ -38,8 +38,10 @@ struct MmArgs {
 };
 
 // A dense matmul's pitches, and each batch's start in x, y (elements), the sums and the weights (rows).
+// depth > 0: the batches are stretches of the depth instead, a.k each of the weights' `depth` (batch b from b * a.k;
+// x_batch a.k, sums_batch 1, w_batch 0): their sums go to y's batches, for a pass to add.
 struct MmStrides {
-  int x_row, y_row, sums_row, x_batch, y_batch, sums_batch, w_batch, pad;
+  int x_row, y_row, sums_row, x_batch, y_batch, sums_batch, w_batch, depth;
 };
 
 // Each row's fp32 sum over each group of x (row pitch a.n, or a.k when 0), in order: the bias's operand.
@@ -426,7 +428,8 @@ inline void am_block(const device AM_T* x, int ldx, const device float* xs, int 
                      int ldy, int col, long wrow0, const device uint32_t* w, const device bfloat* scales,
                      const device bfloat* biases, device TF_OUT_T* y, threadgroup AM_T* tile, threadgroup float* sb,
                      uint sg, uint lane, const device float* xa, const device int32_t* dst = nullptr,
-                     const device int32_t* order = nullptr, int topk = 1) {
+                     const device int32_t* order = nullptr, int topk = 1, int kw = 0, int k0 = 0) {
+  const int KW = kw > 0 ? kw : K; // the weight rows' whole depth, of which this call takes K from k0 (a stretch)
   constexpr int SM = BM / 2;
   constexpr int TM = SM / 16;
   const int t = int(sg) * 32 + int(lane);
@@ -435,8 +438,10 @@ inline void am_block(const device AM_T* x, int ldx, const device float* xs, int 
   const short2 home = frag_home(ushort(lane));
   const AmRows<TM> starts = am_rows<TM>(x, ldx, xs, ldxs, row, rows, tm, home, order, topk, xa);
   frag<float> acc[TM][2];
-  am_k_loop<TM>(acc, starts, K, live, (const device uchar*)w + wrow * (K * TF_BITS / 8) + HALF_BYTES * (t % 2),
-                scales + wrow * (K / TF_GROUP), biases + wrow * (K / TF_GROUP), tile, sb, tn, uint(t), home);
+  am_k_loop<TM>(acc, starts, K, live,
+                (const device uchar*)w + wrow * (KW * TF_BITS / 8) + k0 * TF_BITS / 8 + HALF_BYTES * (t % 2),
+                scales + wrow * (KW / TF_GROUP) + k0 / TF_GROUP, biases + wrow * (KW / TF_GROUP) + k0 / TF_GROUP, tile,
+                sb, tn, uint(t), home);
   if (dst != nullptr) {
     if (live > 0) am_scatter<TM>(acc, y, dst + row + tm, ldy, col + tn, live, home);
   } else {
@@ -458,10 +463,11 @@ inline void am_block(const device AM_T* x, int ldx, const device float* xs, int 
                st.sums_row * (a.k / TF_GROUP), row, min(64, a.rows - row), a.k, st.y_row, col,
                long(b) * st.w_batch + col, W, S, B, Y + long(b) * st.y_batch, tile, sb, sg, lane,
 #if defined(TF_I8)
-               XA + long(b) * st.sums_batch * (a.k / TF_GROUP));
+               XA + long(b) * st.sums_batch * (a.k / TF_GROUP),
 #else
-               nullptr);
+               nullptr,
 #endif
+               nullptr, nullptr, 1, st.depth, st.depth > 0 ? b * a.k : 0);
 }
 
 #define TF_GATHER(BM)                                                                                                   \

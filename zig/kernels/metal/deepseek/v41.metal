@@ -467,6 +467,25 @@ struct TouchArgs {
   if (sum == 0x9e3779b9u) OUT[0] = sum;
 }
 
+// Y [rows, n] (bf16, rows `pitch` apart) = the sum, in order, of `segs` stretches' fp32 sums P [segs, rows, n]
+// (affine_mm's depth stretches): four columns a thread.
+struct SegArgs {
+  int n, rows, segs, pitch;
+};
+[[kernel]] void ds_sum_segs(const device float* P [[buffer(0)]], device bfloat* Y [[buffer(1)]],
+                            constant SegArgs& a [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
+  const int c = int(gid.x) * 4, r = int(gid.y);
+  if (c >= a.n || r >= a.rows) return;
+  const size_t at = size_t(r) * a.n + c, each = size_t(a.rows) * a.n;
+  float4 sum = float4(0.0f);
+  for (int s = 0; s < a.segs; s++) sum += *(const device float4*)(P + size_t(s) * each + at);
+  device bfloat* y = Y + size_t(r) * a.pitch + c;
+  y[0] = bfloat(sum.x);
+  y[1] = bfloat(sum.y);
+  y[2] = bfloat(sum.z);
+  y[3] = bfloat(sum.w);
+}
+
 // x = bf16(x * c) in place: a bf16 tensor times a Python float, as the reference scales the indexer's weights.
 [[kernel]] void ds_scale(device bfloat* X [[buffer(0)]], constant float& c [[buffer(1)]], uint i [[thread_position_in_grid]]) {
   X[i] = bfloat(float(X[i]) * c);

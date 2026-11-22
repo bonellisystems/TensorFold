@@ -23,7 +23,10 @@ pub fn condition(x: Enc) void {
     for (stages, 0..) |*stage, k| {
         const a = &stage.block.attn;
         x.linear(a.wkv, s.mainx, 0, s.kv, 0, x.rows);
-        for (x.segs) |g| x.of(g).kvFinish(s.kv, a.kv_norm, x.m.freq(c.layers + k), g.cache.stage_rings.?[k]);
+        for (x.segs, 0..) |g, i| { // each stream's keys to its own ring: side by side
+            if (i > 0) x.with();
+            x.of(g).kvFinish(s.kv, a.kv_norm, x.m.freq(c.layers + k), g.cache.stage_rings.?[k]);
+        }
     }
 }
 
@@ -61,7 +64,8 @@ pub fn draftMany(m: *Model, ds: *st.Scratch, reqs: []const DraftSeg) !void {
     fwd.pending_expand = false;
     fwd.pending_topk = 0;
     // many streams' rounds in a wide engine: the stages' projections and experts on the tensor units
-    const x: Enc = .{ .ep = &e, .cbp = &cb, .m = m, .s = ds, .rows = rows, .base = reqs[0].at + 1, .units = fwd.wide and rows >= fwd.wide_draft_rows };
+    const units = fwd.wide and rows >= fwd.wide_draft_rows;
+    const x: Enc = .{ .ep = &e, .cbp = &cb, .m = m, .s = ds, .rows = rows, .base = reqs[0].at + 1, .units = units, .split = units and fwd.split_depth };
     x.pipe("ds_embed");
     x.buf(ds.ids, 0, 0);
     x.tensor(m.weights.embed, 1);
@@ -120,9 +124,7 @@ pub fn stageAttention(x: Enc, l: *const wts.Layer, reqs: []const DraftSeg, stage
     const a = &l.attn;
     const n = x.rows;
     const freq = x.m.freq(c.layers + stage);
-    x.linear(a.wq_a, s.normed, 0, s.qr, 0, n);
-    x.with();
-    x.linear(a.wkv, s.normed, 0, s.kv, 0, n);
+    x.linearPair(a.wq_a, a.wkv, s.normed, 0, s.qr, s.kv, n);
     x.rms(s.qr, 0, a.q_norm, s.qr, 0, n, c.q_rank);
     x.with();
     x.kvFinish(s.kv, a.kv_norm, freq, null);

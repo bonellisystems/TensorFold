@@ -39,7 +39,7 @@ pub const Pipes = [8]mtl.Pipeline;
 pub const Args = extern struct { rows: i32, n: i32, k: i32, experts: i32 };
 
 /// A dense matmul's pitches and batch offsets, in elements (the sums' in rows); the default is one plain [rows, k] x [k, n] product.
-pub const Strides = extern struct { x_row: i32 = 0, y_row: i32 = 0, sums_row: i32 = 1, x_batch: i32 = 0, y_batch: i32 = 0, sums_batch: i32 = 0, w_batch: i32 = 0, pad: i32 = 0 };
+pub const Strides = extern struct { x_row: i32 = 0, y_row: i32 = 0, sums_row: i32 = 1, x_batch: i32 = 0, y_batch: i32 = 0, sums_batch: i32 = 0, w_batch: i32 = 0, depth: i32 = 0 };
 
 fn bind(e: mtl.ComputeEncoder, i: usize, r: anytype) void {
     e.setBuffer(r.buf, r.off, i);
@@ -90,6 +90,26 @@ pub fn denseBatch(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, q:
     bind(e, 6, y);
     e.setValue(s, 7);
     e.dispatchGroups(mtl.Size.of(n / 64, (rows + 63) / 64, batch), mtl.Size.of(32, 2, 2));
+}
+
+/// `dense` with the depth in `segs` equal stretches, a threadgroup a (tile, stretch): each stretch's sums as fp32
+/// [segs, rows, n] into `parts` for a pass to add (`p` a float-output format's). A tile's depth loop is its latency:
+/// stretched over threadgroups, a few rows' projection takes the GPU's width instead of 80 steps in a row.
+/// `x_row`: x's row pitch (0: q.k); `sums_row`: the sums' groups a row (0: q.k / group); `group`: the format's.
+pub fn denseSplit(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, q: anytype, parts: anytype, rows: u32, segs: u32, group: u32, x_row: u32, sums_row: u32) void {
+    std.debug.assert(q.n % 64 == 0 and q.k % segs == 0 and (q.k / segs) % 64 == 0);
+    const seg = q.k / segs;
+    const row_groups = if (sums_row > 0) sums_row else q.k / group;
+    e.setPipeline(p[1]);
+    bind(e, 0, x);
+    bind(e, 1, q.w);
+    bind(e, 2, q.s);
+    bind(e, 3, q.b);
+    bind(e, 4, sums);
+    e.setValue(Args{ .rows = @intCast(rows), .n = @intCast(q.n), .k = @intCast(seg), .experts = 0 }, 5);
+    bind(e, 6, parts);
+    e.setValue(Strides{ .x_row = @intCast(if (x_row > 0) x_row else q.k), .y_row = @intCast(q.n), .sums_row = @intCast(row_groups / (seg / group)), .x_batch = @intCast(seg), .y_batch = @intCast(rows * q.n), .sums_batch = 1, .w_batch = 0, .depth = @intCast(q.k) }, 7);
+    e.dispatchGroups(mtl.Size.of(q.n / 64, (rows + 63) / 64, segs), mtl.Size.of(32, 2, 2));
 }
 
 /// y [rows, q.n] = x times each row's expert's W^T, rows sorted by expert with `offsets` (each expert's first row); q is [experts, n, k].

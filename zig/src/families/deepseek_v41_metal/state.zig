@@ -19,6 +19,8 @@ pub const split_chunks = (c.window + picks + 15) / 16;
 pub const sort_block = 256;
 /// Scores a prompt call's indexer holds at once (bf16), in bytes: rows are taken in slices of this many keys' worth.
 pub const score_budget = 768 << 20;
+/// A wide round's projections in depth stretches: the stretches' fp32 sums, two projections' side by side (bytes).
+pub const parts_bytes = 128 << 20;
 
 pub const Storage = struct {
     gpa: std.mem.Allocator,
@@ -185,6 +187,8 @@ pub const Scratch = struct {
     markov_part: mtl.Buffer,
     markov_sum: mtl.Buffer,
     draft_probs: mtl.Buffer,
+    /// Depth stretches' sums (forward.Enc.linear in a wide round), fp32.
+    parts: mtl.Buffer,
 
     pub fn init(gpa: std.mem.Allocator, device: mtl.Device, rows: usize) !Scratch {
         return initScored(gpa, device, rows, score_budget);
@@ -275,6 +279,7 @@ pub const Scratch = struct {
         out.markov_part = try m.alloc(dstreams * ((c.vocab + 255) / 256) * 8);
         out.markov_sum = try m.alloc(dstreams * ((c.vocab + 255) / 256) * 4);
         out.draft_probs = try m.alloc(dstreams * 8 * 4);
+        out.parts = try m.alloc(parts_bytes);
         return out;
     }
 

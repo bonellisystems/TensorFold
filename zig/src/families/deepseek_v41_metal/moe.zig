@@ -29,7 +29,12 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
     if (rows >= fwd.nax_rows) {
         router(x, mo.router, rows, experts);
     } else x.gemv(true, mo.router, s.normed, 0, c.hidden, s.router, 0, rows, experts, c.hidden, experts);
-    if (side) {
+    if (side and x.split) {
+        // a wide round: the shared gate and up on the tensor units in depth stretches (the row kernels read a
+        // weight once every 8 rows: 64 rows' pair took the stage 150 us)
+        x.with();
+        x.linearPair(mo.shared.w1, mo.shared.w3, s.normed, 0, s.sh_gate, s.sh_up, rows);
+    } else if (side) {
         x.with();
         xs.linear(mo.shared.w1, s.normed, 0, s.sh_gate, 0, rows);
         x.with();
@@ -51,14 +56,18 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
     try x.cut(5);
     if (fwd.route_stats) |rs| if (fwd.profile != null and experts <= 1024) { // the cut waited: the picks are readable
         const picks = s.route_pick.slice(u32, slots);
-        var seen: [1024]bool = @splat(false);
+        var count: [1024]u16 = @splat(0);
         var distinct: u64 = 0;
-        for (picks) |e| if (e < 1024 and !seen[e]) {
-            seen[e] = true;
-            distinct += 1;
+        for (picks) |e| if (e < 1024) {
+            distinct += @intFromBool(count[e] == 0);
+            count[e] += 1;
         };
         rs[0] += slots;
         rs[1] += distinct;
+        // experts by their slots in the round: 1, 2, 3, 4, 5 to 8, more
+        for (count[0..experts]) |n| if (n > 0) {
+            rs[3 + @as(usize, if (n <= 4) n - 1 else if (n <= 8) 4 else 5)] += 1;
+        };
         // within each stream's rows: slots whose expert an earlier row of the same stream already read
         var again: u64 = 0;
         for (x.segs) |g| {
