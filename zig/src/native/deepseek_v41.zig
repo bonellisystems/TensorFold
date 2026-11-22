@@ -70,7 +70,8 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
     h.metal = try q.backend.Metal.init(gpa, model, .{ .capacity = window, .chunk = lone_chunk, .shared_chunk = chunk });
     errdefer h.metal.deinit();
     const rows: u32 = if (h.metal.drafts != null) q.backend.window_rows else 1;
-    h.config = try lanes.Config.init(gpa, h.metal.facts(), rows, rows - 1);
+    // windows of copied drafts go wider than the head's own (backend.widest)
+    h.config = try lanes.Config.init(gpa, h.metal.facts(), if (h.metal.drafts != null) h.metal.widest() else 1, rows - 1);
     errdefer h.config.deinit(gpa);
     h.clock = .{ .io = io };
     h.core = lanes.Engine.init(gpa, &h.config, h.metal.backend(), h.clock.clock());

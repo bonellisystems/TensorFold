@@ -20,6 +20,12 @@ pub const Options = struct { capacity: usize, chunk: usize = 1024, shared_chunk:
 
 /// The widest window: the pending row and the head's drafts (seven a pass at most).
 pub const window_rows = 1 + c.draft_rows;
+/// The widest window of copied drafts (a reply that repeats its prompt): under `fwd.nax_rows` its rows stay on the
+/// row kernels, each row the bits of a window of one; a wide engine takes wider ones on the tensor units.
+pub const exact_window = fwd.nax_rows - 1;
+pub const wide_window = 64;
+/// Window widths timed at load past the head's own (the costs between them are read off these).
+const copy_widths = [_]usize{ 12, exact_window, 16, 24, 32, 48, wide_window };
 /// Streams a shared forward takes at most.
 pub const max_streams = 32;
 /// Shared forwards timed at load: streams and their total rows, split evenly over the streams.
@@ -31,6 +37,8 @@ var batch_prompts = true;
 var conf_mode: u8 = 1;
 /// A lone stream's draft pass runs seven rows after a window that kept five drafts or more (TF_DS_NO_LONG: always five).
 var long_drafts = true;
+/// Windows of copied drafts wider than the head's (TF_DS_NO_LONG_COPIES: the head's width, as before).
+var long_copies = true;
 /// The drafts a window must keep for the next pass to run seven rows (TF_DS_LONG_AFTER).
 var long_after: usize = c.draft_block - 1;
 /// TF_DS_PLOG=path: every tried draft's level, head probability and outcome, a line each (a measurement).
@@ -46,7 +54,8 @@ pub const Metal = struct {
     drafts: ?st.Scratch,
     caches: std.AutoHashMapUnmanaged(*lanes.Stream, *st.Cache) = .empty,
     /// Forward ms by window width and one draft round's, timed at load: the lane core weighs depths against them.
-    costs: [window_rows]lanes.config.Cost = undefined,
+    costs: [window_rows + copy_widths.len]lanes.config.Cost = undefined,
+    costs_n: usize = 0,
     shared: [shared_runs.len]lanes.config.Cost = undefined,
     draft_ms: f64 = 0,
     /// Prompt passes under way, a chunk a `prefillStepFn` call.
@@ -112,6 +121,7 @@ pub const Metal = struct {
         if (std.c.getenv("TF_DS_NO_SPLIT") != null) fwd.split_depth = false;
         if (std.c.getenv("TF_DS_NO_COUNTED") != null) fwd.counted_tiles = false;
         if (std.c.getenv("TF_DS_NO_LONG") != null) long_drafts = false;
+        if (std.c.getenv("TF_DS_NO_LONG_COPIES") != null) long_copies = false;
         if (std.c.getenv("TF_DS_NO_WIDE_PROMPTS") != null) fwd.wide_prompts = false;
         if (std.c.getenv("TF_DS_LONG_AFTER")) |v| long_after = std.fmt.parseInt(usize, std.mem.span(v), 10) catch long_after;
         if (std.c.getenv("TF_DS_NO_LEAN") != null) rowp.lean_pairs = false;
@@ -143,13 +153,15 @@ pub const Metal = struct {
         if (self.drafts == null) return .{ .exact_width = 1, .batch_rows = 1, .max_streams = 1, .streams_exact = true, .plain_guard = true };
         // shared forwards: every row on the row kernels, so a stream's rows give its own bits (forward.many)
         return .{
-            .exact_width = window_rows,
+            // the head's windows are `window_rows`; copied drafts start there and double while every one lands
+            .exact_width = self.widest(),
+            .first_copy_rows = window_rows,
             .mtp = true,
             .speculate = true, // drafts from a window's kept rows (draftFn), after its keep
             .speculate_early = false,
             // seven where windows go by landing chance (a pass drafts five, seven after a window that kept five)
             .drafts = if (conf_mode != 0) c.draft_rows else c.draft_block,
-            .window_costs = &self.costs,
+            .window_costs = self.costs[0..self.costs_n],
             // the head drafts its five in one call: priced a step at a fifth of it
             .mtp_step_ms = self.draft_ms / c.draft_block,
             .plain_guard = true,
@@ -163,6 +175,13 @@ pub const Metal = struct {
         };
     }
 
+    /// The widest window this engine verifies (copied drafts; the head's own are `window_rows`).
+    pub fn widest(self: *const Metal) u32 {
+        _ = self;
+        if (!long_copies) return window_rows;
+        return if (fwd.wide and fwd.wide_prompts) wide_window else exact_window;
+    }
+
     /// Each window width's forward ms and a draft round's on a 256-token history (the fastest of three).
     fn time(self: *Metal) !void {
         var cache = try st.Cache.initWith(self.gpa, self.model.device, 512, true);
@@ -173,7 +192,14 @@ pub const Metal = struct {
         const base = cache.len;
         var held: [c.draft_rows]u32 = undefined;
         if (std.c.getenv("TF_DS_DUMMY")) |v| fwd.dummy_stages = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
-        for (&self.costs, 1..) |*cost, w| {
+        var widths: [window_rows + copy_widths.len]usize = undefined;
+        for (widths[0..window_rows], 1..) |*w, i| w.* = i;
+        self.costs_n = window_rows;
+        for (copy_widths) |w| if (w > window_rows and w <= self.widest()) {
+            widths[self.costs_n] = w;
+            self.costs_n += 1;
+        };
+        for (self.costs[0..self.costs_n], widths[0..self.costs_n]) |*cost, w| {
             fwd.counts = .{ 0, 0 };
             defer if (w == 1 or w == 6) std.log.info("deepseek_v41: a {d}-row window: {d} barriers, {d} dispatches a forward", .{ w, fwd.counts[0] / 3, fwd.counts[1] / 3 });
             var best: f64 = std.math.floatMax(f64);
@@ -241,6 +267,7 @@ pub const Metal = struct {
             }
         }
         std.log.info("deepseek_v41: window ms by width 1 {d:.1}, 2 {d:.1}, 4 {d:.1}, 6 {d:.1}, {d} {d:.1}; a draft round {d:.1} ms", .{ self.costs[0].ms, self.costs[1].ms, self.costs[3].ms, self.costs[5].ms, window_rows, self.costs[window_rows - 1].ms, self.draft_ms });
+        for (self.costs[window_rows..self.costs_n]) |cost| std.log.info("deepseek_v41: a window of {d} rows (copied drafts): {d:.1} ms", .{ cost.width, cost.ms });
         for (self.shared, shared_runs) |cost, run| std.log.info("deepseek_v41: shared forward, {d} streams {d} rows: {d:.1} ms", .{ run[0], run[1], cost.ms });
         if (std.c.getenv("TF_DS_ABLATE") != null) { // a window's ms without each kernel's dispatches (what each costs)
             const keys = [_][]const u8{ "indexed", "rows", "ds_route", "ds_swiglu", "ds_gemv_bf_f32", "ds_gemv_bf_bf", "ds_hc_boundary", "ds_hc_expand_mix", "ds_hc_mix_part", "ds_hc_collapse", "ds_hc_expand", "ds_attend_split", "ds_attend_merge", "ds_kv_finish", "ds_rms", "ds_rope", "ds_fp8_qdq", "ds_fp4_qdq", "ds_put_rows", "ds_put_rows_f32", "ds_pool2", "ds_index_scores_1x8", "ds_index_scores_2x16", "ds_index_scores_kept", "ds_kept_keys", "ds_block_max", "ds_topk", "ds_topk_bf", "ds_engram", "ds_embed", "ds_stream_mean", "ds_scale" };
@@ -735,7 +762,7 @@ pub const Metal = struct {
     fn begin(self: *Metal, stream: *lanes.Stream) !*Fill {
         const ids = stream.prompt();
         if (ids.len == 0 or ids.len + stream.max_new > self.options.capacity or self.caches.contains(stream)) return error.InvalidDeepseekPrompt;
-        const rows = @min(self.options.capacity, ids.len + stream.max_new + window_rows);
+        const rows = @min(self.options.capacity, ids.len + stream.max_new + wide_window);
         var held: usize = 0;
         var them = self.caches.valueIterator();
         while (them.next()) |other| held += other.*.capacity;
@@ -875,12 +902,12 @@ pub const Metal = struct {
         const self = cast(ptr);
         if (windows.len != out.len or windows.len == 0 or windows.len > max_streams) return error.InvalidDeepseekWindows;
         const mask_words = (c.vocab + 31) / 32;
-        var ids: [max_streams][window_rows]u32 = undefined;
+        var ids: [max_streams][wide_window]u32 = undefined;
         var segs: [max_streams]fwd.Seg = undefined;
         var r0: usize = 0;
         for (windows, out, ids[0..windows.len], segs[0..windows.len]) |w, o, *row_ids, *g| {
             const rows = w.rows();
-            if (rows > window_rows or w.parents != null or w.early) return error.UnsupportedDeepseekWindow;
+            if (rows > self.widest() or w.parents != null or w.early) return error.UnsupportedDeepseekWindow;
             const cache = try self.cacheOf(w.stream);
             if (w.held > cache.held_n) return error.DeepseekWindowOutOfStep;
             for (w.positions, 0..) |p, r| if (p != cache.len + r + 1) return error.InvalidDeepseekPosition;
