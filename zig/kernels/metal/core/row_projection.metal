@@ -227,6 +227,125 @@ template <int RPS, int SG, int MB, int BITS, bool BF16SUM>
       for (int j = 0; j < RPS; j++) OUT[size_t(slots[b]) * N + row0 + j] = bfloat(acc[b][j]);
 }
 
+// Two slots that share an expert (tf_row_projection_listed at MB 2) with a pass's 16 inputs taken four at a time:
+// both rows' four inputs, then each output column's four codes. Each sum and its order are tf_rp_rows_at's; fewer
+// values are live at once (it holds both rows' 16 inputs and a column's 16 codes). 2- and 3-bit codes.
+template <int RPS, int BITS, bool BF16SUM>
+inline void tf_rp_rows_pair(const device uint8_t* w, const device bfloat* sc, const device bfloat* bi,
+                            const device bfloat* x0, const device bfloat* x1, int K, int GS, uint lane,
+                            thread float (*acc)[RPS]) {
+  const int KB = K * BITS / 8;
+  const int KG = K / GS;
+  const int FULL = K / 512 * 512;
+  const int per_lane = GS / 16;
+  w += lane * (16 * BITS / 8);
+  sc += lane / per_lane;
+  bi += lane / per_lane;
+  x0 += int(lane) * 16;
+  x1 += int(lane) * 16;
+  for (int j = 0; j < RPS; j++) {
+    acc[0][j] = 0.0f;
+    acc[1][j] = 0.0f;
+  }
+  for (int k0 = 0; k0 <= FULL; k0 += 512) {
+    if (k0 == FULL && !(FULL < K && int(lane) < (K - FULL) / 16)) break;
+    uint v[RPS][2]; // a column's 16 codes: a word at 2 bits, 8 codes a 24-bit half at 3
+    for (int j = 0; j < RPS; j++) {
+      const device uint8_t* p = w + j * KB;
+      if (BITS == 2) {
+        v[j][0] = *(const device uint*)p;
+        v[j][1] = 0u;
+      } else {
+        v[j][0] = uint(p[0]) | (uint(p[1]) << 8) | (uint(p[2]) << 16);
+        v[j][1] = uint(p[3]) | (uint(p[4]) << 8) | (uint(p[5]) << 16);
+      }
+    }
+    float accum[2][RPS];
+    for (int j = 0; j < RPS; j++) {
+      accum[0][j] = 0.0f;
+      accum[1][j] = 0.0f;
+    }
+    float sum0 = 0.0f, sum1 = 0.0f;
+    for (int g = 0; g < 4; g++) {
+      const int i = 4 * g;
+      const bfloat a0 = x0[i], b0 = x0[i + 1], c0 = x0[i + 2], d0 = x0[i + 3];
+      const bfloat a1 = x1[i], b1 = x1[i + 1], c1 = x1[i + 2], d1 = x1[i + 3];
+      if (BF16SUM) {
+        sum0 += float(bfloat(float(bfloat(float(bfloat(float(a0) + float(b0))) + float(c0))) + float(d0)));
+        sum1 += float(bfloat(float(bfloat(float(bfloat(float(a1) + float(b1))) + float(c1))) + float(d1)));
+      } else {
+        sum0 += float(a0); sum0 += float(b0); sum0 += float(c0); sum0 += float(d0);
+        sum1 += float(a1); sum1 += float(b1); sum1 += float(c1); sum1 += float(d1);
+      }
+      float xa[4], xb[4];
+      xa[0] = BITS == 2 ? float(a0) * tf_rp_p2(2 * i) : float(a0);
+      xa[1] = BITS == 2 ? float(b0) * tf_rp_p2(2 * i + 2) : float(b0);
+      xa[2] = BITS == 2 ? float(c0) * tf_rp_p2(2 * i + 4) : float(c0);
+      xa[3] = BITS == 2 ? float(d0) * tf_rp_p2(2 * i + 6) : float(d0);
+      xb[0] = BITS == 2 ? float(a1) * tf_rp_p2(2 * i) : float(a1);
+      xb[1] = BITS == 2 ? float(b1) * tf_rp_p2(2 * i + 2) : float(b1);
+      xb[2] = BITS == 2 ? float(c1) * tf_rp_p2(2 * i + 4) : float(c1);
+      xb[3] = BITS == 2 ? float(d1) * tf_rp_p2(2 * i + 6) : float(d1);
+      for (int j = 0; j < RPS; j++) {
+        float q[4];
+        if (BITS == 2) {
+          for (int u = 0; u < 4; u++) q[u] = float(v[j][0] & (3u << (2 * (i + u))));
+        } else {
+          const uint eight = v[j][g / 2];
+          for (int u = 0; u < 4; u++) q[u] = float((eight >> (3 * (4 * (g % 2) + u))) & 7u);
+        }
+        accum[0][j] += (xa[0] * q[0] + xa[1] * q[1] + xa[2] * q[2] + xa[3] * q[3]);
+        accum[1][j] += (xb[0] * q[0] + xb[1] * q[1] + xb[2] * q[2] + xb[3] * q[3]);
+      }
+    }
+    for (int j = 0; j < RPS; j++) {
+      const float scale = float(sc[j * KG]), bias = float(bi[j * KG]);
+      acc[0][j] += scale * accum[0][j] + sum0 * bias;
+      acc[1][j] += scale * accum[1][j] + sum1 * bias;
+    }
+    w += 512 * BITS / 8; sc += 512 / GS; bi += 512 / GS;
+    x0 += 512; x1 += 512;
+  }
+  for (int j = 0; j < RPS; j++) {
+    acc[0][j] = simd_sum(acc[0][j]);
+    acc[1][j] = simd_sum(acc[1][j]);
+  }
+}
+
+// tf_row_projection_listed's units of two slots (LIST a unit every 3 words: its expert, its two slots) on
+// tf_rp_rows_pair. dims as the indexed kernel's; slot y takes x row y / repeat.
+template <int RPS, int SG, int BITS, bool BF16SUM>
+[[kernel]] void tf_row_projection_pairs(const device bfloat* X [[buffer(0)]],
+                                        const device uint32_t* W [[buffer(1)]],
+                                        const device bfloat* S [[buffer(2)]],
+                                        const device bfloat* B [[buffer(3)]],
+                                        constant int* dims [[buffer(4)]],
+                                        device bfloat* OUT [[buffer(5)]],
+                                        const device uint* LIST [[buffer(6)]],
+                                        uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+                                        uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+                                        uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]) {
+  const int K = dims[0], N = dims[1], GS = dims[2], repeat = dims[5];
+  const uint lane = thread_index_in_simdgroup;
+  const int row0 = (int(threadgroup_position_in_grid.x) * SG + int(simdgroup_index_in_threadgroup)) * RPS;
+  if (row0 >= N) return;
+  const device uint* un = LIST + size_t(threadgroup_position_in_grid.y) * 3;
+  const size_t at = size_t(un[0]) * N + size_t(row0);
+  const device uint8_t* wr = (const device uint8_t*)W + at * (K * BITS / 8);
+  const device bfloat* sr = S + at * (K / GS);
+  const device bfloat* br = B + at * (K / GS);
+  float acc[2][RPS];
+  tf_rp_rows_pair<RPS, BITS, BF16SUM>(wr, sr, br, X + size_t(un[1] / uint(repeat)) * K, X + size_t(un[2] / uint(repeat)) * K, K, GS, lane, acc);
+  if (lane == 0)
+    for (int b = 0; b < 2; b++)
+      for (int j = 0; j < RPS; j++) OUT[size_t(un[1 + b]) * N + row0 + j] = bfloat(acc[b][j]);
+}
+
+template [[host_name("tf_row_projection_pairs_q2_f32")]] [[kernel]] decltype(tf_row_projection_pairs<4, 2, 2, false>) tf_row_projection_pairs<4, 2, 2, false>;
+template [[host_name("tf_row_projection_pairs_q2_bf16")]] [[kernel]] decltype(tf_row_projection_pairs<4, 2, 2, true>) tf_row_projection_pairs<4, 2, 2, true>;
+template [[host_name("tf_row_projection_pairs_q3_f32")]] [[kernel]] decltype(tf_row_projection_pairs<4, 2, 3, false>) tf_row_projection_pairs<4, 2, 3, false>;
+template [[host_name("tf_row_projection_pairs_q3_bf16")]] [[kernel]] decltype(tf_row_projection_pairs<4, 2, 3, true>) tf_row_projection_pairs<4, 2, 3, true>;
+
 template [[host_name("tf_row_projection_listed1_q2_f32")]] [[kernel]] decltype(tf_row_projection_listed<4, 2, 1, 2, false>) tf_row_projection_listed<4, 2, 1, 2, false>;
 template [[host_name("tf_row_projection_listed2_q2_f32")]] [[kernel]] decltype(tf_row_projection_listed<4, 2, 2, 2, false>) tf_row_projection_listed<4, 2, 2, 2, false>;
 template [[host_name("tf_row_projection_listed4_q2_f32")]] [[kernel]] decltype(tf_row_projection_listed<4, 2, 4, 2, false>) tf_row_projection_listed<4, 2, 4, 2, false>;

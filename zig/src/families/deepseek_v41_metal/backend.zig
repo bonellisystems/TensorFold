@@ -12,6 +12,8 @@ const Model = @import("model.zig").Model;
 const draw = @import("../lfm2_moe/backend.zig").draw;
 const be = lanes.backend;
 const am = @import("../../core/affine_mm.zig");
+const ffn = @import("moe.zig");
+const rowp = @import("../../core/row_projection.zig");
 
 /// `chunk`: a lone stream's prompt rows a call (the scratch); `shared_chunk`: its rows a call beside other streams.
 pub const Options = struct { capacity: usize, chunk: usize = 1024, shared_chunk: usize = 1024 };
@@ -104,6 +106,9 @@ pub const Metal = struct {
         if (std.c.getenv("TF_DS_WIDE_STREAMS")) |v| fwd.wide_streams = std.fmt.parseInt(usize, std.mem.span(v), 10) catch fwd.wide_streams;
         if (std.c.getenv("TF_DS_BF16") != null) @import("kernels.zig").int8_experts = false;
         if (std.c.getenv("TF_DS_NO_SPLIT") != null) fwd.split_depth = false;
+        if (std.c.getenv("TF_DS_NO_COUNTED") != null) fwd.counted_tiles = false;
+        if (std.c.getenv("TF_DS_NO_LEAN") != null) rowp.lean_pairs = false;
+        if (std.c.getenv("TF_DS_HYBRID_SINGLE")) |v| fwd.hybrid_single = std.fmt.parseInt(i32, std.mem.span(v), 10) catch 0;
         if (std.c.getenv("TF_DS_SPLIT_STEP_US")) |v| fwd.step_us = std.fmt.parseFloat(f64, std.mem.span(v)) catch fwd.step_us;
         if (model.weights.stages != null) {
             out.drafts = try st.Scratch.initDraft(gpa, model.device, max_streams * c.draft_block);
@@ -251,6 +256,7 @@ pub const Metal = struct {
         }
         if (std.c.getenv("TF_DS_LAT") != null) {
             try self.splitCheck(&cache);
+            try self.unitsCheck(&cache);
             try self.latency(&cache);
         }
         if (std.c.getenv("TF_DS_PROFILE_CHUNK") != null) { // a lone prompt chunk by section, at depth one chunk
@@ -354,9 +360,54 @@ pub const Metal = struct {
         }
     }
 
+    /// TF_DS_LAT: the routed w1 of slots that share experts, one slot after another against as units of two (and of
+    /// up to four): the outputs must be the same bits.
+    fn unitsCheck(self: *Metal, cache: *st.Cache) !void {
+        const m = self.model;
+        const s = &self.scratch;
+        const slots = 72;
+        const ids = try m.device.buffer(slots * 4, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
+        defer ids.deinit();
+        for ([_]usize{ 5, 15 }) |li| for ([_]i32{ 2, 0 }) |single| {
+            const mo = &m.weights.layers[li].moe;
+            // experts with 1, 2, 3, 4 and 5 slots among the 72
+            for (ids.slice(u32, slots), 0..) |*v, i| {
+                const at = i % 15;
+                const which: usize = if (at < 1) 0 else if (at < 3) 1 else if (at < 6) 2 else if (at < 10) 3 else 4;
+                v.* = @intCast((i / 15) * 5 + which + 20);
+            }
+            const n = slots * mo.w1.one.n;
+            const want = try self.gpa.alloc(u16, n);
+            defer self.gpa.free(want);
+            for ([_]bool{ false, true }) |units| {
+                const pool = mtl.objc.Pool.push();
+                defer pool.pop();
+                var cb = m.queue.commandBuffer();
+                var e = cb.compute(.concurrent);
+                const x: fwd.Enc = .{ .ep = &e, .cbp = &cb, .m = m, .s = s, .rows = slots / c.topk, .base = cache.len };
+                if (units) {
+                    ffn.groupUnits(x, mo, ids, 0, slots, c.experts, single, 0);
+                    x.grouped(mo.w1, slots, s.normed, s.units, s.gate, false);
+                } else x.indexed(mo.w1, slots, s.normed, ids, s.gate);
+                e.end();
+                cb.commit();
+                cb.wait();
+                if (cb.status() != .completed) return error.DeepseekGpuFailed;
+                const got = s.gate.slice(u16, n);
+                if (!units) {
+                    @memcpy(want, got);
+                    continue;
+                }
+                var differ: usize = 0;
+                for (want, got) |u, v| differ += @intFromBool(u != v);
+                std.log.info("deepseek_v41 latency: layer {d} ({d}-bit) w1 of {d} slots as units (single {d}, pairs kernel {}): {d} of {d} values differ from one slot after another", .{ li, mo.w1.one.bits, slots, single, rowp.lean_pairs, differ, n });
+            }
+        };
+    }
+
     /// TF_DS_LAT: a kernel's dispatch (or a few) 200 times behind barriers in one command buffer: GPU us a repetition.
     /// `cold`: each repetition its own weights (other experts, another layer's matrix), as a forward meets them.
-    const LatOp = enum { w1, w2, touch_w1, touch_then_w1, wq_b, touch_wq_b, touch_then_wq_b, boundary, boundary_then_wq_b, touch_with_boundary_then_wq_b, head, sh_w1, wo_b, rows_boundary, b_w1, w1_b, split, split_w1, merge, merge_w1, router, router_w1, wqb_w1, w1_wqb, wqb_rows, woa_rows, woa_w1, w13, b_w13, tile_glu, tile_w2, u_wq_a, u_wkv, u_wq_b, u_wo_a, u_wo_b, u_sh_w1, u_boundary, u_rms, u_rope, u_fp8, u_sums_o, u_sums_x, u_head, u_qrows };
+    const LatOp = enum { w1, w2, touch_w1, touch_then_w1, wq_b, touch_wq_b, touch_then_wq_b, boundary, boundary_then_wq_b, touch_with_boundary_then_wq_b, head, sh_w1, wo_b, rows_boundary, b_w1, w1_b, split, split_w1, merge, merge_w1, router, router_w1, wqb_w1, w1_wqb, wqb_rows, woa_rows, woa_w1, w13, b_w13, tile_glu, tile_w2, u_wq_a, u_wkv, u_wq_b, u_wo_a, u_wo_b, u_sh_w1, u_boundary, u_rms, u_rope, u_fp8, u_sums_o, u_sums_x, u_head, u_qrows, units_w1 };
     const LatIds = enum { distinct, pairs, same };
     const LatCase = struct { op: LatOp, n: usize, layer: usize = 5, ids: LatIds = .distinct, cold: bool = false, stride: usize = 64, mode: u32 = 0, per: usize = 1 };
     fn latency(self: *Metal, cache: *st.Cache) !void {
@@ -366,14 +417,13 @@ pub const Metal = struct {
         const ids = try m.device.buffer(total * 4, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
         defer ids.deinit();
         const cases = [_]LatCase{
-            // a wide round's dense pieces at 64 rows (the tensor units), each layer's weights met cold
-            .{ .op = .u_wq_a, .n = 64, .cold = true },    .{ .op = .u_wkv, .n = 64, .cold = true },    .{ .op = .u_wq_b, .n = 64, .cold = true },
-            .{ .op = .u_wo_a, .n = 64, .cold = true },    .{ .op = .u_wo_b, .n = 64, .cold = true },   .{ .op = .u_sh_w1, .n = 64, .cold = true },
-            .{ .op = .u_boundary, .n = 64 },              .{ .op = .u_rms, .n = 64 },                  .{ .op = .u_rope, .n = 64 },
-            .{ .op = .u_fp8, .n = 64 },                   .{ .op = .u_sums_o, .n = 64 },               .{ .op = .u_sums_x, .n = 64 },
-            .{ .op = .u_head, .n = 64 },                  .{ .op = .u_qrows, .n = 64 },
-            .{ .op = .u_wq_b, .n = 16, .cold = true },    .{ .op = .u_wo_a, .n = 16, .cold = true },   .{ .op = .u_wo_b, .n = 16, .cold = true },
-            .{ .op = .u_wq_b, .n = 32, .cold = true },    .{ .op = .u_wo_a, .n = 32, .cold = true },   .{ .op = .u_wo_b, .n = 32, .cold = true },
+            // slots that share an expert in pairs: one after another (indexed), and as units of two
+            .{ .op = .w1, .n = 36, .cold = true },                                  .{ .op = .w1, .n = 36, .cold = true, .ids = .pairs },
+            .{ .op = .units_w1, .n = 36, .cold = true, .ids = .pairs, .stride = 2 }, .{ .op = .units_w1, .n = 36, .cold = true, .stride = 2 },
+            .{ .op = .units_w1, .n = 36, .cold = true, .ids = .pairs, .stride = 2, .layer = 15 }, .{ .op = .w1, .n = 36, .cold = true, .ids = .pairs, .layer = 15 },
+            .{ .op = .units_w1, .n = 144, .cold = true, .ids = .pairs, .stride = 2 }, .{ .op = .w1, .n = 144, .cold = true, .ids = .pairs },
+            .{ .op = .units_w1, .n = 36, .cold = true, .ids = .same, .stride = 2 },  .{ .op = .units_w1, .n = 36, .cold = true, .ids = .same, .stride = 0 },
+            .{ .op = .w1, .n = 36, .cold = true, .ids = .same },
         };
         const reps: usize = 200;
         // the tiles' sorted rows: repetition r's `n` experts (its own when cold) with `per` rows each, in expert order
@@ -446,6 +496,10 @@ pub const Metal = struct {
                             x.linear(qb, s.qr, 0, s.q, 0, n);
                         },
                         .head => x.linear(m.weights.head, s.normed, 0, s.logits, 0, n),
+                        .units_w1 => { // the slots grouped by expert (`stride`: ds_group_units' single), then w1 on the units
+                            ffn.groupUnits(x, mo, ids, off, n, c.experts, @intCast(case.stride), 0);
+                            x.grouped(mo.w1, n, s.normed, s.units, s.gate, false);
+                        },
                         .u_wq_a => xu.linear(dl.attn.wq_a, s.normed, 0, s.qr, 0, n),
                         .u_wkv => xu.linear(dl.attn.wkv, s.normed, 0, s.kv, 0, n),
                         .u_wq_b => xu.linear(qb, s.qr, 0, s.q, 0, n),

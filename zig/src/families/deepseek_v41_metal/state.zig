@@ -189,6 +189,8 @@ pub const Scratch = struct {
     draft_probs: mtl.Buffer,
     /// Depth stretches' sums (forward.Enc.linear in a wide round), fp32.
     parts: mtl.Buffer,
+    /// The expert gathers' threadgroup counts (ds_sort_scan writes them: two indirect dispatches' arguments).
+    tile_counts: mtl.Buffer,
 
     pub fn init(gpa: std.mem.Allocator, device: mtl.Device, rows: usize) !Scratch {
         return initScored(gpa, device, rows, score_budget);
@@ -280,6 +282,7 @@ pub const Scratch = struct {
         out.markov_sum = try m.alloc(dstreams * ((c.vocab + 255) / 256) * 4);
         out.draft_probs = try m.alloc(dstreams * 8 * 4);
         out.parts = try m.alloc(parts_bytes);
+        out.tile_counts = try m.alloc(64);
         return out;
     }
 

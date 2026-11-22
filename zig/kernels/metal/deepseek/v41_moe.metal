@@ -107,6 +107,13 @@ struct GluArgs {
 struct SortArgs {
   int slots;
   int experts;
+  // the tiles the two gathers that follow take (ds_sort_scan counts them for their dispatches): an expert of more
+  // than `few` slots has a tile every bm_a (the gate and up) or bm_b (w2) of them, over cols_a or cols_b columns
+  int few;
+  int bm_a;
+  int cols_a;
+  int bm_b;
+  int cols_b;
 };
 
 // A chunk's routed slots sorted by expert (stable) for core/affine_mm's gathers, SORT_BLOCK slots a threadgroup.
@@ -219,9 +226,11 @@ struct GroupArgs { int slots; int experts; int nx1; int nx2; int single; int mos
     COUNTS[size_t(b) * a.experts + e] = atomic_load_explicit(&n[e], memory_order_relaxed);
 }
 
-// One threadgroup, a thread an expert: COUNTS becomes each block's first place for it, OFFS each expert's first.
+// One threadgroup, a thread an expert: COUNTS becomes each block's first place for it, OFFS each expert's first;
+// TILES the tile counts of the gathers over them (two indirect dispatches' arguments).
 [[kernel]] void ds_sort_scan(device int* COUNTS [[buffer(0)]], device int* OFFS [[buffer(1)]],
-                             constant SortArgs& a [[buffer(2)]], uint t [[thread_position_in_threadgroup]]) {
+                             constant SortArgs& a [[buffer(2)]], device uint* TILES [[buffer(3)]],
+                             uint t [[thread_position_in_threadgroup]]) {
   threadgroup int base[1024];
   const int blocks = (a.slots + SORT_BLOCK - 1) / SORT_BLOCK;
   const bool mine = int(t) < a.experts;
@@ -231,12 +240,23 @@ struct GroupArgs { int slots; int experts; int nx1; int nx2; int single; int mos
   base[t] = total;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (t == 0) {
-    int at = 0;
+    int at = 0, ta = 0, tb = 0;
     for (int e = 0; e < a.experts; e++) {
       const int n = base[e];
       base[e] = at;
       at += n;
+      if (n > a.few && a.bm_a > 0) {
+        ta += (n + a.bm_a - 1) / a.bm_a;
+        tb += (n + a.bm_b - 1) / a.bm_b;
+      }
     }
+    // the gathers' threadgroup counts, as their indirect dispatches read them
+    TILES[0] = uint(a.cols_a);
+    TILES[1] = uint(max(ta, 1)); // none: one tile row that finds no tile
+    TILES[2] = 1u;
+    TILES[3] = uint(a.cols_b);
+    TILES[4] = uint(max(tb, 1));
+    TILES[5] = 1u;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (!mine) return;

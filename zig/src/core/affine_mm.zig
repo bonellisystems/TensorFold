@@ -119,6 +119,13 @@ pub fn gather(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, q: any
 
 /// `gather` with sorted row i's output at row dst[i] of y (i32 [rows]; null: in sorted order).
 pub fn gatherTo(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, q: anytype, offsets: anytype, y: anytype, dst: anytype, rows: u32, experts_packed: u32) void {
+    gatherToCounted(e, p, x, sums, q, offsets, y, dst, rows, experts_packed, null);
+}
+
+/// `gatherTo` with its threadgroup counts read from `counted` (3 u32 at .off of .buf: columns, tiles, 1) when the
+/// dispatch runs: exactly the tiles there are (the plain form dispatches the most there could be: an empty tile row
+/// costs about 0.55 us). null: the plain form.
+pub fn gatherToCounted(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, q: anytype, offsets: anytype, y: anytype, dst: anytype, rows: u32, experts_packed: u32, counted: anytype) void {
     std.debug.assert(q.n % 64 == 0 and q.k % 64 == 0);
     const pk = experts_packed; // from bit 16: a row count at or under which an expert has no tiles (am_tile)
     const few = pk >> 16;
@@ -135,12 +142,27 @@ pub fn gatherTo(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, q: a
     e.setValue(Args{ .rows = @intCast(rows), .n = @intCast(q.n), .k = @intCast(q.k), .experts = @intCast(pk) }, 5);
     bind(e, 6, y);
     bind(e, 7, offsets);
+    if (@TypeOf(counted) != @TypeOf(null)) {
+        e.dispatchIndirect(counted.buf, counted.off, mtl.Size.of(32, 2, 2));
+        return;
+    }
     const tiles = @min(rows / (few + 1), (rows + bm - 1) / bm + experts - 1); // each expert's last tile may be partial
     e.dispatchGroups(mtl.Size.of(q.n / 64, tiles, 1), mtl.Size.of(32, 2, 2));
 }
 
+/// The rows a tile of `gatherTo` (`glu` false) or `gatherGlu` takes for `rows` over `experts`: what a caller that
+/// counts the tiles itself (`counted`) divides each expert's rows by.
+pub fn tileRows(rows: u32, experts: u32, glu: bool) u32 {
+    return if (rows / experts < @as(u32, if (glu) 200 else 64)) 32 else 64;
+}
+
 /// act = SwiGLU(x W_gate^T, x W_up^T) clipped at `limit` for expert-sorted pairs (`offsets`), pair i on x's row order[i] / topk.
 pub fn gatherGlu(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, gate: anytype, up: anytype, offsets: anytype, order: anytype, act: anytype, rows: u32, experts_packed: u32, topk: u32, limit: f32) void {
+    gatherGluCounted(e, p, x, sums, gate, up, offsets, order, act, rows, experts_packed, topk, limit, null);
+}
+
+/// `gatherGlu` with its threadgroup counts from `counted` (as `gatherToCounted`).
+pub fn gatherGluCounted(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, gate: anytype, up: anytype, offsets: anytype, order: anytype, act: anytype, rows: u32, experts_packed: u32, topk: u32, limit: f32, counted: anytype) void {
     std.debug.assert(gate.n % 32 == 0 and gate.k % 64 == 0 and gate.n == up.n and gate.k == up.k);
     const pk = experts_packed;
     const few = pk >> 16;
@@ -160,14 +182,23 @@ pub fn gatherGlu(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, gat
     bind(e, 10, up.s);
     bind(e, 11, up.b);
     e.setValue([2]f32{ @floatFromInt(topk), limit }, 12);
+    if (@TypeOf(counted) != @TypeOf(null)) {
+        e.dispatchIndirect(counted.buf, counted.off, mtl.Size.of(32, 2, 2));
+        return;
+    }
     const tiles = @min(rows / (few + 1), (rows + bm - 1) / bm + experts - 1); // each expert's last tile may be partial
     e.dispatchGroups(mtl.Size.of(gate.n / 32, tiles, 1), mtl.Size.of(32, 2, 2));
 }
 
 /// `gatherGlu` in a `.weighted` format: each sorted pair's activations times its route weight (`weights`, fp32 [rows]).
 pub fn gatherGluWeighted(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, gate: anytype, up: anytype, offsets: anytype, order: anytype, weights: anytype, act: anytype, rows: u32, experts: u32, topk: u32, limit: f32) void {
+    gatherGluWeightedCounted(e, p, x, sums, gate, up, offsets, order, weights, act, rows, experts, topk, limit, null);
+}
+
+/// `gatherGluWeighted` with its threadgroup counts from `counted` (as `gatherToCounted`).
+pub fn gatherGluWeightedCounted(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, gate: anytype, up: anytype, offsets: anytype, order: anytype, weights: anytype, act: anytype, rows: u32, experts: u32, topk: u32, limit: f32, counted: anytype) void {
     bind(e, 13, weights);
-    gatherGlu(e, p, x, sums, gate, up, offsets, order, act, rows, experts, topk, limit);
+    gatherGluCounted(e, p, x, sums, gate, up, offsets, order, act, rows, experts, topk, limit, counted);
 }
 
 /// The code at bit `at` of a little-endian bit stream (MLX's packing at every width).

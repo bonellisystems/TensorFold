@@ -92,6 +92,8 @@ pub var hybrid: u32 = 2;
 /// A wide engine's windows under `nax_rows`: experts of more than this many of the window's slots go to the tiles (0: none).
 pub var lone_few: u32 = 0; // measured: a lone stream's rounds 38.1 ms against 33.9 with 1 (the tiles and the row kernels do not overlap enough)
 pub var group_single: i32 = 0; // 1: every slot alone (a check); 2: pairs and singles only
+/// The same for a wide round's experts on the row kernels (`hybrid`).
+pub var hybrid_single: i32 = 0;
 /// Rows under which a wide shared round's shared expert stays on the row kernels, beside the routed experts.
 pub var side_rows: usize = 512;
 /// A check (TF_DS_DUMMY): this many extra trivial dispatches, each behind its own barrier, a layer: what a stage costs.
@@ -109,6 +111,8 @@ pub var wide_streams: usize = 2;
 /// distinct experts, not its rows, so deeper drafts cost less than the timing's made-up tokens say: measured on code
 /// prompts at 16 streams, 0.5 to 0.9 gave 296 to 310 tok/s against 270 to 275 at 1.4 and over.
 pub var wide_real: f64 = 0.7;
+/// The expert gathers dispatch exactly their tiles, counted by the sort (TF_DS_NO_COUNTED: the most there could be).
+pub var counted_tiles = true;
 /// A wide round's tensor-unit projections go in depth stretches (TF_DS_NO_SPLIT: whole, a tile's 80 to 128 steps in a row).
 pub var split_depth = true;
 /// What a tile's 64-deep step costs in a row (us, measured: wo_b's 128 steps 195 us), and the bytes a us the GPU

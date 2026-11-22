@@ -68,6 +68,8 @@ pub const Pipelines = struct {
     strided: [variants]mtl.Pipeline,
     /// Units of 1, 2 and 3-4 slots that share an expert (the listed kernels).
     listed: [3][variants]mtl.Pipeline,
+    /// Units of 2 slots with fewer values live (tf_row_projection_pairs: 2- and 3-bit codes), else null.
+    pairs: [variants]?mtl.Pipeline,
 
     pub fn load(device: mtl.Device) !Pipelines {
         const pool = mtl.objc.Pool.push();
@@ -84,6 +86,7 @@ pub const Pipelines = struct {
             p.indexed_relu2[i] = try mtl.Pipeline.init(device, lib, std.fmt.comptimePrint("tf_row_projection_indexed_relu2_q{d}_{s}", .{ bits, sum }), false);
             p.strided[i] = try mtl.Pipeline.init(device, lib, std.fmt.comptimePrint("tf_row_projection_strided_q{d}_{s}", .{ bits, sum }), false);
             inline for (.{ 1, 2, 4 }, 0..) |mb, cls| p.listed[cls][i] = try mtl.Pipeline.init(device, lib, std.fmt.comptimePrint("tf_row_projection_listed{d}_q{d}_{s}", .{ mb, bits, sum }), false);
+            p.pairs[i] = if (bits == 2 or bits == 3) try mtl.Pipeline.init(device, lib, std.fmt.comptimePrint("tf_row_projection_pairs_q{d}_{s}", .{ bits, sum }), false) else null;
         };
         return p;
     }
@@ -95,6 +98,7 @@ pub const Pipelines = struct {
         for (p.indexed_relu2) |x| x.deinit();
         for (p.strided) |x| x.deinit();
         for (p.listed) |set| for (set) |x| x.deinit();
+        for (p.pairs) |x| if (x) |y| y.deinit();
     }
 };
 
@@ -148,8 +152,14 @@ pub fn listOffset(cls: usize, slots: usize) usize {
 pub fn callListed(p: *const Pipelines, x: Experts, slots: usize, cls: usize) !Call {
     var c = try callIndexed(p, x, slots, false);
     c.pipeline = p.listed[cls][x.one.variant()];
+    if (cls == 1 and lean_pairs) if (p.pairs[x.one.variant()]) |pair| {
+        c.pipeline = pair;
+    };
     return c;
 }
+
+/// Units of two slots take tf_row_projection_pairs where it exists (a check turns it off: the listed kernel's MB 2).
+pub var lean_pairs = true;
 
 test {
     _ = simd;
