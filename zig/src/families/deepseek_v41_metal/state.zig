@@ -64,6 +64,10 @@ pub const Cache = struct {
     /// The drafts held for the next window (the head's greedy chain).
     held: [c.draft_block]u32 = @splat(0),
     held_n: usize = 0,
+    /// The head's probability for each held draft (its softmax at the pick), and the last window's.
+    held_p: [c.draft_block]f32 = @splat(0),
+    win_p: [c.draft_block]f32 = @splat(0),
+    win_n: usize = 0,
 
     pub fn init(gpa: std.mem.Allocator, device: mtl.Device, capacity: usize) !Cache {
         return initWith(gpa, device, capacity, false);
@@ -179,6 +183,8 @@ pub const Scratch = struct {
     draft_ids: mtl.Buffer,
     draft_picks: mtl.Buffer,
     markov_part: mtl.Buffer,
+    markov_sum: mtl.Buffer,
+    draft_probs: mtl.Buffer,
 
     pub fn init(gpa: std.mem.Allocator, device: mtl.Device, rows: usize) !Scratch {
         return initScored(gpa, device, rows, score_budget);
@@ -267,6 +273,8 @@ pub const Scratch = struct {
         out.draft_picks = try m.alloc(@max(rows, c.draft_block) * c.draft_block * 4);
         for (out.draft_picks.slice(i32, @max(rows, c.draft_block) * c.draft_block), 0..) |*v, i| v.* = @intCast(i % c.draft_block);
         out.markov_part = try m.alloc(dstreams * ((c.vocab + 255) / 256) * 8);
+        out.markov_sum = try m.alloc(dstreams * ((c.vocab + 255) / 256) * 4);
+        out.draft_probs = try m.alloc(dstreams * 8 * 4);
         return out;
     }
 

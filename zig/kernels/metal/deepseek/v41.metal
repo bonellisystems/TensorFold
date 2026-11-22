@@ -431,6 +431,42 @@ decltype(ds_gemv_cols<bfloat, float>) ds_gemv_cols<bfloat, float>;
 template [[host_name("ds_gemv_bf_bf")]] [[kernel]] decltype(ds_gemv<bfloat, bfloat>) ds_gemv<bfloat, bfloat>;
 template [[host_name("ds_gemv_bf_f32")]] [[kernel]] decltype(ds_gemv<bfloat, float>) ds_gemv<bfloat, float>;
 
+// Reads of each item's `bytes` (item y at ids[y] * bytes, or y * bytes without ids), a measurement (TF_DS_LAT).
+// mode 0: one word every `stride` bytes, 32 a thread. mode 1: all of it, a thread its own `stride` contiguous bytes in
+// 16-byte loads. mode 2: all of it, a simdgroup's lanes side by side (512 bytes a step), `stride` / 16 steps a thread.
+struct TouchArgs {
+  uint bytes;
+  uint stride;
+  uint indexed;
+  uint mode;
+};
+[[kernel]] void ds_touch(const device uint* X [[buffer(0)]], device uint* OUT [[buffer(1)]], constant TouchArgs& a [[buffer(2)]],
+                         const device uint* IDS [[buffer(3)]], uint2 gid [[thread_position_in_grid]]) {
+  const size_t base = size_t(a.indexed != 0 ? IDS[gid.y] : gid.y) * a.bytes;
+  const device uchar* x = (const device uchar*)X + base;
+  uint sum = 0;
+  if (a.mode == 0) {
+    for (uint i = 0; i < 32u; i++) {
+      const uint at = (gid.x * 32u + i) * a.stride;
+      if (at < a.bytes) sum += *(const device uint*)(x + at);
+    }
+  } else if (a.mode == 1) {
+    const uint first = gid.x * a.stride;
+    uint4 acc = uint4(0);
+    for (uint at = first; at < first + a.stride && at + 16u <= a.bytes; at += 16u) acc += *(const device uint4*)(x + at);
+    sum = acc.x + acc.y + acc.z + acc.w;
+  } else {
+    const uint steps = a.stride / 16u, sg = gid.x / 32u, lane = gid.x % 32u;
+    uint4 acc = uint4(0);
+    for (uint i = 0; i < steps; i++) {
+      const uint at = ((sg * steps + i) * 32u + lane) * 16u;
+      if (at + 16u <= a.bytes) acc += *(const device uint4*)(x + at);
+    }
+    sum = acc.x + acc.y + acc.z + acc.w;
+  }
+  if (sum == 0x9e3779b9u) OUT[0] = sum;
+}
+
 // x = bf16(x * c) in place: a bf16 tensor times a Python float, as the reference scales the indexer's weights.
 [[kernel]] void ds_scale(device bfloat* X [[buffer(0)]], constant float& c [[buffer(1)]], uint i [[thread_position_in_grid]]) {
   X[i] = bfloat(float(X[i]) * c);

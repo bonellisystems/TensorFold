@@ -11,6 +11,7 @@ const image = @import("image.zig");
 const Model = @import("model.zig").Model;
 const draw = @import("../lfm2_moe/backend.zig").draw;
 const be = lanes.backend;
+const am = @import("../../core/affine_mm.zig");
 
 /// `chunk`: a lone stream's prompt rows a call (the scratch); `shared_chunk`: its rows a call beside other streams.
 pub const Options = struct { capacity: usize, chunk: usize = 1024, shared_chunk: usize = 1024 };
@@ -23,6 +24,11 @@ pub const max_streams = 32;
 /// Prompts of at most this many tokens go several in one pass when they arrive together (TF_DS_NO_BATCH_PROMPTS: off).
 const many_rows = 1024;
 var batch_prompts = true;
+/// How a window's drafts are chosen (TF_DS_CONF): 0 by the depth rule's per-level acceptance; 1 by each draft's
+/// landing chance, from the head's probability for it (`probabilitiesFn`); 2 every draft kept (a measurement).
+var conf_mode: u8 = 1;
+/// TF_DS_PLOG=path: every tried draft's level, head probability and outcome, a line each (a measurement).
+var plog: ?*std.c.FILE = null;
 const shared_runs = [_][2]usize{ .{ 4, 8 }, .{ 4, 12 }, .{ 4, 16 }, .{ 4, 24 }, .{ 8, 32 }, .{ 8, 48 }, .{ 16, 64 }, .{ 16, 96 }, .{ 32, 128 }, .{ 32, 192 } };
 
 pub const Metal = struct {
@@ -84,6 +90,8 @@ pub const Metal = struct {
         if (std.c.getenv("TF_DS_LONE")) |v| fwd.lone_few = @min(4, std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0);
         if (std.c.getenv("TF_DS_HYBRID")) |v| fwd.hybrid = @min(4, std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0);
         if (std.c.getenv("TF_DS_NO_BATCH_PROMPTS") != null) batch_prompts = false;
+        if (std.c.getenv("TF_DS_PLOG")) |path| plog = std.c.fopen(path, "a");
+        if (std.c.getenv("TF_DS_CONF")) |v| conf_mode = std.fmt.parseInt(u8, std.mem.span(v), 10) catch conf_mode;
         if (std.c.getenv("TF_DS_ENGRAM_RESIDENT") != null) model.engram.makeResident();
         if (std.c.getenv("TF_DS_ROUNDS") != null) out.stat = .{ .on = true, .start = now(), .profile = std.mem.eql(u8, std.mem.span(std.c.getenv("TF_DS_ROUNDS").?), "2") };
         if (std.c.getenv("TF_DS_WIDE")) |v| {
@@ -134,6 +142,7 @@ pub const Metal = struct {
             .max_streams = max_streams,
             .shared_costs = &self.shared,
             .draft_streams = true, // a shared round's streams draft in one batch (forward.draftMany)
+            .draft_probabilities = conf_mode != 0,
             .streams_exact = true,
         };
     }
@@ -237,6 +246,7 @@ pub const Metal = struct {
             try fwd.run(self.model, &self.scratch, &cache, ids[0..1], .all, null); // the cache's rows back to real values
             cache.len = base;
         }
+        if (std.c.getenv("TF_DS_LAT") != null) try self.latency(&cache);
         if (std.c.getenv("TF_DS_PROFILE_CHUNK") != null) { // a lone prompt chunk by section, at depth one chunk
             const n = self.scratch.rows;
             var big = try st.Cache.initWith(self.gpa, self.model.device, 3 * n, true);
@@ -279,8 +289,190 @@ pub const Metal = struct {
         }
     }
 
+    /// TF_DS_LAT: a kernel's dispatch (or a few) 200 times behind barriers in one command buffer: GPU us a repetition.
+    /// `cold`: each repetition its own weights (other experts, another layer's matrix), as a forward meets them.
+    const LatOp = enum { w1, w2, touch_w1, touch_then_w1, wq_b, touch_wq_b, touch_then_wq_b, boundary, boundary_then_wq_b, touch_with_boundary_then_wq_b, head, sh_w1, wo_b, rows_boundary, b_w1, w1_b, split, split_w1, merge, merge_w1, router, router_w1, wqb_w1, w1_wqb, wqb_rows, woa_rows, woa_w1, w13, b_w13, tile_glu, tile_w2 };
+    const LatIds = enum { distinct, pairs, same };
+    const LatCase = struct { op: LatOp, n: usize, layer: usize = 5, ids: LatIds = .distinct, cold: bool = false, stride: usize = 64, mode: u32 = 0, per: usize = 1 };
+    fn latency(self: *Metal, cache: *st.Cache) !void {
+        const m = self.model;
+        const s = &self.scratch;
+        const total = 32768;
+        const ids = try m.device.buffer(total * 4, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
+        defer ids.deinit();
+        const cases = [_]LatCase{
+            // the routed experts on the row kernels: memory-bound on experts met cold, ALU-bound on one read again
+            .{ .op = .w1, .n = 6, .cold = true },                  .{ .op = .w1, .n = 36, .cold = true },                 .{ .op = .w1, .n = 36, .cold = true, .layer = 15 },
+            .{ .op = .w1, .n = 36, .cold = true, .ids = .pairs },  .{ .op = .w1, .n = 36, .cold = true, .ids = .same },   .{ .op = .w1, .n = 36, .ids = .same },
+            .{ .op = .w13, .n = 36, .cold = true },                .{ .op = .w2, .n = 36, .cold = true },
+            // the same experts on the tensor units, by rows an expert
+            .{ .op = .tile_glu, .n = 36, .cold = true, .per = 1 }, .{ .op = .tile_glu, .n = 36, .per = 1 },               .{ .op = .tile_glu, .n = 36, .cold = true, .per = 3 },
+            .{ .op = .tile_glu, .n = 36, .cold = true, .per = 16 }, .{ .op = .tile_glu, .n = 36, .cold = true, .per = 32 }, .{ .op = .tile_glu, .n = 36, .cold = true, .per = 3, .layer = 15 },
+            .{ .op = .tile_w2, .n = 36, .cold = true, .per = 1 },  .{ .op = .tile_w2, .n = 36, .cold = true, .per = 3 },  .{ .op = .tile_w2, .n = 36, .cold = true, .per = 3, .layer = 15 },
+            // a dense projection cold, warm and after a read of its weights; the head
+            .{ .op = .wq_b, .n = 1 },                              .{ .op = .wq_b, .n = 1, .cold = true },                .{ .op = .touch_wq_b, .n = 1, .cold = true },
+            .{ .op = .touch_then_wq_b, .n = 1, .cold = true },     .{ .op = .wo_b, .n = 1, .cold = true },                .{ .op = .head, .n = 1 },
+            // small stages alone and beside the routed w1 of their rows' slots
+            .{ .op = .rows_boundary, .n = 18 },                    .{ .op = .w1, .n = 18, .cold = true },                 .{ .op = .b_w1, .n = 18, .cold = true },
+            .{ .op = .split, .n = 18 },                            .{ .op = .split_w1, .n = 18, .cold = true },           .{ .op = .merge, .n = 18 },
+            .{ .op = .merge_w1, .n = 18, .cold = true },           .{ .op = .router, .n = 18 },                           .{ .op = .router_w1, .n = 18, .cold = true },
+            .{ .op = .woa_rows, .n = 18 },                         .{ .op = .woa_w1, .n = 18, .cold = true },             .{ .op = .wqb_w1, .n = 18, .cold = true },
+        };
+        const reps: usize = 200;
+        // the tiles' sorted rows: repetition r's `n` experts (its own when cold) with `per` rows each, in expert order
+        const offs_all = try m.device.buffer(reps * c.experts * 4, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
+        defer offs_all.deinit();
+        const order = try m.device.buffer(16384 * 4, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
+        defer order.deinit();
+        for (order.slice(i32, 16384), 0..) |*v, i| v.* = @intCast(i);
+        for (cases) |case| {
+            const n = case.n;
+            for (ids.slice(u32, total), 0..) |*v, i| v.* = @intCast(switch (case.ids) {
+                .distinct => (i * 37 + 11) % c.experts,
+                .pairs => (i / 2 * 37 + 11) % c.experts,
+                .same => (i / n * 37 + 11) % c.experts,
+            });
+            for (0..reps) |r| {
+                const first = if (case.cold) (r * n) % c.experts else 0;
+                var before: usize = 0;
+                for (offs_all.slice(i32, reps * c.experts)[r * c.experts ..][0..c.experts], 0..) |*v, ex| {
+                    v.* = @intCast(before);
+                    if ((ex + c.experts - first) % c.experts < n) before += case.per;
+                }
+            }
+            var best: f64 = std.math.floatMax(f64);
+            for (0..3) |_| {
+                const pool = mtl.objc.Pool.push();
+                defer pool.pop();
+                var cb = m.queue.commandBuffer();
+                var e = cb.compute(.concurrent);
+                fwd.pending_expand = false;
+                const x: fwd.Enc = .{ .ep = &e, .cbp = &cb, .m = m, .s = s, .rows = n, .base = cache.len };
+                for (0..reps) |r| {
+                    const li = if (case.cold and r % 2 == 1) (case.layer + 1) % c.layers else case.layer; // a layer of the same width
+                    const dl = &m.weights.layers[if (case.cold) r % c.layers else case.layer]; // dense: any layer
+                    const l = &m.weights.layers[li];
+                    const mo = &l.moe;
+                    const off = if (case.cold) (r * n % (total - n)) * 4 else 0;
+                    const one = mo.w1.one;
+                    const bytes = one.n * one.k * one.bits / 8;
+                    const qb = dl.attn.wq_b;
+                    var xr = x;
+                    xr.rows = @max(1, n / 6);
+                    const qb_bytes = qb.n * qb.k * qb.bits / 8;
+                    switch (case.op) {
+                        .w1 => x.indexedAt(mo.w1, n, s.normed, ids, off, s.gate),
+                        .w2 => x.indexedAt(mo.w2, n, s.act, ids, off, s.experts),
+                        .touch_w1 => x.touch(one.w, one.w_off, bytes, n, case.stride, ids, off, case.mode),
+                        .touch_then_w1 => {
+                            x.touch(one.w, one.w_off, bytes, n, case.stride, ids, off, case.mode);
+                            x.indexedAt(mo.w1, n, s.normed, ids, off, s.gate);
+                        },
+                        .wq_b => x.linear(qb, s.qr, 0, s.q, 0, n),
+                        .touch_wq_b => x.touch(qb.w, qb.w_off, qb_bytes, 1, case.stride, null, 0, case.mode),
+                        .touch_then_wq_b => {
+                            x.touch(qb.w, qb.w_off, qb_bytes, 1, case.stride, null, 0, case.mode);
+                            x.linear(qb, s.qr, 0, s.q, 0, n);
+                        },
+                        .boundary => x.boundary(l.hc_attn, s.pre[0], s.pre[1], l.attn_norm),
+                        .boundary_then_wq_b => {
+                            x.boundary(l.hc_attn, s.pre[0], s.pre[1], l.attn_norm);
+                            x.linear(qb, s.qr, 0, s.q, 0, n);
+                        },
+                        .touch_with_boundary_then_wq_b => {
+                            x.touch(qb.w, qb.w_off, qb_bytes, 1, case.stride, null, 0, case.mode);
+                            x.with();
+                            x.boundary(l.hc_attn, s.pre[0], s.pre[1], l.attn_norm);
+                            x.linear(qb, s.qr, 0, s.q, 0, n);
+                        },
+                        .head => x.linear(m.weights.head, s.normed, 0, s.logits, 0, n),
+                        .tile_glu, .tile_w2 => {
+                            const p = m.kernels.nax_i8[one.bits] orelse m.kernels.nax[one.bits].?;
+                            const int8 = m.kernels.nax_i8[one.bits] != null;
+                            const slots: u32 = @intCast(n * case.per);
+                            const offs = fwd.Ref{ .buf = offs_all, .off = r * c.experts * 4 };
+                            const xin = fwd.Ref{ .buf = if (int8) s.xq else if (case.op == .tile_glu) s.normed else s.act };
+                            x.fence();
+                            if (int8) am.bindScales(e, fwd.Ref{ .buf = s.xa });
+                            if (case.op == .tile_glu) {
+                                am.gatherGluWeighted(e, p, xin, fwd.Ref{ .buf = s.sums }, fwd.matrix(mo.w1.one), fwd.matrix(mo.w3.one), offs, fwd.Ref{ .buf = order }, fwd.Ref{ .buf = s.wsort }, fwd.Ref{ .buf = s.act }, slots, c.experts, c.topk, c.swiglu_limit);
+                            } else am.gatherTo(e, p, xin, fwd.Ref{ .buf = s.sums }, fwd.matrix(mo.w2.one), offs, fwd.Ref{ .buf = s.experts }, fwd.Ref{ .buf = order }, slots, c.experts);
+                        },
+                        // a small dispatch on n / 6 rows beside (`with`) the routed w1 of their n slots
+                        .rows_boundary => xr.boundary(l.hc_attn, s.pre[0], s.pre[1], l.attn_norm),
+                        .b_w1 => {
+                            xr.boundary(l.hc_attn, s.pre[0], s.pre[1], l.attn_norm);
+                            x.with();
+                            x.indexedAt(mo.w1, n, s.normed, ids, off, s.gate);
+                        },
+                        .w1_b => {
+                            x.indexedAt(mo.w1, n, s.normed, ids, off, s.gate);
+                            x.with();
+                            xr.boundary(l.hc_attn, s.pre[0], s.pre[1], l.attn_norm);
+                        },
+                        .split => xr.attendSplit(s.q, cache.windows[li], cache.windows[li], s.picks, 0, -1, m.freq(li), false),
+                        .split_w1 => {
+                            xr.attendSplit(s.q, cache.windows[li], cache.windows[li], s.picks, 0, -1, m.freq(li), false);
+                            x.with();
+                            x.indexedAt(mo.w1, n, s.normed, ids, off, s.gate);
+                        },
+                        .merge => xr.attendMerge(0, l.attn.sink, s.o, m.freq(li), false),
+                        .merge_w1 => {
+                            xr.attendMerge(0, l.attn.sink, s.o, m.freq(li), false);
+                            x.with();
+                            x.indexedAt(mo.w1, n, s.normed, ids, off, s.gate);
+                        },
+                        .router => xr.gemv(true, mo.router, s.normed, 0, c.hidden, s.router, 0, n / 6, c.experts, c.hidden, c.experts),
+                        .router_w1 => {
+                            xr.gemv(true, mo.router, s.normed, 0, c.hidden, s.router, 0, n / 6, c.experts, c.hidden, c.experts);
+                            x.with();
+                            x.indexedAt(mo.w1, n, s.normed, ids, off, s.gate);
+                        },
+                        .wqb_rows => xr.linear(qb, s.qr, 0, s.q, 0, n / 6),
+                        .wqb_w1 => {
+                            xr.linear(qb, s.qr, 0, s.q, 0, n / 6);
+                            x.with();
+                            x.indexedAt(mo.w1, n, s.normed, ids, off, s.gate);
+                        },
+                        .w1_wqb => {
+                            x.indexedAt(mo.w1, n, s.normed, ids, off, s.gate);
+                            x.with();
+                            xr.linear(qb, s.qr, 0, s.q, 0, n / 6);
+                        },
+                        .woa_rows => xr.woA(l.attn.wo_a, n / 6),
+                        .woa_w1 => {
+                            xr.woA(l.attn.wo_a, n / 6);
+                            x.with();
+                            x.indexedAt(mo.w1, n, s.normed, ids, off, s.gate);
+                        },
+                        .w13 => {
+                            x.indexedAt(mo.w1, n, s.normed, ids, off, s.gate);
+                            x.with();
+                            x.indexedAt(mo.w3, n, s.normed, ids, off, s.up);
+                        },
+                        .b_w13 => {
+                            xr.boundary(l.hc_attn, s.pre[0], s.pre[1], l.attn_norm);
+                            x.with();
+                            x.indexedAt(mo.w1, n, s.normed, ids, off, s.gate);
+                            x.with();
+                            x.indexedAt(mo.w3, n, s.normed, ids, off, s.up);
+                        },
+                        .sh_w1 => x.linear(dl.moe.shared.w1, s.normed, 0, s.sh_gate, 0, n),
+                        .wo_b => x.linear(dl.attn.wo_b, s.oa, 0, s.branch, 0, n),
+                    }
+                }
+                e.end();
+                cb.commit();
+                cb.wait();
+                if (cb.status() != .completed) return error.DeepseekGpuFailed;
+                best = @min(best, cb.gpuSeconds() * 1e6 / @as(f64, @floatFromInt(reps)));
+            }
+            std.log.info("deepseek_v41 latency: {s} x{d} per {d} layer {d}{s}: {d:.1} us", .{ @tagName(case.op), n, case.per, case.layer, if (case.cold) " cold" else " warm", best });
+        }
+    }
+
     pub fn backend(self: *Metal) be.Backend {
-        return .{ .ptr = self, .vtable = &.{ .prefill = prefillFn, .prefill_step = prefillStepFn, .prefill_many = prefillManyFn, .many_rows = many_rows, .first = firstFn, .first_masked = firstMaskedFn, .queue = queueFn, .read = readFn, .verify = verifyFn, .keep = keepFn, .draft = draftFn, .held = heldFn, .release = releaseFn, .reports_fill = true } };
+        return .{ .ptr = self, .vtable = &.{ .prefill = prefillFn, .prefill_step = prefillStepFn, .prefill_many = prefillManyFn, .many_rows = many_rows, .first = firstFn, .first_masked = firstMaskedFn, .queue = queueFn, .read = readFn, .verify = verifyFn, .keep = keepFn, .draft = draftFn, .held = heldFn, .probabilities = probabilitiesFn, .release = releaseFn, .reports_fill = true } };
     }
 
     fn cast(ptr: *anyopaque) *Metal {
@@ -510,6 +702,20 @@ pub const Metal = struct {
         @memcpy(out, cache.held[0..out.len]);
     }
 
+    /// Each held draft's chance of landing with every draft before it: the head's probabilities, calibrated.
+    fn probabilitiesFn(ptr: *anyopaque, stream: *lanes.Stream, out: []f64) !bool {
+        const self = cast(ptr);
+        if (conf_mode == 0) return false;
+        const cache = try self.cacheOf(stream);
+        if (out.len > cache.held_n) return false;
+        var chance: f64 = 1;
+        for (out, cache.held_p[0..out.len]) |*o, p| {
+            chance *= if (conf_mode == 2) 1.0 else landing(p);
+            o.* = chance;
+        }
+        return true;
+    }
+
     fn verifyFn(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) !void {
         const self = cast(ptr);
         if (windows.len != out.len or windows.len == 0 or windows.len > max_streams) return error.InvalidDeepseekWindows;
@@ -528,6 +734,11 @@ pub const Metal = struct {
             row_ids[0] = w.pending;
             @memcpy(row_ids[1..][0..w.held], cache.held[0..w.held]);
             @memcpy(row_ids[1 + w.held ..][0..w.tokens.len], w.tokens);
+            // the window's drafts that are the head's chain (held, or read back to the host): their probabilities
+            var chain: usize = 0;
+            while (chain < rows - 1 and chain < c.draft_block and row_ids[1 + chain] == cache.held[chain]) chain += 1;
+            cache.win_n = chain;
+            @memcpy(cache.win_p[0..chain], cache.held_p[0..chain]);
             g.* = .{ .cache = cache, .tokens = row_ids[0..rows], .r0 = r0 };
             r0 += rows;
         }
@@ -571,6 +782,7 @@ pub const Metal = struct {
             const cache = try self.cacheOf(w.stream);
             if (path.len == 0 or path.len > cache.last_rows) return error.DeepseekKeepOutOfStep;
             cache.len = cache.last_start + path.len;
+            observe(cache, path.len);
             const row = self.scratch.logits.contents() + (cache.last_r0 + path.len - 1) * c.vocab * 2;
             @memcpy(cache.logits.contents()[0 .. c.vocab * 2], row[0 .. c.vocab * 2]);
         }
@@ -591,6 +803,7 @@ pub const Metal = struct {
                 if (r.start != cache.last_start or kept.len == 0 or kept.len > cache.last_rows) return error.DeepseekDraftOutOfStep;
                 for (kept, 0..) |row, k| if (row != k) return error.UnsupportedDeepseekTree;
                 cache.len = cache.last_start + kept.len;
+                observe(cache, kept.len);
             }
             if (r.depth == 0) continue;
             if (self.drafts == null) return error.DeepseekCheckpointHasNoDraftHead;
@@ -600,7 +813,7 @@ pub const Metal = struct {
             } else if (r.follow.len > 0) r.follow[r.follow.len - 1] else return error.DeepseekDraftOutOfStep;
             if (r.position != cache.len + 1) return error.DeepseekDraftOutOfStep;
             if (n == max_streams) return error.UnsupportedDeepseekDraft;
-            reqs[n] = .{ .cache = cache, .token = token, .at = cache.len - 1, .out = &cache.held };
+            reqs[n] = .{ .cache = cache, .token = token, .at = cache.len - 1, .out = &cache.held, .probs = &cache.held_p };
             depths[n] = @min(r.depth, c.draft_block);
             n += 1;
         }
@@ -623,6 +836,65 @@ pub const Metal = struct {
         }
     }
 };
+
+/// A draft's chance of landing by the head's probability for it, in bins (the head is surer than it is right, alike
+/// at every level): measured over code, prose, JSON and agent prompts (RESULTS.md), then kept current by the windows'
+/// own outcomes.
+const landing_edges = [_]f32{ 0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.85, 0.9, 0.93, 0.95, 0.97, 0.98, 0.99, 0.995, 0.998, 0.999, 0.9995, 0.9999 };
+const landing_start = [landing_edges.len]f64{ 0.031, 0.097, 0.155, 0.235, 0.317, 0.442, 0.464, 0.528, 0.593, 0.681, 0.698, 0.779, 0.812, 0.869, 0.921, 0.951, 0.959, 0.977, 0.986, 0.997, 0.999 };
+/// What the measured rates weigh against new outcomes, and the count at which a bin's history halves.
+const landing_weight = 128.0;
+const landing_most = 4096.0;
+var landing_n: [landing_edges.len]f64 = @splat(landing_weight);
+var landing_hits: [landing_edges.len]f64 = blk: {
+    var out: [landing_edges.len]f64 = undefined;
+    for (&out, landing_start) |*o, r| o.* = r * landing_weight;
+    break :blk out;
+};
+
+fn landingBin(p: f32) usize {
+    var b: usize = 0;
+    for (landing_edges[1..], 1..) |edge, i| {
+        if (p >= edge) b = i;
+    }
+    return b;
+}
+
+fn landing(p: f32) f64 {
+    const b = landingBin(p);
+    return landing_hits[b] / landing_n[b];
+}
+
+fn learn(p: f32, hit: bool) void {
+    const b = landingBin(p);
+    landing_n[b] += 1;
+    landing_hits[b] += @floatFromInt(@intFromBool(hit));
+    if (landing_n[b] > landing_most) {
+        landing_n[b] /= 2;
+        landing_hits[b] /= 2;
+    }
+}
+
+extern "c" fn fflush(stream: ?*std.c.FILE) c_int;
+
+/// A window's outcome, `kept` of its rows: each tried draft's landing (to the first miss) moves its bin's rate; with
+/// TF_DS_PLOG each draft's level, head probability and outcome go to the file, a line each.
+fn observe(cache: *st.Cache, kept: usize) void {
+    const n = cache.win_n;
+    cache.win_n = 0;
+    for (cache.win_p[0..n], 0..) |p, j| {
+        if (j + 1 > kept) break;
+        learn(p, j + 1 < kept);
+    }
+    const file = plog orelse return;
+    var line: [64]u8 = undefined;
+    for (cache.win_p[0..n], 0..) |p, j| { // 1 landed, 0 the first miss, -1 past it (unknown)
+        const hit: i32 = if (j + 1 < kept) 1 else if (j + 1 == kept) 0 else -1;
+        const text = std.fmt.bufPrint(&line, "{d} {d:.6} {d} {d}\n", .{ j, p, hit, n }) catch break;
+        _ = std.c.fwrite(text.ptr, 1, text.len, file);
+    }
+    _ = fflush(file);
+}
 
 /// The prompt cache's view of the streams: kept states copied at chunk ends, restored by the prompt pass.
 pub const Snaps = struct {

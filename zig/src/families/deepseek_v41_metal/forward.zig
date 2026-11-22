@@ -244,6 +244,11 @@ pub const Enc = struct {
 
     /// Slot i takes expert ids[i] on input row i / repeat.
     pub fn indexed(self: Enc, x: row.Experts, slots: usize, in: Buffer, ids: Buffer, out: Buffer) void {
+        self.indexedAt(x, slots, in, ids, 0, out);
+    }
+
+    /// `indexed` with the ids read from byte `ids_off` of their buffer.
+    pub fn indexedAt(self: Enc, x: row.Experts, slots: usize, in: Buffer, ids: Buffer, ids_off: usize, out: Buffer) void {
         skipping = skips("indexed");
         if (skipped()) return;
         const call = row.callIndexed(&self.m.kernels.rows, x, slots, false) catch unreachable;
@@ -254,8 +259,20 @@ pub const Enc = struct {
         self.buf(x.one.biases, x.one.b_off, 3);
         self.ep.*.setBytes(std.mem.asBytes(&call.dims), 4);
         self.buf(out, 0, 5);
-        self.buf(ids, 0, 6);
+        self.buf(ids, ids_off, 6);
         self.threads(.{ call.groups * call.threads, call.slots, 1 }, .{ call.threads, 1, 1 });
+    }
+
+    /// Reads of `items` ranges of `bytes` from `off` in `b` (item i at ids[i] when given), a measurement: `mode` 0 one
+    /// word every `stride` bytes, 1 all of it (a thread `stride` contiguous bytes), 2 all of it (lanes side by side).
+    pub fn touch(self: Enc, b: Buffer, off: usize, bytes: usize, items: usize, stride: usize, ids: ?Buffer, ids_off: usize, mode: u32) void {
+        self.pipe("ds_touch");
+        self.buf(b, off, 0);
+        self.buf(self.s.offs, 0, 1);
+        self.args([4]u32{ @intCast(bytes), @intCast(stride), @intFromBool(ids != null), mode }, 2);
+        self.buf(ids orelse self.s.offs, ids_off, 3);
+        const count = if (mode == 0) (bytes / stride + 31) / 32 else (bytes + stride - 1) / stride;
+        self.threads(.{ (count + 63) / 64 * 64, items, 1 }, .{ 64, 1, 1 });
     }
 
     /// `indexed` with the slots grouped by expert (`units`, ds_group_units): an expert's weights read once a unit, the

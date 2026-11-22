@@ -281,15 +281,18 @@ struct MarkovArgs {
   int step;   // which draft row's logits, and IDS[step] the token whose Markov embedding biases them
 };
 
-// A draft step's logits plus the Markov bias (embed[tok] . head[v]); each threadgroup's best (value, id) to PART.
+// A draft step's logits plus the Markov bias (embed[tok] . head[v]); each threadgroup's best (value, id) to PART and
+// its sum of exp(value - best) to SUMS (the pick's softmax denominator).
 [[kernel]] void ds_markov(const device bfloat* LOGITS [[buffer(0)]], const device bfloat* EMB [[buffer(1)]],
                           const device bfloat* HEAD [[buffer(2)]], const device uint* IDS [[buffer(3)]],
                           device float2* PART [[buffer(4)]], constant MarkovArgs& a [[buffer(5)]],
+                          device float* SUMS [[buffer(6)]],
                           uint tg [[threadgroup_position_in_grid]], uint t [[thread_position_in_threadgroup]],
                           uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float e[256];
   threadgroup float bv[8];
   threadgroup int bi[8];
+  threadgroup float bs[8];
   const uint tok = IDS[a.step];
   for (int j = int(t); j < a.rank; j += 256) e[j] = float(EMB[size_t(tok) * a.rank + j]);
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -303,6 +306,7 @@ struct MarkovArgs {
     val = float(LOGITS[size_t(a.step) * a.vocab + v]) + bias;
     id = v;
   }
+  const float mine = val;
   for (ushort o = 16; o > 0; o >>= 1) {
     const float ov = simd_shuffle_down(val, o);
     const int oi = simd_shuffle_down(id, o);
@@ -316,25 +320,32 @@ struct MarkovArgs {
     bi[sg] = id;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
+  float m = bv[0];
+  int mi = bi[0];
+  for (int k = 1; k < 8; k++)
+    if (bv[k] > m || (bv[k] == m && bi[k] < mi)) {
+      m = bv[k];
+      mi = bi[k];
+    }
+  const float part = simd_sum(v < a.vocab ? exp(mine - m) : 0.0f);
+  if (lane == 0) bs[sg] = part;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   if (t == 0) {
-    float m = bv[0];
-    int mi = bi[0];
-    for (int k = 1; k < 8; k++)
-      if (bv[k] > m || (bv[k] == m && bi[k] < mi)) {
-        m = bv[k];
-        mi = bi[k];
-      }
+    float sum = 0.0f;
+    for (int k = 0; k < 8; k++) sum += bs[k];
     PART[tg] = float2(m, as_type<float>(mi));
+    SUMS[tg] = sum;
   }
 }
 
-// Phase two: the step's token, the best of the threadgroups' bests, into IDS[step + 1].
+// Phase two (one simdgroup): the step's token, the best of the threadgroups' bests (the lowest id among equals),
+// into IDS[step + 1], and its softmax probability into PROBS[step].
 [[kernel]] void ds_markov_pick(const device float2* PART [[buffer(0)]], device uint* IDS [[buffer(1)]],
-                               constant int2& n_step [[buffer(2)]], uint t [[thread_position_in_grid]]) {
-  if (t != 0) return;
+                               constant int2& n_step [[buffer(2)]], const device float* SUMS [[buffer(3)]],
+                               device float* PROBS [[buffer(4)]], uint t [[thread_position_in_grid]]) {
   float m = -INFINITY;
   int mi = 0x7fffffff;
-  for (int k = 0; k < n_step.x; k++) {
+  for (int k = int(t); k < n_step.x; k += 32) {
     const float v = PART[k].x;
     const int i = as_type<int>(PART[k].y);
     if (v > m || (v == m && i < mi)) {
@@ -342,7 +353,15 @@ struct MarkovArgs {
       mi = i;
     }
   }
-  IDS[n_step.y + 1] = uint(mi);
+  const float best = simd_max(m);
+  const int id = simd_min(m == best ? mi : 0x7fffffff);
+  float z = 0.0f;
+  for (int k = int(t); k < n_step.x; k += 32) z += SUMS[k] * exp(PART[k].x - best);
+  z = simd_sum(z);
+  if (t == 0) {
+    IDS[n_step.y + 1] = uint(id);
+    PROBS[n_step.y] = 1.0f / z;
+  }
 }
 
 // ---------------------------------------------------------------- engram

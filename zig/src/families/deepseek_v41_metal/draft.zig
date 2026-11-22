@@ -33,7 +33,7 @@ pub fn draft(m: *Model, ds: *st.Scratch, cache: *st.Cache, token: u32, at: usize
 }
 
 /// A stream's DSpark round: its cache (the stage rings), its pending token, the position before it, its five picks.
-pub const DraftSeg = struct { cache: *st.Cache, token: u32, at: usize, out: *[c.draft_block]u32 };
+pub const DraftSeg = struct { cache: *st.Cache, token: u32, at: usize, out: *[c.draft_block]u32, probs: ?*[c.draft_block]f32 = null };
 
 /// The streams' DSpark rounds in one command buffer: five rows a stream through the stages together (each stream's
 /// stage attention on its own ring and rows), then each stream's Markov chain.
@@ -90,6 +90,7 @@ pub fn draftMany(m: *Model, ds: *st.Scratch, reqs: []const DraftSeg) !void {
             x.buf(ds.draft_ids, i * (n + 1) * 4, 3);
             x.buf(ds.markov_part, i * groups * 8, 4);
             x.args(MarkovArgs{ .vocab = c.vocab, .rank = c.markov_rank, .step = @intCast(k) }, 5);
+            x.buf(ds.markov_sum, i * groups * 4, 6);
             x.groups(.{ groups, 1, 1 }, .{ 256, 1, 1 });
         }
         for (0..reqs.len) |i| {
@@ -98,14 +99,19 @@ pub fn draftMany(m: *Model, ds: *st.Scratch, reqs: []const DraftSeg) !void {
             x.buf(ds.markov_part, i * groups * 8, 0);
             x.buf(ds.draft_ids, i * (n + 1) * 4, 1);
             x.args([2]i32{ @intCast(groups), @intCast(k) }, 2);
-            x.threads(.{ 1, 1, 1 }, .{ 1, 1, 1 });
+            x.buf(ds.markov_sum, i * groups * 4, 3);
+            x.buf(ds.draft_probs, i * 8 * 4, 4);
+            x.threads(.{ 32, 1, 1 }, .{ 32, 1, 1 });
         }
     }
     e.end();
     cb.commit();
     cb.wait();
     if (cb.status() != .completed) return error.DeepseekGpuFailed;
-    for (reqs, 0..) |r, i| @memcpy(r.out, chain[i * (n + 1) + 1 ..][0..n]);
+    for (reqs, 0..) |r, i| {
+        @memcpy(r.out, chain[i * (n + 1) + 1 ..][0..n]);
+        if (r.probs) |p| @memcpy(p, ds.draft_probs.slice(f32, (i + 1) * 8)[i * 8 ..][0..n]);
+    }
 }
 
 /// A draft stage's attention: each stream's five rows over its stage ring's window ending at its `at` and their own keys.
