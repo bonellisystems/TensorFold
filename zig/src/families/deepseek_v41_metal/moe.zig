@@ -14,7 +14,7 @@ const am = @import("../../core/affine_mm.zig");
 const RouteArgs = extern struct { experts: i32, topk: i32, scale: f32 };
 const GluArgs = extern struct { width: i32, weighted: i32, limit: f32 };
 const SortArgs = extern struct { slots: i32, experts: i32 };
-const GroupArgs = extern struct { slots: i32, experts: i32, nx1: i32, nx2: i32, single: i32 };
+const GroupArgs = extern struct { slots: i32, experts: i32, nx1: i32, nx2: i32, single: i32, most: i32 = 0 };
 
 /// Routed experts (row kernels by id) and the shared expert, summed in expert order as the reference does.
 pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
@@ -97,6 +97,17 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
         x.buf(s.wsort, 0, 4);
         x.args(sort, 5);
         x.groups(.{ blocks, 1, 1 }, .{ st.sort_block, 1, 1 });
+        // a wide round's experts with few slots go to the row kernels (the ALUs), beside the tensor units' tiles
+        const few: u32 = if (fwd.hybrid > 0 and x.segs.len > 1 and !x.prompts and mo.w1.one.n == mo.w3.one.n) fwd.hybrid else 0;
+        const pk: u32 = @as(u32, @intCast(experts)) | few << 16;
+        if (few > 0) {
+            x.pipe("ds_group_units");
+            x.buf(s.route_pick, 0, 0);
+            x.buf(s.units, 0, 1);
+            x.args(GroupArgs{ .slots = @intCast(slots), .experts = @intCast(experts), .nx1 = @intCast(mo.w1.one.n / (row.columns * row.groups)), .nx2 = @intCast(mo.w2.one.n / (row.columns * row.groups)), .single = 0, .most = @intCast(few) }, 2);
+            x.with();
+            x.groups(.{ 1, 1, 1 }, .{ 1024, 1, 1 });
+        }
         const e = x.ep.*;
         const sums = fwd.Ref{ .buf = s.sums };
         const offs = fwd.Ref{ .buf = s.offs };
@@ -113,12 +124,26 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
         if (int8) am.quantRows(e, p, 64, normed, sums, xq, xa, @intCast(rows), c.hidden) else am.rowSums(e, p, 64, normed, sums, @intCast(rows), c.hidden);
         x.fence();
         if (int8) am.bindScales(e, xa);
-        am.gatherGluWeighted(e, p, if (int8) xq else normed, sums, fwd.matrix(mo.w1.one), fwd.matrix(mo.w3.one), offs, order, fwd.Ref{ .buf = s.wsort }, act, @intCast(slots), @intCast(experts), @intCast(topk), c.swiglu_limit);
+        am.gatherGluWeighted(e, p, if (int8) xq else normed, sums, fwd.matrix(mo.w1.one), fwd.matrix(mo.w3.one), offs, order, fwd.Ref{ .buf = s.wsort }, act, @intCast(slots), pk, @intCast(topk), c.swiglu_limit);
+        if (few > 0) {
+            x.with();
+            x.grouped(mo.w1, slots, s.normed, s.units, s.gate, false);
+            x.with();
+            x.grouped(mo.w3, slots, s.normed, s.units, s.up, false);
+        }
         x.fence();
         if (int8) am.quantRows(e, p, 64, act, sums, xq, xa, @intCast(slots), c.moe_inter) else am.rowSums(e, p, 64, act, sums, @intCast(slots), c.moe_inter);
+        if (few > 0) {
+            x.with();
+            gluTo(x, slots, true, s.route_weight, s.gate, s.up, s.gate); // in place: the tiles' activations hold s.act
+        }
         x.fence();
         if (int8) am.bindScales(e, xa);
-        am.gatherTo(e, p, if (int8) xq else act, sums, fwd.matrix(mo.w2.one), offs, fwd.Ref{ .buf = s.experts }, order, @intCast(slots), @intCast(experts));
+        am.gatherTo(e, p, if (int8) xq else act, sums, fwd.matrix(mo.w2.one), offs, fwd.Ref{ .buf = s.experts }, order, @intCast(slots), pk);
+        if (few > 0) {
+            x.with();
+            x.grouped(mo.w2, slots, s.gate, s.units, s.experts, true);
+        }
     } else if (fwd.group_experts and rows > 1 and experts <= 1024 and mo.w1.one.n == mo.w3.one.n) {
         // a window's (or several streams') slots grouped by expert: the slots that share one read its weights once
         x.pipe("ds_group_units");

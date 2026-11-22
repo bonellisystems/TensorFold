@@ -98,8 +98,11 @@ pub fn gather(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, q: any
 }
 
 /// `gather` with sorted row i's output at row dst[i] of y (i32 [rows]; null: in sorted order).
-pub fn gatherTo(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, q: anytype, offsets: anytype, y: anytype, dst: anytype, rows: u32, experts: u32) void {
+pub fn gatherTo(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, q: anytype, offsets: anytype, y: anytype, dst: anytype, rows: u32, experts_packed: u32) void {
     std.debug.assert(q.n % 64 == 0 and q.k % 64 == 0);
+    const pk = experts_packed; // from bit 16: a row count at or under which an expert has no tiles (am_tile)
+    const few = pk >> 16;
+    const experts = pk & 0xffff;
     const bm: u32 = if (rows / experts < 64) 32 else 64;
     const scatter = @TypeOf(dst) != @TypeOf(null);
     e.setPipeline(p[@as(usize, if (bm == 64) 3 else 2) + if (scatter) 2 else 0]);
@@ -109,16 +112,19 @@ pub fn gatherTo(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, q: a
     bind(e, 2, q.s);
     bind(e, 3, q.b);
     bind(e, 4, sums);
-    e.setValue(Args{ .rows = @intCast(rows), .n = @intCast(q.n), .k = @intCast(q.k), .experts = @intCast(experts) }, 5);
+    e.setValue(Args{ .rows = @intCast(rows), .n = @intCast(q.n), .k = @intCast(q.k), .experts = @intCast(pk) }, 5);
     bind(e, 6, y);
     bind(e, 7, offsets);
-    const tiles = @min(rows, (rows + bm - 1) / bm + experts - 1); // each expert's last tile may be partial
+    const tiles = @min(rows / (few + 1), (rows + bm - 1) / bm + experts - 1); // each expert's last tile may be partial
     e.dispatchGroups(mtl.Size.of(q.n / 64, tiles, 1), mtl.Size.of(32, 2, 2));
 }
 
 /// act = SwiGLU(x W_gate^T, x W_up^T) clipped at `limit` for expert-sorted pairs (`offsets`), pair i on x's row order[i] / topk.
-pub fn gatherGlu(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, gate: anytype, up: anytype, offsets: anytype, order: anytype, act: anytype, rows: u32, experts: u32, topk: u32, limit: f32) void {
+pub fn gatherGlu(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, gate: anytype, up: anytype, offsets: anytype, order: anytype, act: anytype, rows: u32, experts_packed: u32, topk: u32, limit: f32) void {
     std.debug.assert(gate.n % 32 == 0 and gate.k % 64 == 0 and gate.n == up.n and gate.k == up.k);
+    const pk = experts_packed;
+    const few = pk >> 16;
+    const experts = pk & 0xffff;
     const bm: u32 = if (rows / experts < 200) 32 else 64; // 32-row tiles waste less of each expert's last tile until ~200 rows
     e.setPipeline(p[if (bm == 64) 7 else 6]);
     bind(e, 0, x);
@@ -126,7 +132,7 @@ pub fn gatherGlu(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, gat
     bind(e, 2, gate.s);
     bind(e, 3, gate.b);
     bind(e, 4, sums);
-    e.setValue(Args{ .rows = @intCast(rows), .n = @intCast(gate.n), .k = @intCast(gate.k), .experts = @intCast(experts) }, 5);
+    e.setValue(Args{ .rows = @intCast(rows), .n = @intCast(gate.n), .k = @intCast(gate.k), .experts = @intCast(pk) }, 5);
     bind(e, 6, act);
     bind(e, 7, offsets);
     bind(e, 8, order);
@@ -134,7 +140,7 @@ pub fn gatherGlu(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, gat
     bind(e, 10, up.s);
     bind(e, 11, up.b);
     e.setValue([2]f32{ @floatFromInt(topk), limit }, 12);
-    const tiles = @min(rows, (rows + bm - 1) / bm + experts - 1); // each expert's last tile may be partial
+    const tiles = @min(rows / (few + 1), (rows + bm - 1) / bm + experts - 1); // each expert's last tile may be partial
     e.dispatchGroups(mtl.Size.of(gate.n / 32, tiles, 1), mtl.Size.of(32, 2, 2));
 }
 

@@ -117,7 +117,7 @@ constant int SORT_BLOCK = 256;
 // A window's routed slots grouped by expert, one thread, for core/row_projection.metal's listed kernels: units of
 // 1, 2 and 3-4 slots that share an expert. UNITS: six indirect dispatch triples (the three classes' unit counts for a
 // matrix of nx1 threadgroups across, then nx2), then from word 32 the classes' lists (core/row_projection.zig).
-struct GroupArgs { int slots; int experts; int nx1; int nx2; int single; };
+struct GroupArgs { int slots; int experts; int nx1; int nx2; int single; int most; };  // most > 0: only experts of at most that many slots
 // One threadgroup of 1024 threads: thread t counts and places slots t, t + 1024, ...; thread 0 sums the experts' units.
 [[kernel]] void ds_group_units(const device uint* PICK [[buffer(0)]], device uint* UNITS [[buffer(1)]],
                                constant GroupArgs& a [[buffer(2)]], uint t [[thread_position_in_threadgroup]]) {
@@ -150,6 +150,7 @@ struct GroupArgs { int slots; int experts; int nx1; int nx2; int single; };
     for (int e = 0; e < E; e++) {
       const int c = atomic_load_explicit(&cnt[e], memory_order_relaxed), r = c % 4;
       ua[e] = ushort(na); ub[e] = ushort(nb); uc[e] = ushort(nc);
+      if (a.most > 0 && c > a.most) continue;
       if (a.single == 2) {  // pairs and singles only
         nb += c / 2;
         na += c % 2;
@@ -175,6 +176,7 @@ struct GroupArgs { int slots; int experts; int nx1; int nx2; int single; };
     const int e = min(int(PICK[i]), E - 1);
     const int c = atomic_load_explicit(&cnt[e], memory_order_relaxed), full = c / 4, r = c % 4;
     const int k = atomic_fetch_add_explicit(&seen[e], 1, memory_order_relaxed);
+    if (a.most > 0 && c > a.most) continue;
     if (a.single == 2) {
       if (k < (c / 2) * 2) {
         device uint* un = lb + size_t(int(ub[e]) + k / 2) * 3;

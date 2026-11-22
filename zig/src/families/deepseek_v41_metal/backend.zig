@@ -81,6 +81,7 @@ pub const Metal = struct {
             fwd.group_experts = true;
             fwd.group_single = if (std.mem.eql(u8, std.mem.span(v), "2")) 1 else if (std.mem.eql(u8, std.mem.span(v), "3")) 2 else 0;
         }
+        if (std.c.getenv("TF_DS_HYBRID")) |v| fwd.hybrid = @min(4, std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0);
         if (std.c.getenv("TF_DS_NO_BATCH_PROMPTS") != null) batch_prompts = false;
         if (std.c.getenv("TF_DS_ENGRAM_RESIDENT") != null) model.engram.makeResident();
         if (std.c.getenv("TF_DS_ROUNDS") != null) out.stat = .{ .on = true, .start = now(), .profile = std.mem.eql(u8, std.mem.span(std.c.getenv("TF_DS_ROUNDS").?), "2") };
@@ -89,6 +90,7 @@ pub const Metal = struct {
             const n = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
             if (n >= fwd.nax_rows) fwd.wide_rows = n;
         }
+        if (std.c.getenv("TF_DS_WIDE_REAL")) |v| fwd.wide_real = std.fmt.parseFloat(f64, std.mem.span(v)) catch fwd.wide_real;
         if (std.c.getenv("TF_DS_WIDE_STREAMS")) |v| fwd.wide_streams = std.fmt.parseInt(usize, std.mem.span(v), 10) catch fwd.wide_streams;
         if (std.c.getenv("TF_DS_BF16") != null) @import("kernels.zig").int8_experts = false;
         if (model.weights.stages != null) {
@@ -189,6 +191,7 @@ pub const Metal = struct {
             }
             const went_wide = fwd.wide and n >= fwd.wide_streams and run[1] >= fwd.wide_rows;
             cost.* = .{ .width = @intCast(run[1]), .ms = if (went_wide) best * fwd.wide_real else best };
+            if (self.stat.on) std.log.info("deepseek_v41: a shared round of {d} streams, {d} rows: {d:.1} ms{s}", .{ n, run[1], best, if (went_wide) " (wide)" else "" });
         }
         { // every stream's draft round in one batch
             var outs: [max_streams][c.draft_block]u32 = undefined;

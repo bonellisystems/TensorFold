@@ -84,6 +84,8 @@ pub var index_nax = true;
 pub var route_stats: ?*[3]u64 = null;
 /// A window's routed slots grouped by expert, so slots that share one read its weights once (TF_DS_GROUP turns it on: measured slower, the row kernels being compute-bound).
 pub var group_experts = false;
+/// A wide round's experts of at most this many slots run on the row kernels beside the tiles (0: all on the tiles; at most 4).
+pub var hybrid: u32 = 2;
 pub var group_single: i32 = 0; // 1: every slot alone (a check); 2: pairs and singles only
 /// Rows under which a wide shared round's shared expert stays on the row kernels, beside the routed experts.
 pub var side_rows: usize = 512;
@@ -94,14 +96,14 @@ pub var counts: [2]usize = .{ 0, 0 };
 /// Shared forwards of `nax_rows` rows or more take the tensor units, as a lone prompt chunk does (TF_DS_WIDE): their
 /// logits then differ from the row kernels' (the prompt path's arithmetic), so a stream no longer matches itself alone.
 pub var wide = false;
-/// The rows from which a shared forward goes wide (below, the row kernels are as fast).
-pub var wide_rows: usize = 40;
-/// The streams from which a shared forward goes wide: fewer read too few rows a round to pay for a round's experts,
-/// which on real text are most of a layer's (measured: the row kernels win under about ten streams).
-pub var wide_streams: usize = 4;
-/// A wide forward on real text against the load-time timing's (whose made-up tokens route to fewer distinct experts):
-/// measured up to 1.35 on mixed prompts, near 1 on code alone. The timed wide costs are scaled by it.
-pub var wide_real: f64 = 1.15;
+/// The rows from which a shared forward goes wide (timed: 4 streams' 16 rows 67 ms wide against 78, 8 streams' 32 rows 91 against 140).
+pub var wide_rows: usize = 16;
+/// The streams from which a shared forward goes wide.
+pub var wide_streams: usize = 2;
+/// The timed wide costs are scaled by this for the depth rule (TF_DS_WIDE_REAL). A wide round's time follows its
+/// distinct experts, not its rows, so deeper drafts cost less than the timing's made-up tokens say: measured on code
+/// prompts at 16 streams, 0.5 to 0.9 gave 296 to 310 tok/s against 270 to 275 at 1.4 and over.
+pub var wide_real: f64 = 0.7;
 /// Draft rows (five a stream) from which a wide engine's draft round takes the tensor units.
 pub var wide_draft_rows: usize = 40;
 

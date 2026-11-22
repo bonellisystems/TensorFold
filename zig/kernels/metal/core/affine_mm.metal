@@ -376,13 +376,15 @@ inline void am_store(thread const frag<float> (&acc)[TM][2], device TF_OUT_T* ou
 
 // The tile'th BM-row tile over experts in order: its expert, first row and row count (false past the last tile).
 template <int BM>
-inline bool am_tile(const device int32_t* offsets, int experts, int total, int tile, uint lane, thread int& expert,
+// `packed`: the expert count, and from bit 16 a row count at or under which an expert has no tiles (its rows run elsewhere).
+inline bool am_tile(const device int32_t* offsets, int packed, int total, int tile, uint lane, thread int& expert,
                     thread int& row, thread int& rows) {
+  const int experts = packed & 0xffff, least = packed >> 16;
   int before = 0;
   for (int base = 0; base < experts; base += 32) {
     const int e = base + int(lane);
     const int first = e < experts ? offsets[e] : total, last = e + 1 < experts ? offsets[e + 1] : total;
-    const int count = (last - first + BM - 1) / BM;
+    const int count = select((last - first + BM - 1) / BM, 0, last - first <= least);
     const int upto = before + simd_prefix_inclusive_sum(count);
     const int owner = simd_sum(int(upto <= tile));
     if (owner < 32) {
