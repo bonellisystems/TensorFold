@@ -70,9 +70,13 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
         }
         rs[2] += again;
     };
-    if (x.nax(mo.w1.one)) |p_bf| {
+    // a wide engine's window too short for the tensor units (a lone stream's, two streams'): the experts two or more of
+    // its slots share still go there, beside the rest on the row kernels
+    const small = fwd.wide and fwd.lone_few > 0 and !x.units and !x.prompts and rows > 1 and experts <= 1024 and mo.w1.one.n == mo.w3.one.n;
+    const tiles: ?am.Pipes = if (small) x.m.kernels.naxPipes(.{ .bits = mo.w1.one.bits, .group = @intCast(mo.w1.one.group) }) else x.nax(mo.w1.one);
+    if (tiles) |p_bf| {
         // the experts' inputs as int8 when that form loaded (kernels.int8_experts), so the MMAs run int8 x int8
-        const p8: ?am.Pipes = if (x.units) x.m.kernels.nax_i8[mo.w1.one.bits] else null;
+        const p8: ?am.Pipes = x.m.kernels.nax_i8[mo.w1.one.bits];
         const p = p8 orelse p_bf;
         const int8 = p8 != null;
         // a prompt chunk: slots sorted by expert, each expert's rows through its weights once on the tensor units
@@ -98,7 +102,7 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
         x.args(sort, 5);
         x.groups(.{ blocks, 1, 1 }, .{ st.sort_block, 1, 1 });
         // a wide round's experts with few slots go to the row kernels (the ALUs), beside the tensor units' tiles
-        const few: u32 = if (fwd.hybrid > 0 and x.segs.len > 1 and !x.prompts and mo.w1.one.n == mo.w3.one.n) fwd.hybrid else 0;
+        const few: u32 = if (small) fwd.lone_few else if (fwd.hybrid > 0 and x.segs.len > 1 and !x.prompts and mo.w1.one.n == mo.w3.one.n) fwd.hybrid else 0;
         const pk: u32 = @as(u32, @intCast(experts)) | few << 16;
         if (few > 0) {
             x.pipe("ds_group_units");

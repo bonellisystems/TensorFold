@@ -81,6 +81,7 @@ pub const Metal = struct {
             fwd.group_experts = true;
             fwd.group_single = if (std.mem.eql(u8, std.mem.span(v), "2")) 1 else if (std.mem.eql(u8, std.mem.span(v), "3")) 2 else 0;
         }
+        if (std.c.getenv("TF_DS_LONE")) |v| fwd.lone_few = @min(4, std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0);
         if (std.c.getenv("TF_DS_HYBRID")) |v| fwd.hybrid = @min(4, std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0);
         if (std.c.getenv("TF_DS_NO_BATCH_PROMPTS") != null) batch_prompts = false;
         if (std.c.getenv("TF_DS_ENGRAM_RESIDENT") != null) model.engram.makeResident();

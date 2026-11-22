@@ -86,6 +86,8 @@ pub var route_stats: ?*[3]u64 = null;
 pub var group_experts = false;
 /// A wide round's experts of at most this many slots run on the row kernels beside the tiles (0: all on the tiles; at most 4).
 pub var hybrid: u32 = 2;
+/// A wide engine's windows under `nax_rows`: experts of more than this many of the window's slots go to the tiles (0: none).
+pub var lone_few: u32 = 0; // measured: a lone stream's rounds 38.1 ms against 33.9 with 1 (the tiles and the row kernels do not overlap enough)
 pub var group_single: i32 = 0; // 1: every slot alone (a check); 2: pairs and singles only
 /// Rows under which a wide shared round's shared expert stays on the row kernels, beside the routed experts.
 pub var side_rows: usize = 512;
