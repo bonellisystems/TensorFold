@@ -41,6 +41,10 @@ pub const engram_cols = (engram_ngram - 1) * engram_heads;
 pub const engram_row = engram_dim + engram_dim / 32;
 pub const engram_layers = [_]usize{ 1, 14 };
 pub const draft_block = 5;
+/// The rows a draft pass runs: the pending token and noise rows past the checkpoint's block of five (the head's
+/// attention and Markov chain take any count). A window verifies as many of them as their landing chances pay for;
+/// with the pending row seven fill the 8-row tile of a window's projections.
+pub const draft_rows = 7;
 pub const draft_targets = [_]usize{ 37, 38, 39 };
 pub const markov_rank = 256;
 

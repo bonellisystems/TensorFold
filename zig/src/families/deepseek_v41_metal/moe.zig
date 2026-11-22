@@ -101,7 +101,7 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
         // a prompt chunk: slots sorted by expert, each expert's rows through its weights once on the tensor units
         const blocks = (slots + st.sort_block - 1) / st.sort_block;
         // a wide round's experts with few slots go to the row kernels (the ALUs), beside the tensor units' tiles
-        const few: u32 = if (small) fwd.lone_few else if (fwd.hybrid > 0 and x.segs.len > 1 and !x.prompts and mo.w1.one.n == mo.w3.one.n) fwd.hybrid else 0;
+        const few: u32 = if (small) fwd.lone_few else if (fwd.hybrid > 0 and x.few and mo.w1.one.n == mo.w3.one.n) fwd.hybrid else 0;
         const pk: u32 = @as(u32, @intCast(experts)) | few << 16;
         // the gathers' tiles counted by the sort's scan: their dispatches take exactly the tiles there are
         const sort = SortArgs{ .slots = @intCast(slots), .experts = @intCast(experts), .few = @intCast(few), .bm_a = @intCast(am.tileRows(@intCast(slots), @intCast(experts), true)), .cols_a = @intCast(mo.w1.one.n / 32), .bm_b = @intCast(am.tileRows(@intCast(slots), @intCast(experts), false)), .cols_b = @intCast(mo.w2.one.n / 64) };

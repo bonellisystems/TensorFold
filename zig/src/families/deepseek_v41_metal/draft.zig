@@ -31,19 +31,19 @@ pub fn condition(x: Enc) void {
 }
 
 /// One DSpark round from `at`: `token` and four noise rows through three stages, five Markov-biased picks to `out`.
-pub fn draft(m: *Model, ds: *st.Scratch, cache: *st.Cache, token: u32, at: usize, out: *[c.draft_block]u32) !void {
-    return draftMany(m, ds, &.{.{ .cache = cache, .token = token, .at = at, .out = out }});
+pub fn draft(m: *Model, ds: *st.Scratch, cache: *st.Cache, token: u32, at: usize, out: *[c.draft_rows]u32, n: usize) !void {
+    return draftMany(m, ds, &.{.{ .cache = cache, .token = token, .at = at, .out = out }}, n);
 }
 
 /// A stream's DSpark round: its cache (the stage rings), its pending token, the position before it, its five picks.
-pub const DraftSeg = struct { cache: *st.Cache, token: u32, at: usize, out: *[c.draft_block]u32, probs: ?*[c.draft_block]f32 = null };
+pub const DraftSeg = struct { cache: *st.Cache, token: u32, at: usize, out: *[c.draft_rows]u32, probs: ?*[c.draft_rows]f32 = null };
 
 /// The streams' DSpark rounds in one command buffer: five rows a stream through the stages together (each stream's
 /// stage attention on its own ring and rows), then each stream's Markov chain.
-pub fn draftMany(m: *Model, ds: *st.Scratch, reqs: []const DraftSeg) !void {
-    const n = c.draft_block;
+/// `n` rows a stream: the checkpoint's block of five, or `c.draft_rows` (its picks fill `out`'s first n).
+pub fn draftMany(m: *Model, ds: *st.Scratch, reqs: []const DraftSeg, n: usize) !void {
     const rows = n * reqs.len;
-    if (reqs.len == 0 or rows > ds.rows) return error.DeepseekRowsExceeded;
+    if (reqs.len == 0 or rows > ds.rows or (n != c.draft_block and n != c.draft_rows)) return error.DeepseekRowsExceeded;
     const stages = &(m.weights.stages orelse return error.NoDraftHead);
     const pool = mtl.objc.Pool.push();
     defer pool.pop();
@@ -74,7 +74,7 @@ pub fn draftMany(m: *Model, ds: *st.Scratch, reqs: []const DraftSeg) !void {
     for (stages, 0..) |*stage, k| {
         const l = &stage.block;
         x.boundary(l.hc_attn, ds.pre[0], ds.pre[1], l.attn_norm);
-        stageAttention(x, l, reqs, k);
+        stageAttention(x, l, reqs, k, n);
         x.expand();
         x.boundary(l.hc_ffn, ds.pre[1], ds.pre[0], l.ffn_norm);
         try moe.moe(x, &l.moe, c.draft_topk, c.draft_experts);
@@ -113,16 +113,17 @@ pub fn draftMany(m: *Model, ds: *st.Scratch, reqs: []const DraftSeg) !void {
     cb.wait();
     if (cb.status() != .completed) return error.DeepseekGpuFailed;
     for (reqs, 0..) |r, i| {
-        @memcpy(r.out, chain[i * (n + 1) + 1 ..][0..n]);
-        if (r.probs) |p| @memcpy(p, ds.draft_probs.slice(f32, (i + 1) * 8)[i * 8 ..][0..n]);
+        @memcpy(r.out[0..n], chain[i * (n + 1) + 1 ..][0..n]);
+        if (r.probs) |p| @memcpy(p[0..n], ds.draft_probs.slice(f32, (i + 1) * 8)[i * 8 ..][0..n]);
     }
 }
 
 /// A draft stage's attention: each stream's five rows over its stage ring's window ending at its `at` and their own keys.
-pub fn stageAttention(x: Enc, l: *const wts.Layer, reqs: []const DraftSeg, stage: usize) void {
+pub fn stageAttention(x: Enc, l: *const wts.Layer, reqs: []const DraftSeg, stage: usize, each: usize) void {
     const s = x.s;
     const a = &l.attn;
     const n = x.rows;
+    const picks = if (each == c.draft_rows) s.draft_picks else s.draft_picks5; // each row's own keys: 0 .. each - 1
     const freq = x.m.freq(c.layers + stage);
     x.linearPair(a.wq_a, a.wkv, s.normed, 0, s.qr, s.kv, n);
     x.rms(s.qr, 0, a.q_norm, s.qr, 0, n, c.q_rank);
@@ -131,12 +132,12 @@ pub fn stageAttention(x: Enc, l: *const wts.Layer, reqs: []const DraftSeg, stage
     x.linear(a.wq_b, s.qr, 0, s.q, 0, n);
     for ([_]bool{ true, false }) |first| for (reqs, 0..) |r, i| {
         var v = x;
-        v.rows = c.draft_block;
+        v.rows = each;
         v.base = r.at + 1;
-        v.r0 = i * c.draft_block;
+        v.r0 = i * each;
         v.comp_off = v.r0 * c.head_dim * 2;
         if (i > 0) x.with(); // the streams' halves side by side
-        if (first) v.attendSplit(s.q, r.cache.stage_rings.?[stage], s.kv, s.draft_picks, c.draft_block, @intCast(r.at), freq, true) else v.attendMerge(c.draft_block, a.sink, s.o, freq, true);
+        if (first) v.attendSplit(s.q, r.cache.stage_rings.?[stage], s.kv, picks, each, @intCast(r.at), freq, true) else v.attendMerge(each, a.sink, s.o, freq, true);
     };
     x.woA(a.wo_a, n);
     x.linear(a.wo_b, s.oa, 0, s.branch, 0, n);

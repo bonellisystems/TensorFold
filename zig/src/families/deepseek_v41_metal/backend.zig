@@ -18,8 +18,8 @@ const rowp = @import("../../core/row_projection.zig");
 /// `chunk`: a lone stream's prompt rows a call (the scratch); `shared_chunk`: its rows a call beside other streams.
 pub const Options = struct { capacity: usize, chunk: usize = 1024, shared_chunk: usize = 1024 };
 
-/// The widest window: the pending row and the head's five drafts.
-pub const window_rows = 1 + c.draft_block;
+/// The widest window: the pending row and the head's drafts (seven a pass at most).
+pub const window_rows = 1 + c.draft_rows;
 /// Streams a shared forward takes at most.
 pub const max_streams = 32;
 /// Shared forwards timed at load: streams and their total rows, split evenly over the streams.
@@ -29,6 +29,10 @@ var batch_prompts = true;
 /// How a window's drafts are chosen (TF_DS_CONF): 0 by the depth rule's per-level acceptance; 1 by each draft's
 /// landing chance, from the head's probability for it (`probabilitiesFn`); 2 every draft kept (a measurement).
 var conf_mode: u8 = 1;
+/// A lone stream's draft pass runs seven rows after a window that kept five drafts or more (TF_DS_NO_LONG: always five).
+var long_drafts = true;
+/// The drafts a window must keep for the next pass to run seven rows (TF_DS_LONG_AFTER).
+var long_after: usize = c.draft_block - 1;
 /// TF_DS_PLOG=path: every tried draft's level, head probability and outcome, a line each (a measurement).
 var plog: ?*std.c.FILE = null;
 const shared_runs = [_][2]usize{ .{ 4, 8 }, .{ 4, 12 }, .{ 4, 16 }, .{ 4, 24 }, .{ 8, 32 }, .{ 8, 48 }, .{ 16, 64 }, .{ 16, 96 }, .{ 32, 128 }, .{ 32, 192 } };
@@ -107,11 +111,14 @@ pub const Metal = struct {
         if (std.c.getenv("TF_DS_BF16") != null) @import("kernels.zig").int8_experts = false;
         if (std.c.getenv("TF_DS_NO_SPLIT") != null) fwd.split_depth = false;
         if (std.c.getenv("TF_DS_NO_COUNTED") != null) fwd.counted_tiles = false;
+        if (std.c.getenv("TF_DS_NO_LONG") != null) long_drafts = false;
+        if (std.c.getenv("TF_DS_NO_WIDE_PROMPTS") != null) fwd.wide_prompts = false;
+        if (std.c.getenv("TF_DS_LONG_AFTER")) |v| long_after = std.fmt.parseInt(usize, std.mem.span(v), 10) catch long_after;
         if (std.c.getenv("TF_DS_NO_LEAN") != null) rowp.lean_pairs = false;
         if (std.c.getenv("TF_DS_HYBRID_SINGLE")) |v| fwd.hybrid_single = std.fmt.parseInt(i32, std.mem.span(v), 10) catch 0;
         if (std.c.getenv("TF_DS_SPLIT_STEP_US")) |v| fwd.step_us = std.fmt.parseFloat(f64, std.mem.span(v)) catch fwd.step_us;
         if (model.weights.stages != null) {
-            out.drafts = try st.Scratch.initDraft(gpa, model.device, max_streams * c.draft_block);
+            out.drafts = try st.Scratch.initDraft(gpa, model.device, max_streams * c.draft_rows);
             try out.time();
         }
         return out;
@@ -140,7 +147,8 @@ pub const Metal = struct {
             .mtp = true,
             .speculate = true, // drafts from a window's kept rows (draftFn), after its keep
             .speculate_early = false,
-            .drafts = c.draft_block,
+            // seven where windows go by landing chance (a pass drafts five, seven after a window that kept five)
+            .drafts = if (conf_mode != 0) c.draft_rows else c.draft_block,
             .window_costs = &self.costs,
             // the head drafts its five in one call: priced a step at a fifth of it
             .mtp_step_ms = self.draft_ms / c.draft_block,
@@ -163,7 +171,7 @@ pub const Metal = struct {
         for (&ids, 0..) |*id, i| id.* = @intCast((i * 7919 + 13) % c.vocab);
         try fwd.run(self.model, &self.scratch, &cache, &ids, .last, null);
         const base = cache.len;
-        var held: [c.draft_block]u32 = undefined;
+        var held: [c.draft_rows]u32 = undefined;
         if (std.c.getenv("TF_DS_DUMMY")) |v| fwd.dummy_stages = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
         for (&self.costs, 1..) |*cost, w| {
             fwd.counts = .{ 0, 0 };
@@ -180,10 +188,17 @@ pub const Metal = struct {
         var best: f64 = std.math.floatMax(f64);
         for (0..3) |_| {
             const t0 = now();
-            try fwd.draft(self.model, &self.drafts.?, &cache, ids[0], base - 1, &held);
+            try fwd.draft(self.model, &self.drafts.?, &cache, ids[0], base - 1, &held, c.draft_block);
             best = @min(best, now() - t0);
         }
         self.draft_ms = best;
+        var long: f64 = std.math.floatMax(f64);
+        for (0..3) |_| {
+            const t0 = now();
+            try fwd.draft(self.model, &self.drafts.?, &cache, ids[0], base - 1, &held, c.draft_rows);
+            long = @min(long, now() - t0);
+        }
+        std.log.info("deepseek_v41: a draft round of {d} rows {d:.1} ms, of {d} rows {d:.1} ms", .{ c.draft_block, best, c.draft_rows, long });
         var more: [max_streams - 1]st.Cache = undefined;
         var made: usize = 0;
         defer for (more[0..made]) |*m| m.deinit();
@@ -212,20 +227,20 @@ pub const Metal = struct {
             if (self.stat.on) std.log.info("deepseek_v41: a shared round of {d} streams, {d} rows: {d:.1} ms{s}", .{ n, run[1], best, if (went_wide) " (wide)" else "" });
         }
         { // every stream's draft round in one batch
-            var outs: [max_streams][c.draft_block]u32 = undefined;
+            var outs: [max_streams][c.draft_rows]u32 = undefined;
             var dr: [max_streams]fwd.DraftSeg = undefined;
             for (&dr, caches, &outs) |*d, cc, *o| d.* = .{ .cache = cc, .token = ids[0], .at = base - 1, .out = o };
             for ([_]usize{ 4, 8, 16, max_streams }) |n| {
                 best = std.math.floatMax(f64);
                 for (0..3) |_| {
                     const t0 = now();
-                    try fwd.draftMany(self.model, &self.drafts.?, dr[0..n]);
+                    try fwd.draftMany(self.model, &self.drafts.?, dr[0..n], c.draft_block);
                     best = @min(best, now() - t0);
                 }
                 std.log.info("deepseek_v41: a draft round of {d} streams: {d:.1} ms", .{ n, best });
             }
         }
-        std.log.info("deepseek_v41: window ms by width 1 {d:.1}, 2 {d:.1}, 4 {d:.1}, 6 {d:.1}; a draft round {d:.1} ms", .{ self.costs[0].ms, self.costs[1].ms, self.costs[3].ms, self.costs[5].ms, self.draft_ms });
+        std.log.info("deepseek_v41: window ms by width 1 {d:.1}, 2 {d:.1}, 4 {d:.1}, 6 {d:.1}, {d} {d:.1}; a draft round {d:.1} ms", .{ self.costs[0].ms, self.costs[1].ms, self.costs[3].ms, self.costs[5].ms, window_rows, self.costs[window_rows - 1].ms, self.draft_ms });
         for (self.shared, shared_runs) |cost, run| std.log.info("deepseek_v41: shared forward, {d} streams {d} rows: {d:.1} ms", .{ run[0], run[1], cost.ms });
         if (std.c.getenv("TF_DS_ABLATE") != null) { // a window's ms without each kernel's dispatches (what each costs)
             const keys = [_][]const u8{ "indexed", "rows", "ds_route", "ds_swiglu", "ds_gemv_bf_f32", "ds_gemv_bf_bf", "ds_hc_boundary", "ds_hc_expand_mix", "ds_hc_mix_part", "ds_hc_collapse", "ds_hc_expand", "ds_attend_split", "ds_attend_merge", "ds_kv_finish", "ds_rms", "ds_rope", "ds_fp8_qdq", "ds_fp4_qdq", "ds_put_rows", "ds_put_rows_f32", "ds_pool2", "ds_index_scores_1x8", "ds_index_scores_2x16", "ds_index_scores_kept", "ds_kept_keys", "ds_block_max", "ds_topk", "ds_topk_bf", "ds_engram", "ds_embed", "ds_stream_mean", "ds_scale" };
@@ -849,8 +864,8 @@ pub const Metal = struct {
         const cache = try self.cacheOf(stream);
         if (out.len > cache.held_n) return false;
         var chance: f64 = 1;
-        for (out, cache.held_p[0..out.len]) |*o, p| {
-            chance *= if (conf_mode == 2) 1.0 else landing(p);
+        for (out, cache.held_p[0..out.len], 0..) |*o, p, j| {
+            chance *= if (j >= cache.drafted) 0.0 else if (conf_mode == 2) 1.0 else landing(p);
             o.* = chance;
         }
         return true;
@@ -876,7 +891,7 @@ pub const Metal = struct {
             @memcpy(row_ids[1 + w.held ..][0..w.tokens.len], w.tokens);
             // the window's drafts that are the head's chain (held, or read back to the host): their probabilities
             var chain: usize = 0;
-            while (chain < rows - 1 and chain < c.draft_block and row_ids[1 + chain] == cache.held[chain]) chain += 1;
+            while (chain < rows - 1 and chain < c.draft_rows and row_ids[1 + chain] == cache.held[chain]) chain += 1;
             cache.win_n = chain;
             @memcpy(cache.win_p[0..chain], cache.held_p[0..chain]);
             g.* = .{ .cache = cache, .tokens = row_ids[0..rows], .r0 = r0 };
@@ -935,6 +950,8 @@ pub const Metal = struct {
         var reqs: [max_streams]fwd.DraftSeg = undefined;
         var depths: [max_streams]usize = undefined;
         var n: usize = 0;
+        // a lone stream whose last window kept five drafts or more gets a pass of seven rows (long_drafts)
+        var each: usize = c.draft_block;
         for (requests) |r| {
             if (r.early or r.lanes != null or r.ranks) return error.UnsupportedDeepseekDraft;
             const cache = try self.cacheOf(r.stream);
@@ -944,6 +961,7 @@ pub const Metal = struct {
                 for (kept, 0..) |row, k| if (row != k) return error.UnsupportedDeepseekTree;
                 cache.len = cache.last_start + kept.len;
                 observe(cache, kept.len);
+                if (long_drafts and conf_mode != 0 and requests.len == 1 and kept.len > long_after) each = c.draft_rows;
             }
             if (r.depth == 0) continue;
             if (self.drafts == null) return error.DeepseekCheckpointHasNoDraftHead;
@@ -954,14 +972,20 @@ pub const Metal = struct {
             if (r.position != cache.len + 1) return error.DeepseekDraftOutOfStep;
             if (n == max_streams) return error.UnsupportedDeepseekDraft;
             reqs[n] = .{ .cache = cache, .token = token, .at = cache.len - 1, .out = &cache.held, .probs = &cache.held_p };
-            depths[n] = @min(r.depth, c.draft_block);
+            depths[n] = @min(r.depth, c.draft_rows);
             n += 1;
         }
         if (n == 0) return;
         const t0 = now();
         defer self.stat.draft_ms += now() - t0;
-        try fwd.draftMany(self.model, &self.drafts.?, reqs[0..n]);
-        for (reqs[0..n], depths[0..n]) |r, d| r.cache.held_n = d;
+        try fwd.draftMany(self.model, &self.drafts.?, reqs[0..n], each);
+        for (reqs[0..n], depths[0..n]) |r, d| {
+            // a hold past the pass's rows repeats its last draft, without a chance (no window takes it)
+            for (r.cache.held[each..]) |*t| t.* = r.cache.held[each - 1];
+            for (r.cache.held_p[each..]) |*p| p.* = 0;
+            r.cache.drafted = each;
+            r.cache.held_n = d;
+        }
     }
 
     fn releaseFn(ptr: *anyopaque, stream: *lanes.Stream) void {

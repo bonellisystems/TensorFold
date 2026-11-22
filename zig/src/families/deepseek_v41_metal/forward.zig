@@ -111,6 +111,10 @@ pub var wide_streams: usize = 2;
 /// distinct experts, not its rows, so deeper drafts cost less than the timing's made-up tokens say: measured on code
 /// prompts at 16 streams, 0.5 to 0.9 gave 296 to 310 tok/s against 270 to 275 at 1.4 and over.
 pub var wide_real: f64 = 0.7;
+/// A wide engine's prompt chunks take a wide round's kernels too: projections in depth stretches where they pay,
+/// experts of one or two slots on the row kernels (TF_DS_NO_WIDE_PROMPTS: the control's prompt path, so that one
+/// stream's text stays the control's).
+pub var wide_prompts = true;
 /// The expert gathers dispatch exactly their tiles, counted by the sort (TF_DS_NO_COUNTED: the most there could be).
 pub var counted_tiles = true;
 /// A wide round's tensor-unit projections go in depth stretches (TF_DS_NO_SPLIT: whole, a tile's 80 to 128 steps in a row).
@@ -138,6 +142,7 @@ pub const Enc = struct {
     prompts: bool = false, // several streams' prompts in one pass: every row as its stream's lone chunk takes it
     comp_off: usize = 0, // a draft stream's view: where its own keys start in the compressed keys `attend` reads
     split: bool = false, // a wide round: tensor-unit projections in depth stretches (their sums' order is then their own)
+    few: bool = false, // a wide round or a wide engine's prompt chunk: experts of few slots on the row kernels (`hybrid`)
 
     /// The view of one stream's rows: its position, its scratch rows.
     pub fn of(self: Enc, g: Seg) Enc {
@@ -396,7 +401,7 @@ pub const Enc = struct {
                     const sums = Ref{ .buf = s.sums };
                     self.fence();
                     am.rowSums(self.ep.*, p, @intCast(x.one.group), xr, sums, @intCast(rows * c.o_groups), c.group_in);
-                    if (self.stretches(x.one, rows, 2 * c.o_groups, c.o_groups * c.o_rank)) |st_| {
+                    if (self.stretches(x.one, rows, c.o_groups, c.o_groups * c.o_rank)) |st_| {
                         // a wide round: each group's block in depth stretches, the groups side by side
                         const kg = c.group_in / x.one.group;
                         const each = st_.segs * rows * c.o_rank * 4;
@@ -745,7 +750,9 @@ fn runSegs(m: *Model, s: *st.Scratch, segs: []const Seg, head: Head, dump: ?Dump
     pending_expand = false;
     pending_topk = 0;
     const wide_round = wide and !prompts and segs.len > 1 and segs.len >= wide_streams and rows >= wide_rows and rows >= nax_rows;
-    const x: Enc = .{ .ep = &e, .cbp = &cb, .m = m, .s = s, .rows = rows, .base = segs[0].cache.len, .units = rows >= nax_rows and (segs.len == 1 or prompts or wide_round), .prompts = prompts, .segs = segs, .split = wide_round and split_depth };
+    // a wide engine's prompt chunk (a lone stream's, or several prompts' pass): a wide round's projections and experts
+    const wide_chunk = wide and wide_prompts and rows >= nax_rows and (segs.len == 1 or prompts);
+    const x: Enc = .{ .ep = &e, .cbp = &cb, .m = m, .s = s, .rows = rows, .base = segs[0].cache.len, .units = rows >= nax_rows and (segs.len == 1 or prompts or wide_round), .prompts = prompts, .segs = segs, .split = (wide_round or wide_chunk) and split_depth, .few = wide_round or wide_chunk };
     x.pipe("ds_embed");
     x.buf(s.ids, 0, 0);
     x.tensor(w.embed, 1);
