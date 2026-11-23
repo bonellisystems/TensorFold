@@ -484,13 +484,15 @@ pub const Metal = struct {
                     }
                 }
             }
-            try self.latency(&cache, false);
+            try self.latency(&cache, .all);
         }
         // TF_DS_TILE_LAT: a prompt chunk's routed-expert tiles alone, at even fills (us a dispatch, multiply-accumulates a second)
         if (std.c.getenv("TF_DS_FOLD_CHECK") != null) try self.foldCheck();
+        // TF_DS_ROW_LAT: a window's routed experts on the row kernels alone (us a stage of 6 and of 36 slots)
+        if (std.c.getenv("TF_DS_ROW_LAT") != null) try self.latency(&cache, .rows);
         if (std.c.getenv("TF_DS_TILE_LAT") != null) {
             try self.peakCheck();
-            try self.latency(&cache, true);
+            try self.latency(&cache, .tiles);
         }
         if (std.c.getenv("TF_DS_LOGITS")) |in_path| if (std.c.getenv("TF_DS_LOGITS_OUT")) |out_path| {
             // every position's logits over a file's tokens (u32), in calls of 8 rows on the row kernels, to a file
@@ -951,7 +953,8 @@ pub const Metal = struct {
     const LatOp = enum { w1, w2, touch_w1, touch_then_w1, wq_b, touch_wq_b, touch_then_wq_b, boundary, boundary_then_wq_b, touch_with_boundary_then_wq_b, head, sh_w1, wo_b, rows_boundary, b_w1, w1_b, split, split_w1, merge, merge_w1, router, router_w1, wqb_w1, w1_wqb, wqb_rows, woa_rows, woa_w1, w13, b_w13, tile_glu, tile_w2, u_wq_a, u_wkv, u_wq_b, u_wo_a, u_wo_b, u_sh_w1, u_boundary, u_rms, u_rope, u_fp8, u_sums_o, u_sums_x, u_head, u_qrows, units_w1, router_cols, router_row, u_attend, glu, sh_glu, route, emix, rms, kvfin, split_picks, merge_picks, pair, sh13, sh_w2, w2_sh, embed_none };
     const LatIds = enum { distinct, pairs, same };
     const LatCase = struct { op: LatOp, n: usize, layer: usize = 5, ids: LatIds = .distinct, cold: bool = false, stride: usize = 64, mode: u32 = 0, per: usize = 1 };
-    fn latency(self: *Metal, cache: *st.Cache, tiles: bool) !void {
+    fn latency(self: *Metal, cache: *st.Cache, which: enum { all, tiles, rows }) !void {
+        const tiles = which == .tiles;
         const m = self.model;
         const s = &self.scratch;
         const total = 32768;
@@ -966,6 +969,12 @@ pub const Metal = struct {
             .{ .op = .tile_glu, .n = 186, .per = 128, .cold = true },            .{ .op = .tile_w2, .n = 186, .per = 128, .cold = true },
             .{ .op = .tile_glu, .n = 384, .per = 62, .cold = true, .layer = 15 }, .{ .op = .tile_w2, .n = 384, .per = 62, .cold = true, .layer = 15 },
             .{ .op = .tile_glu, .n = 372, .per = 64, .cold = true, .layer = 15 }, .{ .op = .tile_w2, .n = 372, .per = 64, .cold = true, .layer = 15 },
+        };
+        const row_cases = [_]LatCase{
+            .{ .op = .w13, .n = 6, .cold = true },              .{ .op = .w13, .n = 36, .cold = true },
+            .{ .op = .w2, .n = 6, .cold = true },               .{ .op = .w2, .n = 36, .cold = true },
+            .{ .op = .w13, .n = 36, .cold = true, .layer = 15 }, .{ .op = .w2, .n = 36, .cold = true, .layer = 15 },
+            .{ .op = .w1, .n = 36 },
         };
         const all_cases = [_]LatCase{
             .{ .op = .u_attend, .n = 64 },                  .{ .op = .u_attend, .n = 256 },
@@ -1003,7 +1012,11 @@ pub const Metal = struct {
             .{ .op = .w2_sh, .n = 6, .cold = true },        .{ .op = .w2_sh, .n = 36, .cold = true },
             .{ .op = .sh_w2, .n = 6, .cold = true },        .{ .op = .sh_w2, .n = 36, .cold = true },
         };
-        const cases: []const LatCase = if (tiles) &tile_cases else &all_cases;
+        const cases: []const LatCase = switch (which) {
+            .tiles => &tile_cases,
+            .rows => &row_cases,
+            .all => &all_cases,
+        };
         const reps: usize = if (tiles) 8 else 200;
         const tile_counts = try m.device.buffer(64, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
         defer tile_counts.deinit();
