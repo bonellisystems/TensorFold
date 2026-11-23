@@ -65,7 +65,8 @@ pub const Model = struct {
         // TF_DS_BF16: a prompt chunk's routed experts read their inputs as bf16, not rounded to int8 (before the load:
         // the kernels are built for one or the other)
         if (std.c.getenv("TF_DS_BF16") != null) kernels.int8_experts = false;
-        if (std.c.getenv("TF_DS_QG")) |v| kernels.int8_cols = if (std.mem.eql(u8, std.mem.span(v), "32")) 32 else 64;
+        if (std.c.getenv("TF_DS_WIDE") != null) kernels.int8_cols = 64;
+        if (std.c.getenv("TF_DS_QG")) |v| kernels.int8_cols = if (std.mem.eql(u8, std.mem.span(v), "64")) 64 else 32;
         // TF_DS_FOLD=0|64|128|256: the fp4 experts' folded tiles off, or the columns a scale of x in them
         if (std.c.getenv("TF_DS_FOLD")) |v| kernels.fold_cols = switch (std.fmt.parseInt(u16, std.mem.span(v), 10) catch 256) {
             0 => 0,

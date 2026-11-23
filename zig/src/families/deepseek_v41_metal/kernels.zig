@@ -24,8 +24,10 @@ pub const names = [_][:0]const u8{
 
 /// A prompt chunk's routed experts in int8 (x a 32 columns and the codes as int8, int32 sums); set before loading.
 pub var int8_experts = true;
-/// The int8 experts' columns a scale of x: 64, a scale step a weight group (TF_DS_QG=32: two, each half its own scale).
-pub var int8_cols: u8 = 64;
+/// The int8 experts' columns a scale of x: 32, the control's (its texts depend on it: at 64 none of the gate's 16
+/// stayed the same, though the logits are as near the row kernels' as at 32). A wide engine, whose rounds are
+/// another rounding already, takes 64: a scale step a weight group, 12% less a tile (TF_DS_QG=32 or 64 sets it).
+pub var int8_cols: u8 = 32;
 
 /// The folded fp4 experts' columns a scale of x (64, 128 or 256; 0: the form with a step a group; TF_DS_FOLD).
 pub var fold_cols: u16 = 256;
