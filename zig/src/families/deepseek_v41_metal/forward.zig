@@ -238,7 +238,8 @@ pub const Enc = struct {
 
     /// The tensor-unit pipelines for `w` when this call is a lone stream's prompt chunk.
     pub fn nax(self: Enc, w: row.Weights) ?am.Pipes {
-        if (!self.units or w.fp4) return null; // fp4 codes: the row kernels (no tensor-unit form yet)
+        if (!self.units) return null;
+        if (w.fp4) return self.m.kernels.nax_fp4;
         return self.m.kernels.naxPipes(.{ .bits = w.bits, .group = @intCast(w.group) });
     }
 

@@ -497,7 +497,7 @@ pub const Metal = struct {
             try self.latency(&cache);
         }
         if (std.c.getenv("TF_DS_LOGITS")) |in_path| if (std.c.getenv("TF_DS_LOGITS_OUT")) |out_path| {
-            // every position's logits over a file's tokens (u32), in windows of 8 rows on the row kernels, to a file
+            // every position's logits over a file's tokens (u32), in calls of 8 rows on the row kernels, to a file
             // (bf16 [tokens, vocab]): two packs' distributions over the same text, compared outside (kl.py)
             const in = std.c.fopen(in_path, "rb") orelse return error.DeepseekLogitsFile;
             defer _ = std.c.fclose(in);
@@ -508,9 +508,11 @@ pub const Metal = struct {
             defer _ = std.c.fclose(out);
             var text = try st.Cache.initWith(self.gpa, self.model.device, len + 64, true);
             defer text.deinit();
+            // TF_DS_LOGITS_ROWS: the rows a call (16 or more take the tensor units, as a prompt chunk does)
+            const step: usize = if (std.c.getenv("TF_DS_LOGITS_ROWS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 8 else 8;
             var at: usize = 0;
             while (at < len) {
-                const w = @min(8, len - at);
+                const w = @min(@max(1, @min(step, self.scratch.rows)), len - at);
                 try fwd.run(self.model, &self.scratch, &text, toks[at..][0..w], .all, null);
                 if (std.c.fwrite(self.scratch.logits.contents(), c.vocab * 2, w, out) != w) return error.DeepseekLogitsFile;
                 at += w;

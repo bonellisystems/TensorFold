@@ -327,7 +327,11 @@ inline void am_k_loop(thread frag<float> (&acc)[TM][2], thread const AmRows<TM>&
     if (TF_GROUP == 32 || t % 2 == 0) {
 #if defined(TF_CODED)
       const device bfloat* pair = biases + 2 * int(scales[g_mine]);
+#if defined(TF_FP4)
+      const float s = 0.5f * float(pair[0]); // the tile holds the codes' values in halves
+#else
       const float s = float(pair[0]);
+#endif
       sb[g_mine * 128 + t / 2] = s;
       sb[g_mine * 128 + 64 + t / 2] = float(pair[1]) - OFF * s;
 #else

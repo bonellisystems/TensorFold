@@ -62,6 +62,9 @@ pub const Model = struct {
         m.weights = try weights.load(&m.checkpoint, &m.config, drafts and m.checkpoint.has("mtp.0.attn.wq_a.weight"));
         m.vision = try vision.load(&m.checkpoint, m.config.dense);
         const wq_b = m.weights.layers[0].attn.wq_b;
+        // TF_DS_BF16: a prompt chunk's routed experts read their inputs as bf16, not rounded to int8 (before the load:
+        // the kernels are built for one or the other)
+        if (std.c.getenv("TF_DS_BF16") != null) kernels.int8_experts = false;
         m.kernels = try kernels.load(m.device, &m.config, .{ .bits = @intCast(wq_b.bits), .group = @intCast(wq_b.group) });
         errdefer m.kernels.deinit();
         const l0 = &m.weights.layers[0];

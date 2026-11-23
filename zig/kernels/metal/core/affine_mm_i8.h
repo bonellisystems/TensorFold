@@ -1,5 +1,18 @@
 // int8 forms of affine_mm.metal's tile pieces (TF_I8), inlined there below AmRows: x and the codes as int8, int32 sums.
 
+#if defined(TF_FP4)
+// Four fp4 e2m1 codes (a byte each: sign, two exponent bits, a mantissa bit) as their values in halves, int8: the
+// exponent 0 codes are 0 and a half, the others (2 + mantissa) halves doubled exponent - 1 times.
+inline uint am_fp4(uint codes) {
+  const uchar4 c = as_type<uchar4>(codes);
+  const uchar4 m = c & uchar4(7);
+  const uchar4 e = m >> uchar4(1), mant = m & uchar4(1);
+  const uchar4 mag = select((uchar4(2) | mant) << (max(e, uchar4(1)) - uchar4(1)), mant, e == uchar4(0));
+  const char4 h = select(char4(mag), -char4(mag), (c & uchar4(8)) != uchar4(0));
+  return as_type<uint>(h);
+}
+#endif
+
 // The codes as int8 into the tile row (q - 128 at 8 bits): code i of the little-endian bit stream at byte i.
 inline void am_codes(thread const Codes& c, threadgroup int8_t* out) {
   threadgroup uint* o = (threadgroup uint*)out;
@@ -22,8 +35,13 @@ inline void am_codes(thread const Codes& c, threadgroup int8_t* out) {
   for (short i = 0; i < 4; i++) {
     const uint w = c.v[0][i];
     const uint lo = w & 0x0f0f0f0fu, hi = (w >> 4) & 0x0f0f0f0fu; // byte j: codes 2j (low nibble) and 2j + 1
+#if defined(TF_FP4) // fp4 e2m1 codes: each as its value in halves (0, 1, 2, 3, 4, 6, 8, 12, signed), an int8
+    o[2 * i] = am_fp4((lo & 0xffu) | ((hi & 0xffu) << 8) | (((lo >> 8) & 0xffu) << 16) | (((hi >> 8) & 0xffu) << 24));
+    o[2 * i + 1] = am_fp4(((lo >> 16) & 0xffu) | (((hi >> 16) & 0xffu) << 8) | ((lo >> 24) << 16) | ((hi >> 24) << 24));
+#else
     o[2 * i] = (lo & 0xffu) | ((hi & 0xffu) << 8) | (((lo >> 8) & 0xffu) << 16) | (((hi >> 8) & 0xffu) << 24);
     o[2 * i + 1] = ((lo >> 16) & 0xffu) | (((hi >> 16) & 0xffu) << 8) | ((lo >> 24) << 16) | ((hi >> 24) << 24);
+#endif
   }
 #elif TF_BITS == 3
   TF_UNROLL

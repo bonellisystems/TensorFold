@@ -36,6 +36,8 @@ pub const Kernels = struct {
     nax_i8: [9]?am.Pipes = @splat(null),
     /// The routed experts' form (`nax_i8`, else `nax`) over coded scales and biases (row_projection.encodePairs).
     nax_coded: [9]?am.Pipes = @splat(null),
+    /// The routed experts' form over the release's fp4 codes (config's {"mode": "fp4"} stacks); null without them.
+    nax_fp4: ?am.Pipes = null,
     /// A prompt chunk's attention on the tensor units (v41_attend_nax.metal); null without them.
     attend_nax: ?mtl.Pipeline = null,
     /// A check's kernels: the tensor units' multiply-accumulates alone, bf16 and int8 (TF_DS_LAT).
@@ -64,6 +66,7 @@ pub const Kernels = struct {
         for (self.nax_i8) |set| if (set) |pipes| for (pipes) |p| p.deinit();
         for (self.nax_coded) |set| if (set) |pipes| for (pipes) |p| p.deinit();
         for (self.nax_f32) |set| if (set) |pipes| for (pipes) |p| p.deinit();
+        if (self.nax_fp4) |pipes| for (pipes) |p| p.deinit();
         if (self.attend_nax) |p| p.deinit();
         for (self.nax_peak) |q| if (q) |p| p.deinit();
         if (self.index_nax) |p| p.deinit();
@@ -112,6 +115,7 @@ pub fn load(device: mtl.Device, config: *const cfg.Config, block_dense: cfg.Widt
     out.nax_i8 = @splat(null);
     out.nax_coded = @splat(null);
     out.nax_f32 = @splat(null);
+    out.nax_fp4 = null;
     out.attend_nax = null;
     out.index_nax = null;
     if (device.tensorUnits()) {
@@ -174,6 +178,9 @@ pub fn load(device: mtl.Device, config: *const cfg.Config, block_dense: cfg.Widt
             if (w.group != 64 or (w.bits != 2 and w.bits != 3) or out.nax_coded[w.bits] != null) continue;
             out.nax_coded[w.bits] = try naxLoadAs(device, .{ .bits = w.bits, .group = 64, .glu = .weighted, .int8 = int8_experts, .coded = true });
         }
+        for (widths[2..]) |w| if (w.fp4 and out.nax_fp4 == null) {
+            out.nax_fp4 = try naxLoadAs(device, .{ .bits = 4, .group = 32, .glu = .weighted, .int8 = true, .coded = true, .fp4 = true });
+        };
     }
     return out;
 }

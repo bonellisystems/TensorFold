@@ -112,12 +112,14 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
     const tiles: ?am.Pipes = if (small) x.m.kernels.naxPipes(.{ .bits = mo.w1.one.bits, .group = @intCast(mo.w1.one.group) }) else x.nax(mo.w1.one);
     if (tiles) |p_bf| {
         // the experts' inputs as int8 when that form loaded (kernels.int8_experts), so the MMAs run int8 x int8
-        const p8: ?am.Pipes = x.m.kernels.nax_i8[mo.w1.one.bits];
+        const fp4 = mo.w1.one.fp4; // the release's codes: int8 tiles of their values, the scale bytes as the codes
+        const p8: ?am.Pipes = if (fp4) p_bf else x.m.kernels.nax_i8[mo.w1.one.bits];
         // the scales and biases a byte a group when the load coded them (the same values: fewer bytes a tile's step)
-        const pc: ?am.Pipes = if (row.coded and mo.w1.codes != null and mo.w3.codes != null and mo.w2.codes != null) x.m.kernels.nax_coded[mo.w1.one.bits] else null;
+        const pc: ?am.Pipes = if (fp4) p_bf else if (row.coded and mo.w1.codes != null and mo.w3.codes != null and mo.w2.codes != null) x.m.kernels.nax_coded[mo.w1.one.bits] else null;
         const by_code = pc != null;
         const p = pc orelse p8 orelse p_bf;
         const int8 = p8 != null;
+        const eg: u32 = @intCast(mo.w1.one.group); // the experts' group: the row sums' and x's int8 scales' columns
         // a prompt chunk: slots sorted by expert, each expert's rows through its weights once on the tensor units
         const blocks = (slots + st.sort_block - 1) / st.sort_block;
         // a wide round's experts with few slots go to the row kernels (the ALUs), beside the tensor units' tiles
@@ -163,7 +165,7 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
         x.fence();
         const normed = fwd.Ref{ .buf = s.normed };
         const act = fwd.Ref{ .buf = s.act };
-        if (int8) am.quantRows(e, p, 64, normed, sums, xq, xa, @intCast(rows), c.hidden) else am.rowSums(e, p, 64, normed, sums, @intCast(rows), c.hidden);
+        if (int8) am.quantRows(e, p, eg, normed, sums, xq, xa, @intCast(rows), c.hidden) else am.rowSums(e, p, eg, normed, sums, @intCast(rows), c.hidden);
         x.fence();
         if (int8) am.bindScales(e, xa);
         if (counted) {
@@ -176,7 +178,7 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
             x.grouped(mo.w3, slots, s.normed, s.units, s.up, false);
         }
         x.fence();
-        if (int8) am.quantRows(e, p, 64, act, sums, xq, xa, @intCast(slots), c.moe_inter) else am.rowSums(e, p, 64, act, sums, @intCast(slots), c.moe_inter);
+        if (int8) am.quantRows(e, p, eg, act, sums, xq, xa, @intCast(slots), c.moe_inter) else am.rowSums(e, p, eg, act, sums, @intCast(slots), c.moe_inter);
         if (few > 0) {
             x.with();
             gluTo(x, slots, true, s.route_weight, s.gate, s.up, s.gate); // in place: the tiles' activations hold s.act
