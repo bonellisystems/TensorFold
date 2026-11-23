@@ -63,6 +63,7 @@ pub fn draftMany(m: *Model, ds: *st.Scratch, reqs: []const DraftSeg, n: usize) !
     var e = cb.compute(.concurrent);
     fwd.pending_expand = false;
     fwd.pending_topk = 0;
+    fwd.clearMixes();
     // many streams' rounds in a wide engine: the stages' projections and experts on the tensor units
     const units = fwd.wide and rows >= fwd.wide_draft_rows;
     const x: Enc = .{ .ep = &e, .cbp = &cb, .m = m, .s = ds, .rows = rows, .base = reqs[0].at + 1, .units = units, .split = units and fwd.split_depth };
@@ -126,9 +127,11 @@ pub fn stageAttention(x: Enc, l: *const wts.Layer, reqs: []const DraftSeg, stage
     const picks = if (each == c.draft_rows) s.draft_picks else s.draft_picks5; // each row's own keys: 0 .. each - 1
     const freq = x.m.freq(c.layers + stage);
     x.linearPair(a.wq_a, a.wkv, s.normed, 0, s.qr, s.kv, n);
+    x.mixNow();
     x.rms(s.qr, 0, a.q_norm, s.qr, 0, n, c.q_rank);
     x.with();
     x.kvFinish(s.kv, a.kv_norm, freq, null);
+    x.splitNow();
     x.linear(a.wq_b, s.qr, 0, s.q, 0, n);
     for ([_]bool{ true, false }) |first| for (reqs, 0..) |r, i| {
         var v = x;

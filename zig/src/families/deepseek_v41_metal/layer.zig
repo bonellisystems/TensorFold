@@ -43,11 +43,13 @@ fn attention(x: Enc, layer: usize, l: *const wts.Layer) !void {
     const freq = m.freq(layer);
     // q = wq_b(q_norm(wq_a(x))) and the window key kv_norm(wkv(x)) into the ring, the two chains side by side
     x.linearPair(a.wq_a, a.wkv, s.normed, 0, s.qr, s.kv, rows);
+    x.mixNow(); // the boundary's mixes beside the projections, their split beside the norms
     x.rms(s.qr, 0, a.q_norm, s.qr, 0, rows, c.q_rank);
     for (x.segs) |g| { // each stream's keys to its own ring: side by side
         x.with();
         x.of(g).kvFinish(s.kv, a.kv_norm, freq, g.cache.windows[layer]);
     }
+    x.splitNow();
     x.linear(a.wq_b, s.qr, 0, s.q, 0, rows);
     try x.cut(1);
 

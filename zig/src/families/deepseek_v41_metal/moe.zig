@@ -53,6 +53,7 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
         x.with();
         xs.linear(mo.shared.w3, s.normed, 0, s.sh_up, 0, rows);
     }
+    x.mixNow(); // the boundary's mixes beside the router, their split beside the routing
     // a shared round re-routed (lossy, TF_DS_REROUTE): ranks first, then each row's picks against the round's core
     const reroute = fwd.reroute_keep > 0 and topk == c.topk and !x.prompts and x.segs.len > 1 and rows >= fwd.reroute_rows and experts <= 1024;
     if (reroute) {
@@ -78,6 +79,7 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
         x.with();
         gluTo(x, rows, false, s.route_weight, s.sh_gate, s.sh_up, s.sh_act);
     }
+    x.splitNow();
     try x.cut(5);
     if (fwd.route_stats) |rs| if (fwd.profile != null and experts <= 1024) { // the cut waited: the picks are readable
         const picks = s.route_pick.slice(u32, slots);

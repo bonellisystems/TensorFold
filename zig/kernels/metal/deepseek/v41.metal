@@ -316,6 +316,101 @@ template <bool MIXES>
 template [[host_name("ds_hc_boundary")]] [[kernel]] decltype(ds_hc_boundary<true>) ds_hc_boundary<true>;
 template [[host_name("ds_hc_collapse")]] [[kernel]] decltype(ds_hc_boundary<false>) ds_hc_boundary<false>;
 
+// ds_hc_expand_mix's expand, then ds_hc_boundary's collapse and norm, in one threadgroup of 1024 a row: the streams
+// expanded into XO (the bf16 written is what the collapse reads), collapsed with PRE_IN and normed into NORMED. The
+// mixes' sums (ds_hc_mix_part over XO) and their split (ds_hc_split) follow beside the next stages: nothing before
+// the next boundary reads them.
+[[kernel]] void ds_hc_step(const device bfloat* X [[buffer(0)]], const device bfloat* BR [[buffer(1)]],
+                           const device float* POST [[buffer(2)]], const device float* COMB [[buffer(3)]],
+                           const device float* PRE_IN [[buffer(4)]], const device bfloat* NORMW [[buffer(5)]],
+                           device bfloat* XO [[buffer(6)]], const device bfloat* Y [[buffer(7)]],
+                           const device bfloat* SH [[buffer(8)]], constant int2& topk_rows [[buffer(9)]],
+                           device bfloat* NORMED [[buffer(10)]], constant HcArgs& a [[buffer(11)]],
+                           uint r [[threadgroup_position_in_grid]], uint t [[thread_position_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float red[32];
+  threadgroup float pre_in[S];
+  const int topk = topk_rows.x;
+  const device bfloat* x = X + size_t(r) * F;
+  const device float* cm = COMB + r * S * S;
+  if (t < uint(S)) pre_in[t] = PRE_IN[r * S + t];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float ys[5];
+  float ss = 0.0f;
+  for (int i = 0; i < 5; i++) {
+    const int d = int(t) + 1024 * i;
+    const float b = topk > 0 ? combined(Y, SH, topk, int(r), d) : float(BR[size_t(r) * D + d]);
+    float xs[S];
+    for (int jj = 0; jj < S; jj++) xs[jj] = float(x[jj * D + d]);
+    float o[S];
+    for (int k = 0; k < S; k++) {
+      float mm = 0.0f;
+      for (int jj = 0; jj < S; jj++) mm += cm[jj * S + k] * xs[jj];
+      const bfloat ob = bfloat(POST[r * S + k] * b + mm);
+      XO[size_t(r) * F + k * D + d] = ob;
+      o[k] = float(ob);
+    }
+    float y = 0.0f;
+    for (int s = 0; s < S; s++) y += pre_in[s] * o[s];
+    ys[i] = bf_round(y);
+    ss += ys[i] * ys[i];
+  }
+  const float s1 = simd_sum(ss);
+  if (lane == 0) red[sg] = s1;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (t == 32) {
+    float s = 0.0f;
+    for (int k = 0; k < 32; k++) s += red[k];
+    pre_in[0] = precise::rsqrt(s / float(D) + a.eps);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float inv = pre_in[0];
+  for (int i = 0; i < 5; i++) {
+    const int d = int(t) + 1024 * i;
+    NORMED[size_t(r) * D + d] = bfloat(float(NORMW[d]) * (ys[i] * inv));
+  }
+}
+
+// ds_hc_boundary's mixes alone, a simdgroup a row: the slices' totals, then the pre, post and Sinkhorn comb.
+[[kernel]] void ds_hc_split(const device float* PART [[buffer(0)]], const device float* BASE [[buffer(1)]],
+                            const device float* SCALE [[buffer(2)]], constant HcArgs& a [[buffer(3)]],
+                            device float* PRE_OUT [[buffer(4)]], device float* POST_OUT [[buffer(5)]],
+                            device float* COMB_OUT [[buffer(6)]], uint r [[threadgroup_position_in_grid]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float tot[MIX + 1];
+  if (int(lane) <= MIX) {
+    float s = 0.0f;
+    for (int j = 0; j < SLICES; j++) s += PART[(size_t(r) * SLICES + j) * (MIX + 1) + lane];
+    tot[lane] = s;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float rs = precise::rsqrt(tot[MIX] / float(F) + a.eps);
+  if (lane < uint(S)) {
+    PRE_OUT[r * S + lane] = 1.0f / (1.0f + precise::exp(-(tot[lane] * rs * SCALE[0] + BASE[lane]))) + a.hc_eps;
+    POST_OUT[r * S + lane] = 2.0f / (1.0f + precise::exp(-(tot[S + lane] * rs * SCALE[1] + BASE[S + lane])));
+  }
+  const bool act = lane < uint(S * S);
+  const uint cell = act ? lane : 0;
+  const float v = tot[2 * S + cell] * rs * SCALE[2] + BASE[2 * S + cell];
+  float mx = max(v, simd_shuffle_xor(v, ushort(1)));
+  mx = max(mx, simd_shuffle_xor(mx, ushort(2)));
+  const float e = precise::exp(v - mx);
+  float row = e + simd_shuffle_xor(e, ushort(1));
+  row = row + simd_shuffle_xor(row, ushort(2));
+  float cm = act ? e / row + a.hc_eps : 0.0f;
+  for (int it = 0; it < a.iters; it++) {
+    if (it > 0) {
+      float rsum = cm + simd_shuffle_xor(cm, ushort(1));
+      rsum = rsum + simd_shuffle_xor(rsum, ushort(2));
+      cm = act ? cm / (rsum + a.hc_eps) : 0.0f;
+    }
+    float csum = cm + simd_shuffle_xor(cm, ushort(4));
+    csum = csum + simd_shuffle_xor(csum, ushort(8));
+    cm = act ? cm / (csum + a.hc_eps) : 0.0f;
+  }
+  if (act) COMB_OUT[r * S * S + lane] = cm;
+}
+
 // ---------------------------------------------------------------- norms, projections, rope, quantize steps
 
 struct RowsArgs {

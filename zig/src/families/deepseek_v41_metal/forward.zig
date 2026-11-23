@@ -146,6 +146,18 @@ const memory_bytes_us: f64 = 945e3;
 pub var reroute_keep: u32 = 0;
 pub var reroute_among: u32 = 12;
 pub var reroute_rows: usize = 9;
+/// A boundary under `mix_rows` rows as one stage (ds_hc_step: expand, collapse, norm), its mixes' sums and split
+/// beside the two stages that follow (`Enc.mixNow`, `Enc.splitNow`; TF_DS_NO_STEP: the two stages of the control).
+pub var step_boundary = true;
+/// A stepped boundary's mixes still to run: its weights and where its pre goes (null: none); `mix_due`: the sums are
+/// not encoded yet (then the split).
+var split_due: ?struct { hc: wts.Hc, pre_out: Buffer } = null;
+var mix_due = false;
+/// A new command buffer: nothing is owed from the one before.
+pub fn clearMixes() void {
+    split_due = null;
+    mix_due = false;
+}
 /// Rows from which a boundary's expand and mix take four rows a threadgroup (the mix's weights read once for them:
 /// a prompt chunk's form); under it a threadgroup a row and slice, the same sums (measured, a boundary: 16 rows 21.7 us
 /// against 69.4, 64 rows 52.0 against 69.4, 192 rows 141 against 106; TF_DS_MIX_ROWS, 16: the control's rule).
@@ -664,6 +676,29 @@ pub const Enc = struct {
     /// A boundary: (`mixes`) its pre, post and comb, and the streams collapsed with `pre_in`, normed into `normed`.
     pub fn boundary(self: Enc, hc: ?wts.Hc, pre_in: Buffer, pre_out: Buffer, norm: wts.Tensor) void {
         const s = self.s;
+        self.settle(); // the boundary before this one's mixes: this one's expand and collapse read them
+        if (hc) |h| if (pending_expand and step_boundary and self.rows < mix_rows) {
+            pending_expand = false;
+            self.pipe("ds_hc_step");
+            self.buf(s.x, 0, 0);
+            self.buf(s.branch, 0, 1);
+            self.buf(s.post, 0, 2);
+            self.buf(s.comb, 0, 3);
+            self.buf(pre_in, 0, 4);
+            self.tensor(norm, 5);
+            self.buf(s.x2, 0, 6);
+            self.buf(s.experts, 0, 7);
+            self.buf(s.shared, 0, 8);
+            self.args([2]i32{ pending_topk, @intCast(self.rows) }, 9);
+            self.buf(s.normed, 0, 10);
+            self.args(HcArgs{ .eps = c.norm_eps, .hc_eps = c.hc_eps, .iters = c.sinkhorn }, 11);
+            pending_topk = 0;
+            self.groups(.{ self.rows, 1, 1 }, .{ 1024, 1, 1 });
+            std.mem.swap(Buffer, &s.x, &s.x2);
+            split_due = .{ .hc = h, .pre_out = pre_out };
+            mix_due = true;
+            return;
+        };
         if (hc) |h| {
             if (pending_expand) {
                 pending_expand = false;
@@ -712,6 +747,52 @@ pub const Enc = struct {
         self.groups(.{ self.rows, 1, 1 }, .{ 1024, 1, 1 });
     }
 
+    /// A stepped boundary's mix sums, beside the stage just encoded (the first after the boundary).
+    pub fn mixNow(self: Enc) void {
+        if (split_due == null or !mix_due) return;
+        self.with();
+        self.mixPart();
+    }
+
+    /// A stepped boundary's split, beside the stage just encoded (the one after `mixNow`'s).
+    pub fn splitNow(self: Enc) void {
+        if (split_due == null or mix_due) return;
+        self.with();
+        self.splitMixes();
+    }
+
+    /// Whatever a stepped boundary still owes, each behind its own barrier: before anything reads its pre, post or comb.
+    pub fn settle(self: Enc) void {
+        if (split_due == null) return;
+        if (mix_due) self.mixPart();
+        self.splitMixes();
+    }
+
+    fn mixPart(self: Enc) void {
+        const s = self.s;
+        mix_due = false;
+        self.pipe("ds_hc_mix_part");
+        self.buf(s.x, 0, 0);
+        self.tensor(split_due.?.hc.fn_, 1);
+        self.buf(s.hc_part, 0, 2);
+        self.groups(.{ c.hc * c.hidden / 1024, self.rows, 1 }, .{ 256, 1, 1 });
+    }
+
+    fn splitMixes(self: Enc) void {
+        const s = self.s;
+        const due = split_due.?;
+        split_due = null;
+        self.pipe("ds_hc_split");
+        self.buf(s.hc_part, 0, 0);
+        self.tensor(due.hc.base, 1);
+        self.tensor(due.hc.scale, 2);
+        self.args(HcArgs{ .eps = c.norm_eps, .hc_eps = c.hc_eps, .iters = c.sinkhorn }, 3);
+        self.buf(due.pre_out, 0, 4);
+        self.buf(s.post, 0, 5);
+        self.buf(s.comb, 0, 6);
+        self.groups(.{ self.rows, 1, 1 }, .{ 32, 1, 1 });
+    }
+
     /// The sublayer's branch into the streams, deferred to the next boundary (or `flush`).
     pub fn expand(self: Enc) void {
         _ = self;
@@ -720,6 +801,7 @@ pub const Enc = struct {
 
     /// A deferred expand, now: before anything but a mixing boundary reads the streams.
     pub fn flush(self: Enc) void {
+        self.settle();
         if (!pending_expand) return;
         pending_expand = false;
         const s = self.s;
@@ -821,6 +903,7 @@ fn runSegs(m: *Model, s: *st.Scratch, segs: []const Seg, head: Head, dump: ?Dump
     const w = &m.weights;
     var e = cb.compute(.concurrent);
     pending_expand = false;
+    clearMixes();
     pending_topk = 0;
     const wide_round = wide and !prompts and segs.len > 1 and segs.len >= wide_streams and rows >= wide_rows and rows >= nax_rows;
     // a wide engine's prompt chunk (a lone stream's, or several prompts' pass): a wide round's projections and experts
