@@ -15,6 +15,8 @@ const am = @import("../../core/affine_mm.zig");
 const ffn = @import("moe.zig");
 const rowp = @import("../../core/row_projection.zig");
 
+/// TF_DS_PASSES: each prompt chunk's rows and ms, logged.
+var log_passes = false;
 /// `chunk`: a lone stream's prompt rows a call (the scratch); `shared_chunk`: its rows a call beside other streams.
 pub const Options = struct { capacity: usize, chunk: usize = 1024, shared_chunk: usize = 1024 };
 
@@ -129,6 +131,7 @@ pub const Metal = struct {
         if (std.c.getenv("TF_DS_NO_WIDE_PROMPTS") != null) fwd.wide_prompts = false;
         if (std.c.getenv("TF_DS_ALL_CHUNKS") != null) fwd.live_chunks = false;
         if (std.c.getenv("TF_DS_FULL_DECODER") != null) fwd.tail_decoder = false;
+        if (std.c.getenv("TF_DS_PASSES") != null) log_passes = true;
         if (std.c.getenv("TF_DS_NO_STEP") != null) fwd.step_boundary = false;
         if (std.c.getenv("TF_DS_CPU_PICK") != null) fwd.gpu_pick = false;
         if (std.c.getenv("TF_DS_ONE_COMMIT") != null) fwd.commit_early = false;
@@ -558,6 +561,28 @@ pub const Metal = struct {
             for (sections) |v| total += v;
             std.log.info("deepseek_v41 profile: a lone chunk of {d} rows: {d:.0} ms ({d:.0} tok/s); by section {d:.0} ms in all", .{ n, plain, @as(f64, @floatFromInt(n)) * 1e3 / plain, total * 1e3 });
             for (sections, fwd.sections) |v, name| std.log.info("deepseek_v41 profile:   {s}: {d:.1} ms", .{ name, v * 1e3 });
+            // the same chunk as a prompt pass takes it: the encoder layers over every row, then the decoder's tail
+            const carry = try self.takeCarry();
+            defer self.giveCarry(carry);
+            big.len = 0;
+            big.engram_ids.shrinkRetainingCapacity(0);
+            try fwd.runEncoder(self.model, &self.scratch, &big, toks[0..n], null, carry);
+            const t1 = now();
+            try fwd.runEncoder(self.model, &self.scratch, &big, toks[n .. 2 * n], null, carry);
+            const enc_ms = now() - t1;
+            const rows = st.tailRows(st.dec_first);
+            const t2 = now();
+            try fwd.runTail(self.model, &self.scratch, &big, toks[2 * n - rows .. 2 * n], carry, .last);
+            const tail_ms = now() - t2;
+            var enc: [fwd.sections.len]f64 = @splat(0);
+            fwd.profile = &enc;
+            try fwd.runEncoder(self.model, &self.scratch, &big, toks[2 * n ..], null, carry);
+            var dec: [fwd.sections.len]f64 = @splat(0);
+            fwd.profile = &dec;
+            try fwd.runTail(self.model, &self.scratch, &big, toks[3 * n - rows ..], carry, .last);
+            fwd.profile = null;
+            std.log.info("deepseek_v41 profile: the chunk through the encoder layers: {d:.0} ms ({d:.0} tok/s); a tail of {d} rows: {d:.0} ms; by section, encoder then tail:", .{ enc_ms, @as(f64, @floatFromInt(n)) * 1e3 / enc_ms, rows, tail_ms });
+            for (enc, dec, fwd.sections) |u, v, name| std.log.info("deepseek_v41 profile:   {s}: {d:.1} ms, {d:.1} ms", .{ name, u * 1e3, v * 1e3 });
         }
         if (std.c.getenv("TF_DS_PROFILE") != null) { // GPU ms by section of shared forwards (each section its own waited buffer)
             for ([_][2]usize{ .{ 1, 1 }, .{ 1, 6 }, .{ 2, 12 }, .{ 2, 16 }, .{ 4, 4 }, .{ 4, 16 }, .{ 4, 24 }, .{ 8, 32 }, .{ 16, 16 }, .{ 16, 64 }, .{ 1, 16 }, .{ 1, 32 }, .{ 1, 64 }, .{ 1, 96 } }) |run| {
@@ -1101,14 +1126,18 @@ pub const Metal = struct {
         if (tail) {
             if (fill.carry == null) fill.carry = try self.takeCarry();
             try fwd.runEncoder(self.model, &self.scratch, cache, ids[fill.at..end], next, fill.carry.?);
+            const t1 = now();
+            var rows: usize = 0;
             if (whole) {
-                const rows = @min(end - fill.dec_at, st.tailRows(st.dec_first));
+                rows = @min(end - fill.dec_at, st.tailRows(st.dec_first));
                 try fwd.runTail(self.model, &self.scratch, cache, ids[end - rows .. end], fill.carry.?, head);
                 fill.dec_at = end;
             }
+            if (log_passes) std.log.info("deepseek_v41 pass: rows {d} to {d} of {d} through the encoder in {d:.0} ms, a tail of {d} rows in {d:.0} ms{s}", .{ fill.at, end, ids.len, t1 - t0, rows, now() - t1, if (kept) " (a state kept here)" else "" });
         } else {
             try fwd.runChunk(self.model, &self.scratch, cache, ids[fill.at..end], head, vis, next);
             fill.dec_at = end;
+            if (log_passes) std.log.info("deepseek_v41 pass: rows {d} to {d} of {d} through every layer in {d:.0} ms{s}", .{ fill.at, end, ids.len, now() - t0, if (kept) " (a state kept here)" else "" });
         }
         fill.at = end;
         stream.fill_at.store(@intCast(end), .monotonic);

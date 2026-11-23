@@ -199,13 +199,8 @@ pub var wide_draft_rows: usize = 40;
 /// (`runEncoder`, `runTail`), not over every row of every chunk: they hold only their window keys, so the result is
 /// the same. TF_DS_FULL_DECODER: every layer over every row, as before.
 pub var tail_decoder = true;
-/// Decoder layers that share their rows in a tail (an index source and the layers that read its picks).
-const tail_set = 4;
-comptime {
-    for (c.index_sources) |l| if (l >= st.dec_first) std.debug.assert((l - st.dec_first) % tail_set == 0);
-}
 /// A span of at most this many rows gains nothing from a tail: no decoder layer would drop a row.
-pub const tail_min = st.tailRows(c.layers - tail_set);
+pub const tail_min = st.tailRows(c.layers - 1);
 
 /// The chunk after this call's, its engram rows gathered on the host while this one runs on the GPU (`runChunk`).
 pub const Next = struct { tokens: []const u32, vis: ?*const Vis = null };
@@ -225,6 +220,7 @@ pub const Enc = struct {
     split: bool = false, // a wide round: tensor-unit projections in depth stretches (their sums' order is then their own)
     few: bool = false, // a wide round or a wide engine's prompt chunk: experts of few slots on the row kernels (`hybrid`)
     keep0: usize = 0, // a prompt pass's tail: the rows dropped since the candidate source made `keep` (its rows stay put)
+    picks0: usize = 0, // and since the last index source made `picks`
 
     /// The view of one stream's rows: its position, its scratch rows.
     pub fn of(self: Enc, g: Seg) Enc {
@@ -565,7 +561,7 @@ pub const Enc = struct {
             self.buf(q, 0, 0);
             self.buf(ring, 0, 1);
             self.buf(comp, 0, 2);
-            self.buf(picks_buf, 0, 3);
+            self.buf(picks_buf, self.picks0 * picks * 4, 3);
             self.tensor(sink, 4);
             self.buf(o, 0, 5);
             self.args(aa, 6);
@@ -603,7 +599,7 @@ pub const Enc = struct {
         self.at(q, qo, 0);
         self.buf(ring, 0, 1);
         self.buf(comp, 0, 2);
-        self.at(picks_buf, picks * 4, 3);
+        self.buf(picks_buf, (self.r0 + self.picks0) * picks * 4, 3);
         self.tensor(sink, 4);
         self.at(o, qo, 5);
         self.args(aa, 6);
@@ -625,7 +621,7 @@ pub const Enc = struct {
         self.at(q, c.heads * c.head_dim * 2, 0);
         self.buf(ring, 0, 1);
         self.buf(comp, self.comp_off, 2);
-        self.at(picks_buf, picks * 4, 3);
+        self.buf(picks_buf, (self.r0 + self.picks0) * picks * 4, 3);
         self.buf(s.attn_po, r * c.heads * st.split_chunks * c.head_dim * 4, 4);
         self.buf(s.attn_ml, r * c.heads * st.split_chunks * 8, 5);
         self.args(aa, 6);
@@ -1099,13 +1095,10 @@ fn runSegs(m: *Model, s: *st.Scratch, segs: []const Seg, head: Head, dump: ?Dump
 /// Layers from `st.dec_first` on hold only their window keys, and a row's window reaches 127 rows back in its layer's
 /// inputs. So layer L takes the last `st.tailRows(L)` rows (the first of them see too little of their windows and
 /// come out wrong, which is all that reads them: the rows the next set keeps are whole), down to the last layer's
-/// 128 window keys and the last row's logits. A span no longer than a set's rows drops none there: every row since
-/// the windows were whole, over those windows. Sets of `tail_set` layers share their rows, so an index source's
-/// picks stay beside the rows it made them for.
+/// 128 window keys and the last row's logits. A span no longer than a layer's rows drops none there: every row since
+/// the windows were whole, over those windows. An index source's picks and the candidates stay where their layer
+/// wrote them: the layers after read them past the rows dropped since (`Enc.picks0`, `Enc.keep0`).
 pub fn runTail(m: *Model, s: *st.Scratch, cache: *st.Cache, tokens: []const u32, carry: *st.Carry, head: Head) !void {
-    comptime {
-        for (c.draft_targets) |t| std.debug.assert(t >= c.layers - tail_set);
-    }
     const end = cache.len;
     const n0 = tokens.len;
     if (n0 == 0 or n0 > s.rows or n0 > end or n0 > st.tailRows(st.dec_first) or head == .all or head == .lasts) return error.DeepseekRowsExceeded;
@@ -1144,11 +1137,12 @@ pub fn runTail(m: *Model, s: *st.Scratch, cache: *st.Cache, tokens: []const u32,
     x.threads(.{ c.hc * 2, n0, 1 }, .{ c.hc * 2, 1, 1 });
 
     const drafting = w.stages != null and cache.stage_rings != null;
+    const last_rows = @min(n0, st.tailRows(c.layers - 1)); // the last layer's rows: the draft head's too
     for (w.layers[st.dec_first..], st.dec_first..) |*l, i| {
-        if ((i - st.dec_first) % tail_set == 0) {
+        {
             const want = @min(x.rows, st.tailRows(i));
             if (want < x.rows) {
-                // this set's rows to the front: the streams, the carried collapse, the positions
+                // this layer's rows to the front: the streams, the carried collapse, the positions
                 const d = x.rows - want;
                 x.flush();
                 x.pipe("ds_copy_rows");
@@ -1170,19 +1164,22 @@ pub fn runTail(m: *Model, s: *st.Scratch, cache: *st.Cache, tokens: []const u32,
                 std.mem.swap(Buffer, &s.x, &s.x2);
                 std.mem.swap(Buffer, &s.pre[0], &s.pre[1]);
                 x.keep0 += d;
+                x.picks0 += d;
                 x.rows = want;
                 x.base = end - want;
                 seg[0].tokens = tokens[n0 - want ..];
             }
+            if (c.isIndexSource(i)) x.picks0 = 0; // this layer makes its rows' picks
             cache.len = x.base;
         }
         if (drafting) if (std.mem.indexOfScalar(usize, &c.draft_targets, i)) |t| {
+            // the draft head reads the last layer's rows of each target's inputs: their means side by side
             x.flush();
             x.pipe("ds_stream_mean");
-            x.buf(s.x, 0, 0);
+            x.buf(s.x, (x.rows - last_rows) * c.hc * c.hidden * 2, 0);
             x.buf(s.mh, 0, 1);
             x.args([2]i32{ @intCast(t * c.hidden), @intCast(c.draft_targets.len * c.hidden) }, 2);
-            x.threads(.{ c.hidden, x.rows, 1 }, .{ 256, 1, 1 });
+            x.threads(.{ c.hidden, last_rows, 1 }, .{ 256, 1, 1 });
         };
         try layer.block(x, i, l);
     }
