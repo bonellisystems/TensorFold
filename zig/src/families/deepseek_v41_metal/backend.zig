@@ -126,6 +126,7 @@ pub const Metal = struct {
         if (std.c.getenv("TF_DS_ALL_CHUNKS") != null) fwd.live_chunks = false;
         if (std.c.getenv("TF_DS_NO_STEP") != null) fwd.step_boundary = false;
         if (std.c.getenv("TF_DS_CPU_PICK") != null) fwd.gpu_pick = false;
+        if (std.c.getenv("TF_DS_ONE_COMMIT") != null) fwd.commit_early = false;
         if (std.c.getenv("TF_DS_MIX_ROWS")) |v| fwd.mix_rows = std.fmt.parseInt(usize, std.mem.span(v), 10) catch fwd.mix_rows;
         if (std.c.getenv("TF_DS_ROUTER_ROWS")) |v| fwd.router_rows = std.fmt.parseInt(usize, std.mem.span(v), 10) catch fwd.router_rows;
         if (std.c.getenv("TF_DS_REROUTE")) |v| { // keep,among,rows (lossy): "4,12,9" is pico-dgx-ds4's setting
@@ -340,6 +341,50 @@ pub const Metal = struct {
             try self.splitCheck(&cache);
             try self.unitsCheck(&cache);
             try self.codedCheck(&cache);
+            { // where a forward's wall time goes: encoding (the GPU idle), the GPU, the rest (commit, wait, wake)
+                for ([_][2]usize{ .{ 1, 1 }, .{ 1, 6 }, .{ 1, 8 }, .{ 4, 16 }, .{ 16, 64 } }) |run| {
+                    const n = run[0];
+                    const each = run[1] / n;
+                    var segs: [max_streams]fwd.Seg = undefined;
+                    for (segs[0..n], caches[0..n], 0..) |*g, cc, k| g.* = .{ .cache = cc, .tokens = ids[(k * 7) % 240 ..][0..each], .r0 = k * each };
+                    var t: [3]f64 = @splat(0);
+                    fwd.timing = &t;
+                    const reps = 10;
+                    for (0..reps) |_| {
+                        try fwd.many(self.model, &self.scratch, segs[0..n], .all);
+                        for (caches[0..n]) |cc| cc.len = base;
+                    }
+                    fwd.timing = null;
+                    std.log.info("deepseek_v41 latency: {d} streams {d} rows: encoding {d:.2} ms, GPU {d:.2} ms, {d:.2} ms in all a forward", .{ n, run[1], t[0] * 1e3 / reps, t[1] * 1e3 / reps, t[2] * 1e3 / reps });
+                }
+            }
+            { // a forward sent in parts against in one piece: wall time and logits
+                defer fwd.commit_early = true;
+                const bytes = self.scratch.logits.length();
+                const keep = try self.gpa.alloc(u8, bytes);
+                defer self.gpa.free(keep);
+                for ([_][2]usize{ .{ 1, 1 }, .{ 1, 6 }, .{ 1, 8 }, .{ 4, 16 }, .{ 8, 32 }, .{ 16, 64 } }) |run| {
+                    const n = run[0];
+                    const each = run[1] / n;
+                    var segs: [max_streams]fwd.Seg = undefined;
+                    for (segs[0..n], caches[0..n], 0..) |*g, cc, k| g.* = .{ .cache = cc, .tokens = ids[(k * 7) % 240 ..][0..each], .r0 = k * each };
+                    for ([_]bool{ true, false, true, false }, 0..) |parts, turn| {
+                        fwd.commit_early = parts;
+                        var ms: f64 = std.math.floatMax(f64);
+                        for (0..7) |_| {
+                            const t0 = now();
+                            try fwd.many(self.model, &self.scratch, segs[0..n], .all);
+                            ms = @min(ms, now() - t0);
+                            for (caches[0..n]) |cc| cc.len = base;
+                        }
+                        const got = self.scratch.logits.contents()[0..bytes];
+                        var differ: usize = 0;
+                        if (turn == 0) @memcpy(keep, got);
+                        for (keep, got) |u, v| differ += @intFromBool(u != v);
+                        std.log.info("deepseek_v41 latency: {d} streams {d} rows, sent {s}: {d:.2} ms; {d} logit bytes differ from the first run", .{ n, run[1], if (parts) "in parts" else "in one piece", ms, differ });
+                    }
+                }
+            }
             { // whole windows and shared rounds with boundaries stepped against the control's two stages: time and logits
                 defer fwd.step_boundary = true;
                 const bytes = self.scratch.logits.length();

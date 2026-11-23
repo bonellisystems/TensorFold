@@ -26,6 +26,10 @@ pub const Model = struct {
     freq_compressed: mtl.Buffer,
     /// The checkpoint's buffers held resident on the queue (none before macOS 15).
     resident: ?mtl.ResidencySet = null,
+    /// Orders a forward's command buffers when it goes to the GPU in parts (the buffers are untracked: without it a
+    /// part could start before the one before it ends); null: the forward stays one command buffer.
+    order: ?mtl.Event = null,
+    order_at: u64 = 0,
 
     pub fn load(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, drafts: bool) !*Model {
         const config = try cfg.Config.read(gpa, io, dir);
@@ -53,6 +57,8 @@ pub const Model = struct {
             }
         }
         // the DSpark head when asked for and the checkpoint has it (mtp.*)
+        m.order = m.device.event() catch null;
+        m.order_at = 0;
         m.weights = try weights.load(&m.checkpoint, &m.config, drafts and m.checkpoint.has("mtp.0.attn.wq_a.weight"));
         m.vision = try vision.load(&m.checkpoint, m.config.dense);
         const wq_b = m.weights.layers[0].attn.wq_b;

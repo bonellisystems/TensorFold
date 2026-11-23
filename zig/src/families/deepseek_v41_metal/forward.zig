@@ -146,6 +146,28 @@ const memory_bytes_us: f64 = 945e3;
 pub var reroute_keep: u32 = 0;
 pub var reroute_among: u32 = 12;
 pub var reroute_rows: usize = 9;
+/// A forward goes to the GPU in parts, the first after layer 0: the GPU runs while the host gathers the engram rows
+/// and encodes the later layers (16 streams: 1.9 ms of lookups and 1.4 ms of encoding a forward; TF_DS_ONE_COMMIT).
+pub var commit_early = true;
+/// Layers a part holds after the first.
+const part_layers = 8;
+
+/// Each stream's engram rows for its tokens, from the host's tables into the scratch rows layers 1 and 14 read; the
+/// seconds it took.
+fn gatherEngram(m: *Model, s: *st.Scratch, segs: []const Seg, dsts: *[c.engram_layers.len][]u16) !f64 {
+    var h0: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &h0);
+    const width = c.engram_cols * c.engram_dim;
+    for (segs) |g| {
+        const n = g.tokens.len;
+        for (dsts, s.engram_rows[s.engram_set]) |*d, b| d.* = b.slice(u16, (g.r0 + n) * width)[g.r0 * width ..];
+        try m.engram.gatherRows(g.cache.engram_ids.items, g.cache.len, n, dsts.*);
+    }
+    var h1: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &h1);
+    return secs(h0, h1);
+}
+
 /// A window's greedy tokens picked on the GPU after the head (TF_DS_CPU_PICK: the host scans each row's logits).
 pub var gpu_pick = true;
 /// A boundary under `mix_rows` rows as one stage (ds_hc_step: expand, collapse, norm), its mixes' sums and split
@@ -886,16 +908,11 @@ fn runSegs(m: *Model, s: *st.Scratch, segs: []const Seg, head: Head, dump: ?Dump
             images = images or code.* != -1;
             if (!ready) g.cache.engram_ids.appendAssumeCapacity(m.engram.compress(t, code.* == -1)); // image rows end every n-gram
         }
-        if (ready) continue;
-        var h0: std.c.timespec = undefined;
-        _ = std.c.clock_gettime(.MONOTONIC, &h0);
-        const width = c.engram_cols * c.engram_dim;
-        for (&dsts, s.engram_rows[s.engram_set]) |*d, b| d.* = b.slice(u16, (g.r0 + n) * width)[g.r0 * width ..];
-        try m.engram.gatherRows(g.cache.engram_ids.items, base, n, dsts);
-        var h1: std.c.timespec = undefined;
-        _ = std.c.clock_gettime(.MONOTONIC, &h1);
-        host += secs(h0, h1);
     }
+    // the engram rows (layers 1 and 14 read them): gathered on the host once the first layer is on the GPU, when the
+    // forward goes in parts (`early`); else now
+    const early = commit_early and m.order != null and profile == null and dump == null and timing == null;
+    if (!early and !ready) host += try gatherEngram(m, s, segs, &dsts);
     if (profile) |p| p[10] += host;
     for (s.pre[0].slice(f32, rows * c.hc), 0..) |*v, i| v.* = if (i % c.hc == 0) 1 else 0;
 
@@ -904,6 +921,9 @@ fn runSegs(m: *Model, s: *st.Scratch, segs: []const Seg, head: Head, dump: ?Dump
     var cb = m.queue.commandBuffer();
     const w = &m.weights;
     var e = cb.compute(.concurrent);
+    var sent: [8]mtl.CommandBuffer = undefined; // the parts already committed (`early`)
+    var sent_n: usize = 0;
+    comptime std.debug.assert(std.mem.indexOfScalar(usize, &c.engram_layers, 0) == null);
     pending_expand = false;
     clearMixes();
     pending_topk = 0;
@@ -948,6 +968,20 @@ fn runSegs(m: *Model, s: *st.Scratch, segs: []const Seg, head: Head, dump: ?Dump
             x.threads(.{ c.hidden, 1, 1 }, .{ 256, 1, 1 });
         };
         try layer.block(x, i, l);
+        if (early and i % part_layers == 0 and i + 1 < c.layers and sent_n < sent.len) {
+            // this much goes to the GPU now: it runs while the host gathers the engram rows (after layer 0, which
+            // reads none) and encodes the layers after
+            e.end();
+            m.order_at += 1;
+            cb.signalEvent(m.order.?, m.order_at); // the next part waits for this one's end: the buffers are untracked
+            cb.commit();
+            sent[sent_n] = cb;
+            sent_n += 1;
+            if (i == 0 and !ready) _ = try gatherEngram(m, s, segs, &dsts);
+            cb = m.queue.commandBuffer();
+            cb.waitForEvent(m.order.?, m.order_at);
+            e = cb.compute(.concurrent);
+        }
         if (dump) |d| { // the streams after each block: the buffers are untracked, so each block completes first
             x.flush();
             e.end();
@@ -991,6 +1025,15 @@ fn runSegs(m: *Model, s: *st.Scratch, segs: []const Seg, head: Head, dump: ?Dump
         if (profile) |p| p[11] += secs(a0, a1);
     };
     cb.wait();
+    var parts_ok = true;
+    for (sent[0..sent_n], 0..) |part, k| if (part.status() != .completed) {
+        if (part.failure()) |why| std.log.err("deepseek_v41: the forward's part {d} of {d} failed: {s}", .{ k, sent_n + 1, why });
+        parts_ok = false;
+    };
+    if (!parts_ok) {
+        if (cb.failure()) |why| std.log.err("deepseek_v41: the forward's last part: {s}", .{why});
+        return error.DeepseekGpuFailed;
+    }
     if (profile) |p| p[9] += cb.gpuSeconds();
     if (timing) |t| {
         var t_end: std.c.timespec = undefined;
