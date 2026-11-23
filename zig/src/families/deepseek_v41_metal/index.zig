@@ -254,7 +254,7 @@ fn indexKept(x: Enc, src: *const st.Source, groups: usize, ratio: usize, at: [2]
             x.buf(s.iw, r * c.index_heads * 2, 1);
             x.buf(src.keys, 0, 2);
             x.buf(s.scores, at[0], 3);
-            x.buf(s.keep, r * c.candidate_blocks * 4, 4);
+            x.buf(s.keep, (r + x.keep0) * c.candidate_blocks * 4, 4);
             x.args(args, 5);
             if (whole) |w| join(w, first);
             x.threads(.{ c.candidate_blocks * 32, n, 1 }, .{ 256, 1, 1 }); // a simdgroup a candidate block (8 keys)
@@ -270,7 +270,7 @@ fn indexKept(x: Enc, src: *const st.Source, groups: usize, ratio: usize, at: [2]
         if (whole == null or step == 2) {
             x.pipe("ds_kept_keys");
             x.buf(s.picks, r * st.picks * 4, 0);
-            x.buf(s.keep, r * c.candidate_blocks * 4, 1);
+            x.buf(s.keep, (r + x.keep0) * c.candidate_blocks * 4, 1);
             x.args(args, 2);
             if (whole) |w| join(w, first);
             x.threads(.{ st.picks, n, 1 }, .{ 256, 1, 1 });

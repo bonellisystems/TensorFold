@@ -702,6 +702,27 @@ struct CopyArgs {
   DST[size_t(p % a.ring) * a.width + g.x] = SRC[size_t(g.y) * a.width + g.x];
 }
 
+// ds_put_rows's inverse: rows of a ring at their positions, back out (a prompt pass's kept layer inputs).
+[[kernel]] void ds_take_rows(const device ushort* SRC [[buffer(0)]], const device int* POS [[buffer(1)]],
+                             device ushort* DST [[buffer(2)]], constant CopyArgs& a [[buffer(3)]],
+                             uint2 g [[thread_position_in_grid]]) {
+  const int p = POS[g.y];
+  const int at = a.ring > 0 ? p % a.ring : p;
+  DST[size_t(g.y) * a.width + g.x] = SRC[size_t(at) * a.width + g.x];
+}
+
+// Rows from one buffer to another as they are, `width` 16-bit words a row (SRC bound at its first row).
+[[kernel]] void ds_copy_rows(const device ushort* SRC [[buffer(0)]], device ushort* DST [[buffer(1)]],
+                             constant int& width [[buffer(2)]], uint2 g [[thread_position_in_grid]]) {
+  DST[size_t(g.y) * width + g.x] = SRC[size_t(g.y) * width + g.x];
+}
+
+// Positions first, first + 1, ...
+[[kernel]] void ds_iota(device int* POS [[buffer(0)]], constant int& first [[buffer(1)]],
+                        uint g [[thread_position_in_grid]]) {
+  POS[g] = first + int(g);
+}
+
 // ---------------------------------------------------------------- compressor
 
 struct PoolArgs {

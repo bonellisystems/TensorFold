@@ -60,6 +60,8 @@ pub const Metal = struct {
     draft_ms: f64 = 0,
     /// Prompt passes under way, a chunk a `prefillStepFn` call.
     fills: std.AutoHashMapUnmanaged(*lanes.Stream, Fill) = .empty,
+    /// A ring of kept layer inputs no prompt pass holds (`takeCarry`): the next pass's, without making one.
+    spare_carry: ?*st.Carry = null,
     /// TF_DS_ROUNDS: shared rounds' ms by part, logged every 50 (forward, picks, drafts, keep, between calls, chunks).
     stat: Stat = .{},
 
@@ -92,7 +94,9 @@ pub const Metal = struct {
     };
 
     /// A prompt pass's next row and its images' rows.
-    const Fill = struct { at: usize, vis: ?fwd.Vis };
+    /// A prompt pass: the rows in (`at`), the rows the decoder layers' windows are whole to (`dec_at`: behind `at`
+    /// while chunks go through the encoder alone), and those chunks' kept layer inputs.
+    const Fill = struct { at: usize, vis: ?fwd.Vis, dec_at: usize, carry: ?*st.Carry = null };
 
     pub fn init(gpa: std.mem.Allocator, model: *Model, options: Options) !*Metal {
         const out = try gpa.create(Metal);
@@ -124,6 +128,7 @@ pub const Metal = struct {
         if (std.c.getenv("TF_DS_NO_LONG_COPIES") != null) long_copies = false;
         if (std.c.getenv("TF_DS_NO_WIDE_PROMPTS") != null) fwd.wide_prompts = false;
         if (std.c.getenv("TF_DS_ALL_CHUNKS") != null) fwd.live_chunks = false;
+        if (std.c.getenv("TF_DS_FULL_DECODER") != null) fwd.tail_decoder = false;
         if (std.c.getenv("TF_DS_NO_STEP") != null) fwd.step_boundary = false;
         if (std.c.getenv("TF_DS_CPU_PICK") != null) fwd.gpu_pick = false;
         if (std.c.getenv("TF_DS_ONE_COMMIT") != null) fwd.commit_early = false;
@@ -160,8 +165,18 @@ pub const Metal = struct {
         }
         self.caches.deinit(self.gpa);
         var fills = self.fills.valueIterator();
-        while (fills.next()) |f| if (f.vis) |v| self.freeVis(v);
+        while (fills.next()) |f| {
+            if (f.vis) |v| self.freeVis(v);
+            if (f.carry) |k| {
+                k.deinit();
+                self.gpa.destroy(k);
+            }
+        }
         self.fills.deinit(self.gpa);
+        if (self.spare_carry) |k| {
+            k.deinit();
+            self.gpa.destroy(k);
+        }
         if (self.drafts) |*d| d.deinit();
         self.scratch.deinit();
         self.gpa.destroy(self);
@@ -477,6 +492,52 @@ pub const Metal = struct {
                 }
             }
             try self.latency(&cache);
+        }
+        if (std.c.getenv("TF_DS_TAIL_CHECK") != null) {
+            // a prompt pass with the decoder layers over a tail (runEncoder, runTail) against every layer over every
+            // row: the logits and the kept state (the windows' last 128 keys, the sources, the draft rings), byte for byte
+            const n = self.scratch.rows;
+            const carry = try self.takeCarry();
+            defer self.giveCarry(carry);
+            for ([_]usize{ 600, 1500, 3000, n, n + 1500, 2 * n + 40, 4 * n }) |len| {
+                const toks = try self.gpa.alloc(u32, len);
+                defer self.gpa.free(toks);
+                for (toks, 0..) |*id, i| id.* = @intCast((i * 7919 + 13 + len) % c.vocab);
+                var kept: [2]*snapshot.Snap = undefined;
+                var logits: [2][]u8 = undefined;
+                var ms: [2]f64 = undefined;
+                for (0..2) |turn| {
+                    var pass = try st.Cache.initWith(self.gpa, self.model.device, len + 64, true);
+                    defer pass.deinit();
+                    const t0 = now();
+                    var at: usize = 0;
+                    while (at < len) {
+                        const end = @min(len, at + n);
+                        if (turn == 0) {
+                            try fwd.runChunk(self.model, &self.scratch, &pass, toks[at..end], if (end == len) .last else .none, null, null);
+                        } else {
+                            try fwd.runEncoder(self.model, &self.scratch, &pass, toks[at..end], null, carry);
+                            if (end == len) {
+                                const rows = @min(len, st.tailRows(st.dec_first));
+                                try fwd.runTail(self.model, &self.scratch, &pass, toks[len - rows ..], carry, .last);
+                            }
+                        }
+                        at = end;
+                    }
+                    ms[turn] = now() - t0;
+                    kept[turn] = try snapshot.save(self.gpa, &pass, @intCast(len));
+                    logits[turn] = try self.gpa.dupe(u8, pass.logits.contents()[0 .. c.vocab * 2]);
+                }
+                defer for (kept, logits) |k, l| {
+                    snapshot.drop(self.gpa, k);
+                    self.gpa.free(l);
+                };
+                var state: usize = 0;
+                for (kept[0].bytes, kept[1].bytes) |u, v| state += @intFromBool(u != v);
+                var out: usize = 0;
+                for (logits[0], logits[1]) |u, v| out += @intFromBool(u != v);
+                std.log.info("deepseek_v41 tail check: {d} rows: every layer {d:.0} ms ({d:.0} tok/s), decoder over a tail {d:.0} ms ({d:.0} tok/s); {d} of {d} state bytes and {d} of {d} logit bytes differ", .{ len, ms[0], @as(f64, @floatFromInt(len)) * 1e3 / ms[0], ms[1], @as(f64, @floatFromInt(len)) * 1e3 / ms[1], state, kept[0].bytes.len, out, logits[0].len });
+            }
         }
         if (std.c.getenv("TF_DS_PROFILE_CHUNK") != null) { // a lone prompt chunk by section, at depth one chunk
             const n = self.scratch.rows;
@@ -1029,7 +1090,26 @@ pub const Metal = struct {
         const after = cut(stream, end, step, step > self.options.shared_chunk);
         const vis: ?*const fwd.Vis = if (fill.vis) |*v| v else null;
         const next: ?fwd.Next = if (after > end) .{ .tokens = ids[end..after], .vis = vis } else null;
-        try fwd.runChunk(self.model, &self.scratch, try self.cacheOf(stream), ids[fill.at..end], if (end == ids.len) .last else .none, vis, next);
+        const cache = try self.cacheOf(stream);
+        const head: fwd.Head = if (end == ids.len) .last else .none;
+        // the decoder's windows are read where the pass ends and where it keeps a state: only there do layers 20 on run,
+        // over a tail of the rows since they last did (`fwd.runTail`); a short span gains nothing and goes whole
+        const kept = stream.reuse.hook != null and std.mem.indexOfScalar(u32, stream.reuse.marks, @intCast(end)) != null;
+        const whole = end == ids.len or kept;
+        const tail = fwd.tail_decoder and vis == null and self.scratch.rows >= st.tailRows(st.dec_first) and
+            (fill.dec_at != fill.at or !whole or end - fill.dec_at > fwd.tail_min);
+        if (tail) {
+            if (fill.carry == null) fill.carry = try self.takeCarry();
+            try fwd.runEncoder(self.model, &self.scratch, cache, ids[fill.at..end], next, fill.carry.?);
+            if (whole) {
+                const rows = @min(end - fill.dec_at, st.tailRows(st.dec_first));
+                try fwd.runTail(self.model, &self.scratch, cache, ids[end - rows .. end], fill.carry.?, head);
+                fill.dec_at = end;
+            }
+        } else {
+            try fwd.runChunk(self.model, &self.scratch, cache, ids[fill.at..end], head, vis, next);
+            fill.dec_at = end;
+        }
         fill.at = end;
         stream.fill_at.store(@intCast(end), .monotonic);
         if (stream.reuse.hook) |hk| if (std.mem.indexOfScalar(u32, stream.reuse.marks, @intCast(end)) != null)
@@ -1089,14 +1169,36 @@ pub const Metal = struct {
             if (vis) |v| self.freeVis(v);
             return e;
         };
-        got.value_ptr.* = .{ .at = at, .vis = vis };
+        got.value_ptr.* = .{ .at = at, .vis = vis, .dec_at = at };
         return got.value_ptr;
+    }
+
+    /// A prompt pass's ring of kept layer inputs: the spare one when it is free, else a new one.
+    fn takeCarry(self: *Metal) !*st.Carry {
+        if (self.spare_carry) |k| {
+            self.spare_carry = null;
+            return k;
+        }
+        const k = try self.gpa.create(st.Carry);
+        errdefer self.gpa.destroy(k);
+        k.* = try st.Carry.init(self.gpa, self.model.device);
+        return k;
+    }
+
+    fn giveCarry(self: *Metal, k: *st.Carry) void {
+        if (self.spare_carry == null) {
+            self.spare_carry = k;
+            return;
+        }
+        k.deinit();
+        self.gpa.destroy(k);
     }
 
     /// The stream's prompt pass is over: its images' rows are freed.
     fn endFill(self: *Metal, stream: *lanes.Stream) void {
         const entry = self.fills.fetchRemove(stream) orelse return;
         if (entry.value.vis) |v| self.freeVis(v);
+        if (entry.value.carry) |k| self.giveCarry(k);
     }
 
     fn freeVis(self: *Metal, v: fwd.Vis) void {

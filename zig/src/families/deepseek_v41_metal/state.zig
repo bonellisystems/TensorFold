@@ -22,6 +22,42 @@ pub const score_budget = 768 << 20;
 /// A wide round's projections in depth stretches: the stretches' fp32 sums, two projections' side by side (bytes).
 pub const parts_bytes = 256 << 20;
 
+/// The first decoder layer: the last KV source. Layers from here on hold only their window keys (the compressed keys
+/// they read are this layer's, made from its inputs), so a prompt pass needs them over a tail of its rows alone.
+pub const dec_first = c.kv_sources[c.kv_sources.len - 1];
+comptime {
+    for (c.engram_layers) |l| std.debug.assert(l < dec_first);
+    std.debug.assert(c.candidate_source >= dec_first);
+    std.debug.assert(tailRows(dec_first) <= max_rows);
+}
+
+/// The rows before a prompt pass's end that layer `layer` (a decoder layer) takes for the last row's logits and every
+/// later layer's last 128 window keys to be whole: a row's window reaches 127 rows back in its layer's inputs, so
+/// each layer needs 127 rows more than the one above it, the last layer the window itself.
+pub fn tailRows(layer: usize) usize {
+    return (c.window - 1) * (c.layers - layer) + 1;
+}
+
+/// A prompt pass's inputs to layer `dec_first` by position (rings, as the windows): the four streams (bf16
+/// [ring, 4, 5120]) and the collapse carried into the layer (f32 [ring, 4]). `runTail` takes its rows from here.
+pub const Carry = struct {
+    memory: Storage,
+    x: mtl.Buffer,
+    pre: mtl.Buffer,
+
+    pub fn init(gpa: std.mem.Allocator, device: mtl.Device) !Carry {
+        var out: Carry = .{ .memory = .{ .gpa = gpa, .device = device }, .x = undefined, .pre = undefined };
+        errdefer out.memory.deinit();
+        out.x = try out.memory.alloc(ring * c.hc * c.hidden * 2);
+        out.pre = try out.memory.alloc(ring * c.hc * 4);
+        return out;
+    }
+
+    pub fn deinit(self: *Carry) void {
+        self.memory.deinit();
+    }
+};
+
 pub const Storage = struct {
     gpa: std.mem.Allocator,
     device: mtl.Device,

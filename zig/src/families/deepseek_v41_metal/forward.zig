@@ -195,6 +195,18 @@ pub var live_chunks = true;
 /// Draft rows (five a stream) from which a wide engine's draft round takes the tensor units.
 pub var wide_draft_rows: usize = 40;
 
+/// A prompt pass's decoder layers (`st.dec_first` on) run once over a tail of rows, where the pass ends or keeps a state
+/// (`runEncoder`, `runTail`), not over every row of every chunk: they hold only their window keys, so the result is
+/// the same. TF_DS_FULL_DECODER: every layer over every row, as before.
+pub var tail_decoder = true;
+/// Decoder layers that share their rows in a tail (an index source and the layers that read its picks).
+const tail_set = 4;
+comptime {
+    for (c.index_sources) |l| if (l >= st.dec_first) std.debug.assert((l - st.dec_first) % tail_set == 0);
+}
+/// A span of at most this many rows gains nothing from a tail: no decoder layer would drop a row.
+pub const tail_min = st.tailRows(c.layers - tail_set);
+
 /// The chunk after this call's, its engram rows gathered on the host while this one runs on the GPU (`runChunk`).
 pub const Next = struct { tokens: []const u32, vis: ?*const Vis = null };
 
@@ -212,6 +224,7 @@ pub const Enc = struct {
     comp_off: usize = 0, // a draft stream's view: where its own keys start in the compressed keys `attend` reads
     split: bool = false, // a wide round: tensor-unit projections in depth stretches (their sums' order is then their own)
     few: bool = false, // a wide round or a wide engine's prompt chunk: experts of few slots on the row kernels (`hybrid`)
+    keep0: usize = 0, // a prompt pass's tail: the rows dropped since the candidate source made `keep` (its rows stay put)
 
     /// The view of one stream's rows: its position, its scratch rows.
     pub fn of(self: Enc, g: Seg) Enc {
@@ -853,12 +866,18 @@ pub fn run(m: *Model, s: *st.Scratch, cache: *st.Cache, tokens: []const u32, hea
 
 /// `run` over prompt rows that may lie in image spans (`vis`): their rows are the tower's, not the token embedding.
 pub fn runWith(m: *Model, s: *st.Scratch, cache: *st.Cache, tokens: []const u32, head: Head, dump: ?Dump, vis: ?*const Vis) !void {
-    return runSegs(m, s, &.{.{ .cache = cache, .tokens = tokens }}, head, dump, vis, null, false);
+    return runSegs(m, s, &.{.{ .cache = cache, .tokens = tokens }}, head, dump, vis, null, false, null);
 }
 
 /// `runWith` for a prompt pass's chunk: `next`, the chunk after it, has its engram rows gathered while this one runs.
 pub fn runChunk(m: *Model, s: *st.Scratch, cache: *st.Cache, tokens: []const u32, head: Head, vis: ?*const Vis, next: ?Next) !void {
-    return runSegs(m, s, &.{.{ .cache = cache, .tokens = tokens }}, head, null, vis, next, false);
+    return runSegs(m, s, &.{.{ .cache = cache, .tokens = tokens }}, head, null, vis, next, false, null);
+}
+
+/// A prompt pass's chunk through the encoder layers alone: every row's state below `st.dec_first`, that layer's
+/// compressed keys, and its inputs kept in `carry` for `runTail`. The decoder's windows are not touched.
+pub fn runEncoder(m: *Model, s: *st.Scratch, cache: *st.Cache, tokens: []const u32, next: ?Next, carry: *st.Carry) !void {
+    return runSegs(m, s, &.{.{ .cache = cache, .tokens = tokens }}, .none, null, null, next, false, carry);
 }
 
 /// A stream's rows in a forward: its cache, its tokens, from scratch row `r0` (the rows of the streams before it).
@@ -866,17 +885,18 @@ pub const Seg = struct { cache: *st.Cache, tokens: []const u32, r0: usize = 0 };
 
 /// Several streams' rows in one forward, each stream's attention on its own rows (row kernels: each matches alone).
 pub fn many(m: *Model, s: *st.Scratch, segs: []const Seg, head: Head) !void {
-    return runSegs(m, s, segs, head, null, null, null, false);
+    return runSegs(m, s, segs, head, null, null, null, false, null);
 }
 
 /// Several streams' whole prompts in one pass on the tensor units, as each alone takes them (each of `nax_rows`
 /// rows or more): every stream's last row's logits to its cache.
 pub fn manyPrompts(m: *Model, s: *st.Scratch, segs: []const Seg) !void {
     for (segs) |g| if (g.tokens.len < nax_rows) return error.DeepseekSharedForward;
-    return runSegs(m, s, segs, .lasts, null, null, null, true);
+    return runSegs(m, s, segs, .lasts, null, null, null, true, null);
 }
 
-fn runSegs(m: *Model, s: *st.Scratch, segs: []const Seg, head: Head, dump: ?Dump, vis: ?*const Vis, next: ?Next, prompts: bool) !void {
+fn runSegs(m: *Model, s: *st.Scratch, segs: []const Seg, head: Head, dump: ?Dump, vis: ?*const Vis, next: ?Next, prompts: bool, carry: ?*st.Carry) !void {
+    if (carry != null and (segs.len != 1 or head != .none or dump != null or vis != null)) return error.DeepseekSharedForward;
     var rows: usize = 0;
     for (segs) |g| {
         if (g.r0 != rows or g.tokens.len == 0 or g.tokens.len > st.max_rows) return error.DeepseekRowsExceeded;
@@ -951,6 +971,19 @@ fn runSegs(m: *Model, s: *st.Scratch, segs: []const Seg, head: Head, dump: ?Dump
         if (g.cache.stage_rings == null) break false;
     } else true;
     for (&w.layers, 0..) |*l, i| {
+        if (carry) |keep| if (i == st.dec_first) {
+            // the decoder layers wait for the pass's end (`runTail`): this layer's inputs are kept by position, and its
+            // compressor, the last KV source's, takes every row now (the boundary as the layer itself takes it)
+            x.flush();
+            x.put(s.x, s.pos, keep.x, rows, c.hc * c.hidden, st.ring);
+            x.with();
+            x.putF32(s.pre[0], s.pos, keep.pre, rows, c.hc, st.ring);
+            x.boundary(l.hc_attn, s.pre[0], s.pre[1], l.attn_norm);
+            try x.cut(0);
+            try idx.compress(x, c.kv_sources.len - 1, c.ratios[i], l.attn.compressor.?, l.attn.indexer.?, m.freq(i));
+            try x.cut(2);
+            break;
+        };
         if (drafting) if (std.mem.indexOfScalar(usize, &c.draft_targets, i)) |t| {
             // the draft head reads its target layers' attention inputs: the mean of the four streams
             x.flush();
@@ -993,10 +1026,10 @@ fn runSegs(m: *Model, s: *st.Scratch, segs: []const Seg, head: Head, dump: ?Dump
             e = cb.compute(.concurrent);
         }
     }
-    if (drafting) dspark.condition(x);
+    if (drafting and carry == null) dspark.condition(x);
     try x.cut(0);
     // the last block's FFN pre collapses the streams for the head
-    x.boundary(null, s.pre[0], s.pre[1], w.norm);
+    if (carry == null) x.boundary(null, s.pre[0], s.pre[1], w.norm);
     switch (head) {
         .none => {},
         .last => x.linear(w.head, s.normed, (rows - 1) * c.hidden * 2, s.logits, 0, 1),
@@ -1057,6 +1090,129 @@ fn runSegs(m: *Model, s: *st.Scratch, segs: []const Seg, head: Head, dump: ?Dump
         g.cache.last_rows = n;
         g.cache.last_r0 = g.r0;
     }
+}
+
+/// A prompt pass's decoder layers, once: where the pass ends, or where it keeps a state. `cache` holds the encoder's
+/// state up to its `len` (`runEncoder`); the decoder's windows were whole `span` rows before that (the pass's start,
+/// or its last tail). `tokens`: the prompt's last rows, as many as the tail takes (min(span, tailRows(dec_first))).
+///
+/// Layers from `st.dec_first` on hold only their window keys, and a row's window reaches 127 rows back in its layer's
+/// inputs. So layer L takes the last `st.tailRows(L)` rows (the first of them see too little of their windows and
+/// come out wrong, which is all that reads them: the rows the next set keeps are whole), down to the last layer's
+/// 128 window keys and the last row's logits. A span no longer than a set's rows drops none there: every row since
+/// the windows were whole, over those windows. Sets of `tail_set` layers share their rows, so an index source's
+/// picks stay beside the rows it made them for.
+pub fn runTail(m: *Model, s: *st.Scratch, cache: *st.Cache, tokens: []const u32, carry: *st.Carry, head: Head) !void {
+    comptime {
+        for (c.draft_targets) |t| std.debug.assert(t >= c.layers - tail_set);
+    }
+    const end = cache.len;
+    const n0 = tokens.len;
+    if (n0 == 0 or n0 > s.rows or n0 > end or n0 > st.tailRows(st.dec_first) or head == .all or head == .lasts) return error.DeepseekRowsExceeded;
+    const pool = mtl.objc.Pool.push();
+    defer pool.pop();
+    defer cache.len = end; // the encoder is at `end`; while the tail is encoded, the cache reads as its rows' start
+
+    for (s.pos.slice(i32, n0), 0..) |*p, i| p.* = @intCast(end - n0 + i);
+    @memset(s.img.slice(i32, n0), 0); // a pass with images takes no tail
+    @memset(s.img_code.slice(i32, n0), -1);
+
+    var t_start: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &t_start);
+    var cb = m.queue.commandBuffer();
+    const w = &m.weights;
+    var e = cb.compute(.concurrent);
+    pending_expand = false;
+    clearMixes();
+    pending_topk = 0;
+    const wide_chunk = wide and wide_prompts and n0 >= nax_rows;
+    var seg = [1]Seg{.{ .cache = cache, .tokens = tokens }};
+    var x: Enc = .{ .ep = &e, .cbp = &cb, .m = m, .s = s, .rows = n0, .base = end - n0, .units = n0 >= nax_rows, .segs = &seg, .split = wide_chunk and split_depth, .few = wide_chunk };
+    // the rows' layer inputs back from their rings
+    x.pipe("ds_take_rows");
+    x.buf(carry.x, 0, 0);
+    x.buf(s.pos, 0, 1);
+    x.buf(s.x, 0, 2);
+    x.args(CopyArgs{ .width = c.hc * c.hidden, .ring = st.ring }, 3);
+    x.threads(.{ c.hc * c.hidden, n0, 1 }, .{ 256, 1, 1 });
+    x.with();
+    x.pipe("ds_take_rows");
+    x.buf(carry.pre, 0, 0);
+    x.buf(s.pos, 0, 1);
+    x.buf(s.pre[0], 0, 2);
+    x.args(CopyArgs{ .width = c.hc * 2, .ring = st.ring }, 3);
+    x.threads(.{ c.hc * 2, n0, 1 }, .{ c.hc * 2, 1, 1 });
+
+    const drafting = w.stages != null and cache.stage_rings != null;
+    for (w.layers[st.dec_first..], st.dec_first..) |*l, i| {
+        if ((i - st.dec_first) % tail_set == 0) {
+            const want = @min(x.rows, st.tailRows(i));
+            if (want < x.rows) {
+                // this set's rows to the front: the streams, the carried collapse, the positions
+                const d = x.rows - want;
+                x.flush();
+                x.pipe("ds_copy_rows");
+                x.buf(s.x, d * c.hc * c.hidden * 2, 0);
+                x.buf(s.x2, 0, 1);
+                x.args(@as(i32, c.hc * c.hidden), 2);
+                x.threads(.{ c.hc * c.hidden, want, 1 }, .{ 256, 1, 1 });
+                x.with();
+                x.pipe("ds_copy_rows");
+                x.buf(s.pre[0], d * c.hc * 4, 0);
+                x.buf(s.pre[1], 0, 1);
+                x.args(@as(i32, c.hc * 2), 2);
+                x.threads(.{ c.hc * 2, want, 1 }, .{ c.hc * 2, 1, 1 });
+                x.with();
+                x.pipe("ds_iota");
+                x.buf(s.pos, 0, 0);
+                x.args(@as(i32, @intCast(end - want)), 1);
+                x.threads(.{ want, 1, 1 }, .{ @min(want, 256), 1, 1 });
+                std.mem.swap(Buffer, &s.x, &s.x2);
+                std.mem.swap(Buffer, &s.pre[0], &s.pre[1]);
+                x.keep0 += d;
+                x.rows = want;
+                x.base = end - want;
+                seg[0].tokens = tokens[n0 - want ..];
+            }
+            cache.len = x.base;
+        }
+        if (drafting) if (std.mem.indexOfScalar(usize, &c.draft_targets, i)) |t| {
+            x.flush();
+            x.pipe("ds_stream_mean");
+            x.buf(s.x, 0, 0);
+            x.buf(s.mh, 0, 1);
+            x.args([2]i32{ @intCast(t * c.hidden), @intCast(c.draft_targets.len * c.hidden) }, 2);
+            x.threads(.{ c.hidden, x.rows, 1 }, .{ 256, 1, 1 });
+        };
+        try layer.block(x, i, l);
+    }
+    if (drafting) dspark.condition(x);
+    try x.cut(0);
+    if (head == .last) {
+        x.boundary(null, s.pre[0], s.pre[1], w.norm);
+        x.linear(w.head, s.normed, (x.rows - 1) * c.hidden * 2, s.logits, 0, 1);
+    }
+    e.end();
+    var t_commit: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &t_commit);
+    cb.commit();
+    cb.wait();
+    if (profile) |p| p[9] += cb.gpuSeconds();
+    if (timing) |t| {
+        var t_end: std.c.timespec = undefined;
+        _ = std.c.clock_gettime(.MONOTONIC, &t_end);
+        t[0] += secs(t_start, t_commit);
+        t[1] += cb.gpuSeconds();
+        t[2] += secs(t_start, t_end);
+    }
+    if (cb.status() != .completed) {
+        if (cb.failure()) |why| std.log.err("deepseek_v41: a prompt pass's tail failed: {s}", .{why});
+        return error.DeepseekGpuFailed;
+    }
+    if (head == .last) @memcpy(cache.logits.contents()[0 .. c.vocab * 2], s.logits.contents()[0 .. c.vocab * 2]);
+    cache.last_start = end - x.rows;
+    cache.last_rows = x.rows;
+    cache.last_r0 = 0;
 }
 
 fn secs(a: std.c.timespec, b: std.c.timespec) f64 {
