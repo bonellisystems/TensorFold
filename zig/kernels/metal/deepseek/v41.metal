@@ -411,6 +411,57 @@ template [[host_name("ds_hc_collapse")]] [[kernel]] decltype(ds_hc_boundary<fals
   if (act) COMB_OUT[r * S * S + lane] = cm;
 }
 
+// Each row's greatest logit's index (the lowest among equals), or ~0 when one of its logits is not finite (the host
+// then reads the row itself): a threadgroup of 1024 a row, a thread every 1024th logit.
+[[kernel]] void ds_argmax(const device bfloat* L [[buffer(0)]], device uint* OUT [[buffer(1)]],
+                          constant int& n [[buffer(2)]], uint r [[threadgroup_position_in_grid]],
+                          uint t [[thread_position_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                          uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float bv[32];
+  threadgroup uint bi[32];
+  threadgroup uint bad[32];
+  const device bfloat* l = L + size_t(r) * n;
+  float v = -INFINITY;
+  uint id = 0xFFFFFFFFu;
+  uint nf = 0u;
+  for (int i = int(t); i < n; i += 1024) {
+    const bfloat h = l[i];
+    if ((as_type<ushort>(h) & 0x7f80) == 0x7f80) nf = 1u;
+    const float x = float(h);
+    if (x > v) {
+      v = x;
+      id = uint(i);
+    }
+  }
+  for (ushort o = 16; o > 0; o >>= 1) {
+    const float ov = simd_shuffle_xor(v, o);
+    const uint oi = simd_shuffle_xor(id, o);
+    if (ov > v || (ov == v && oi < id)) {
+      v = ov;
+      id = oi;
+    }
+  }
+  nf = simd_or(nf);
+  if (lane == 0) {
+    bv[sg] = v;
+    bi[sg] = id;
+    bad[sg] = nf;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (t == 0) {
+    float b = bv[0];
+    uint k = bi[0], f = bad[0];
+    for (int g = 1; g < 32; g++) {
+      f |= bad[g];
+      if (bv[g] > b || (bv[g] == b && bi[g] < k)) {
+        b = bv[g];
+        k = bi[g];
+      }
+    }
+    OUT[r] = f != 0u ? 0xFFFFFFFFu : k;
+  }
+}
+
 // ---------------------------------------------------------------- norms, projections, rope, quantize steps
 
 struct RowsArgs {

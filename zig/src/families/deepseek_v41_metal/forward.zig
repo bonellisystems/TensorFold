@@ -146,6 +146,8 @@ const memory_bytes_us: f64 = 945e3;
 pub var reroute_keep: u32 = 0;
 pub var reroute_among: u32 = 12;
 pub var reroute_rows: usize = 9;
+/// A window's greedy tokens picked on the GPU after the head (TF_DS_CPU_PICK: the host scans each row's logits).
+pub var gpu_pick = true;
 /// A boundary under `mix_rows` rows as one stage (ds_hc_step: expand, collapse, norm), its mixes' sums and split
 /// beside the two stages that follow (`Enc.mixNow`, `Enc.splitNow`; TF_DS_NO_STEP: the two stages of the control).
 pub var step_boundary = true;
@@ -964,7 +966,16 @@ fn runSegs(m: *Model, s: *st.Scratch, segs: []const Seg, head: Head, dump: ?Dump
     switch (head) {
         .none => {},
         .last => x.linear(w.head, s.normed, (rows - 1) * c.hidden * 2, s.logits, 0, 1),
-        .all => x.linear(w.head, s.normed, 0, s.logits, 0, rows),
+        .all => {
+            x.linear(w.head, s.normed, 0, s.logits, 0, rows);
+            if (gpu_pick) { // each row's greedy token found here: the host reads four bytes a row, not its 129,280 logits
+                x.pipe("ds_argmax");
+                x.buf(s.logits, 0, 0);
+                x.buf(s.argmax, 0, 1);
+                x.args(@as(i32, c.vocab), 2);
+                x.groups(.{ rows, 1, 1 }, .{ 1024, 1, 1 });
+            }
+        },
         .lasts => for (segs, 0..) |g, i| x.linear(w.head, s.normed, (g.r0 + g.tokens.len - 1) * c.hidden * 2, s.logits, i * c.vocab * 2, 1),
     }
     e.end();

@@ -66,7 +66,17 @@ pub const Model = struct {
             const cpus = std.Thread.getCpuCount() catch 8;
             var made: usize = 0;
             var bytes: usize = 0;
-            for (&m.weights.layers) |*l| for ([_]*row.Experts{ &l.moe.w1, &l.moe.w3, &l.moe.w2 }) |x| {
+            var moes: [cfg.layers + cfg.stages]*weights.Moe = undefined;
+            var nm: usize = 0;
+            for (&m.weights.layers) |*l| {
+                moes[nm] = &l.moe;
+                nm += 1;
+            }
+            if (m.weights.stages) |*stages| for (stages) |*st| { // the DSpark stages' experts too
+                moes[nm] = &st.block.moe;
+                nm += 1;
+            };
+            for (moes[0..nm]) |mo| for ([_]*row.Experts{ &mo.w1, &mo.w3, &mo.w2 }) |x| {
                 if (x.one.bits != 2 and x.one.bits != 3) continue;
                 row.encodePairs(gpa, m.device, x, cpus) catch continue;
                 if (x.codes) |cd| {
@@ -95,6 +105,10 @@ pub const Model = struct {
 
     pub fn deinit(m: *Model) void {
         for (&m.weights.layers) |*l| for ([_]*row.Experts{ &l.moe.w1, &l.moe.w3, &l.moe.w2 }) |x| {
+            if (x.codes) |b| b.deinit();
+            if (x.table) |b| b.deinit();
+        };
+        if (m.weights.stages) |*stages| for (stages) |*st| for ([_]*row.Experts{ &st.block.moe.w1, &st.block.moe.w3, &st.block.moe.w2 }) |x| {
             if (x.codes) |b| b.deinit();
             if (x.table) |b| b.deinit();
         };

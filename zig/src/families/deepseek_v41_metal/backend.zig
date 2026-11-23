@@ -125,6 +125,7 @@ pub const Metal = struct {
         if (std.c.getenv("TF_DS_NO_WIDE_PROMPTS") != null) fwd.wide_prompts = false;
         if (std.c.getenv("TF_DS_ALL_CHUNKS") != null) fwd.live_chunks = false;
         if (std.c.getenv("TF_DS_NO_STEP") != null) fwd.step_boundary = false;
+        if (std.c.getenv("TF_DS_CPU_PICK") != null) fwd.gpu_pick = false;
         if (std.c.getenv("TF_DS_MIX_ROWS")) |v| fwd.mix_rows = std.fmt.parseInt(usize, std.mem.span(v), 10) catch fwd.mix_rows;
         if (std.c.getenv("TF_DS_ROUTER_ROWS")) |v| fwd.router_rows = std.fmt.parseInt(usize, std.mem.span(v), 10) catch fwd.router_rows;
         if (std.c.getenv("TF_DS_REROUTE")) |v| { // keep,among,rows (lossy): "4,12,9" is pico-dgx-ds4's setting
@@ -1166,9 +1167,12 @@ pub const Metal = struct {
         for (windows, out, segs[0..windows.len]) |w, o, g| {
             const rows = g.tokens.len;
             const logits = self.scratch.logits.slice(u16, (g.r0 + rows) * c.vocab)[g.r0 * c.vocab ..];
+            const greedy = if (w.stream.sampling) |x| x.temperature <= 0 else true;
+            const found = self.scratch.argmax.slice(u32, g.r0 + rows)[g.r0..];
             for (o.sampled, w.positions, 0..) |*t, p, r| {
                 const mask = if (w.masks.len > 0) w.masks[r * mask_words ..][0..mask_words] else &.{};
-                t.* = try pick(self.gpa, logits[r * c.vocab ..][0..c.vocab], w.stream.sampling, p, mask);
+                // greedy and unmasked: the forward's own pick (the same token: the greatest logit, the lowest index on ties)
+                t.* = if (fwd.gpu_pick and greedy and mask.len == 0 and found[r] < c.vocab) found[r] else try pick(self.gpa, logits[r * c.vocab ..][0..c.vocab], w.stream.sampling, p, mask);
             }
             @memcpy(o.drafts, g.tokens[1..rows]);
             g.cache.held_n = 0;
