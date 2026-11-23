@@ -117,9 +117,13 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
         // the scales and biases a byte a group when the load coded them (the same values: fewer bytes a tile's step)
         const pc: ?am.Pipes = if (fp4) p_bf else if (row.coded and mo.w1.codes != null and mo.w3.codes != null and mo.w2.codes != null) x.m.kernels.nax_coded[mo.w1.one.bits] else null;
         const by_code = pc != null;
-        const p = pc orelse p8 orelse p_bf;
+        // fp4 with its rows' least scales at hand: the scales folded into the codes, x's scale a `fold_cols` columns
+        const fold: ?am.Pipes = if (fp4 and mo.w1.fold != null and mo.w3.fold != null and mo.w2.fold != null) x.m.kernels.nax_fp4f else null;
+        const folded = fold != null;
+        const p = fold orelse pc orelse p8 orelse p_bf;
         const int8 = p8 != null;
-        const eg: u32 = @intCast(mo.w1.one.group); // the experts' group: the row sums' and x's int8 scales' columns
+        // the experts' group (the row sums' and x's int8 scales' columns); folded: the columns a scale of x
+        const eg: u32 = if (folded) @import("kernels.zig").fold_cols else @intCast(mo.w1.one.group);
         // a prompt chunk: slots sorted by expert, each expert's rows through its weights once on the tensor units
         const blocks = (slots + st.sort_block - 1) / st.sort_block;
         // a wide round's experts with few slots go to the row kernels (the ALUs), beside the tensor units' tiles
@@ -169,8 +173,8 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
         x.fence();
         if (int8) am.bindScales(e, xa);
         if (counted) {
-            am.gatherGluWeightedCounted(e, p, if (int8) xq else normed, sums, fwd.matrixOf(mo.w1, by_code), fwd.matrixOf(mo.w3, by_code), offs, order, fwd.Ref{ .buf = s.wsort }, act, @intCast(slots), pk, @intCast(topk), c.swiglu_limit, fwd.Ref{ .buf = s.tile_counts });
-        } else am.gatherGluWeighted(e, p, if (int8) xq else normed, sums, fwd.matrixOf(mo.w1, by_code), fwd.matrixOf(mo.w3, by_code), offs, order, fwd.Ref{ .buf = s.wsort }, act, @intCast(slots), pk, @intCast(topk), c.swiglu_limit);
+            am.gatherGluWeightedCounted(e, p, if (int8) xq else normed, sums, fwd.matrixFor(mo.w1, by_code, folded), fwd.matrixFor(mo.w3, by_code, folded), offs, order, fwd.Ref{ .buf = s.wsort }, act, @intCast(slots), pk, @intCast(topk), c.swiglu_limit, fwd.Ref{ .buf = s.tile_counts });
+        } else am.gatherGluWeighted(e, p, if (int8) xq else normed, sums, fwd.matrixFor(mo.w1, by_code, folded), fwd.matrixFor(mo.w3, by_code, folded), offs, order, fwd.Ref{ .buf = s.wsort }, act, @intCast(slots), pk, @intCast(topk), c.swiglu_limit);
         if (few > 0) {
             x.with();
             x.grouped(mo.w1, slots, s.normed, s.units, s.gate, false);
@@ -186,8 +190,8 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
         x.fence();
         if (int8) am.bindScales(e, xa);
         if (counted) {
-            am.gatherToCounted(e, p, if (int8) xq else act, sums, fwd.matrixOf(mo.w2, by_code), offs, fwd.Ref{ .buf = s.experts }, order, @intCast(slots), pk, fwd.Ref{ .buf = s.tile_counts, .off = 12 });
-        } else am.gatherTo(e, p, if (int8) xq else act, sums, fwd.matrixOf(mo.w2, by_code), offs, fwd.Ref{ .buf = s.experts }, order, @intCast(slots), pk);
+            am.gatherToCounted(e, p, if (int8) xq else act, sums, fwd.matrixFor(mo.w2, by_code, folded), offs, fwd.Ref{ .buf = s.experts }, order, @intCast(slots), pk, fwd.Ref{ .buf = s.tile_counts, .off = 12 });
+        } else am.gatherTo(e, p, if (int8) xq else act, sums, fwd.matrixFor(mo.w2, by_code, folded), offs, fwd.Ref{ .buf = s.experts }, order, @intCast(slots), pk);
         if (few > 0) {
             x.with();
             x.grouped(mo.w2, slots, s.gate, s.units, s.experts, true);

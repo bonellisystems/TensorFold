@@ -191,5 +191,24 @@ template <typename A, typename C>
   }
   if (lane == 0) OUT[(long(tg.y) * 64 + tg.x) * 4 + s] = float(lo[0]) + float(hi[0]);
 }
+// The same with a bf16 left operand and an int8 right one (fp32 sums): x as it is against int8 codes.
+[[kernel]] void ds_nax_peak_mx(device float* OUT [[buffer(0)]], constant int& reps [[buffer(1)]],
+                               uint lane [[thread_index_in_simdgroup]], uint s [[simdgroup_index_in_threadgroup]],
+                               uint2 tg [[threadgroup_position_in_grid]]) {
+  frag<bfloat> a;
+  frag<int8_t> b0, b1;
+  TF_UNROLL
+  for (short e = 0; e < 8; e++) {
+    a[e] = bfloat(float(int((lane + e) & 3)) * 0.25f);
+    b0[e] = int8_t(int((lane * 3 + e) & 3));
+    b1[e] = int8_t(1);
+  }
+  frag<float> lo = frag<float>(0), hi = frag<float>(0);
+  for (int r = 0; r < reps; r++) {
+    TF_UNROLL
+    for (short t = 0; t < 8; t++) mma_16x32<false, true>(lo, hi, a, b0, b1);
+  }
+  if (lane == 0) OUT[(long(tg.y) * 64 + tg.x) * 4 + s] = lo[0] + hi[0];
+}
 template [[host_name("ds_nax_peak_bf")]] [[kernel]] decltype(ds_nax_peak<bfloat, float>) ds_nax_peak<bfloat, float>;
 template [[host_name("ds_nax_peak_i8")]] [[kernel]] decltype(ds_nax_peak<int8_t, int32_t>) ds_nax_peak<int8_t, int32_t>;

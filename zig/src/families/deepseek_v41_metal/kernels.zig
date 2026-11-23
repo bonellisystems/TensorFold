@@ -24,6 +24,11 @@ pub const names = [_][:0]const u8{
 
 /// A prompt chunk's routed experts in int8 (x a 32 columns and the codes as int8, int32 sums); set before loading.
 pub var int8_experts = true;
+/// The int8 experts' columns a scale of x: 64, a scale step a weight group (TF_DS_QG=32: two, each half its own scale).
+pub var int8_cols: u8 = 64;
+
+/// The folded fp4 experts' columns a scale of x (64, 128 or 256; 0: the form with a step a group; TF_DS_FOLD).
+pub var fold_cols: u16 = 256;
 
 pub const Kernels = struct {
     pipelines: [names.len]mtl.Pipeline,
@@ -38,10 +43,12 @@ pub const Kernels = struct {
     nax_coded: [9]?am.Pipes = @splat(null),
     /// The routed experts' form over the release's fp4 codes (config's {"mode": "fp4"} stacks); null without them.
     nax_fp4: ?am.Pipes = null,
+    /// `nax_fp4` with each row's scales folded into its codes (core/affine_mm's `fold`); null without them or when off.
+    nax_fp4f: ?am.Pipes = null,
     /// A prompt chunk's attention on the tensor units (v41_attend_nax.metal); null without them.
     attend_nax: ?mtl.Pipeline = null,
     /// A check's kernels: the tensor units' multiply-accumulates alone, bf16 and int8 (TF_DS_LAT).
-    nax_peak: [2]?mtl.Pipeline = .{ null, null },
+    nax_peak: [3]?mtl.Pipeline = .{ null, null, null },
     /// A prompt chunk's index scores on the tensor units (v41_index_nax.metal); null without them.
     index_nax: ?mtl.Pipeline = null,
     /// core/simd_qmm_bits: a window's dense projections on 8-row simdgroup-matrix tiles, a scalar twin at 1-2 rows.
@@ -67,6 +74,7 @@ pub const Kernels = struct {
         for (self.nax_coded) |set| if (set) |pipes| for (pipes) |p| p.deinit();
         for (self.nax_f32) |set| if (set) |pipes| for (pipes) |p| p.deinit();
         if (self.nax_fp4) |pipes| for (pipes) |p| p.deinit();
+        if (self.nax_fp4f) |pipes| for (pipes) |p| p.deinit();
         if (self.attend_nax) |p| p.deinit();
         for (self.nax_peak) |q| if (q) |p| p.deinit();
         if (self.index_nax) |p| p.deinit();
@@ -116,6 +124,7 @@ pub fn load(device: mtl.Device, config: *const cfg.Config, block_dense: cfg.Widt
     out.nax_coded = @splat(null);
     out.nax_f32 = @splat(null);
     out.nax_fp4 = null;
+    out.nax_fp4f = null;
     out.attend_nax = null;
     out.index_nax = null;
     if (device.tensorUnits()) {
@@ -140,7 +149,7 @@ pub fn load(device: mtl.Device, config: *const cfg.Config, block_dense: cfg.Widt
         const nax_lib = try mtl.Library.fromSource(device, src, mtl.CompileOptions.mlx());
         defer nax_lib.deinit();
         out.attend_nax = try mtl.Pipeline.init(device, nax_lib, "ds_attend_nax", false);
-        out.nax_peak = .{ mtl.Pipeline.init(device, nax_lib, "ds_nax_peak_bf", false) catch null, mtl.Pipeline.init(device, nax_lib, "ds_nax_peak_i8", false) catch null };
+        out.nax_peak = .{ mtl.Pipeline.init(device, nax_lib, "ds_nax_peak_bf", false) catch null, mtl.Pipeline.init(device, nax_lib, "ds_nax_peak_i8", false) catch null, mtl.Pipeline.init(device, nax_lib, "ds_nax_peak_mx", false) catch null };
     }
     errdefer if (out.attend_nax) |p| p.deinit();
     if (device.tensorUnits()) {
@@ -176,10 +185,11 @@ pub fn load(device: mtl.Device, config: *const cfg.Config, block_dense: cfg.Widt
         errdefer for (out.nax_coded) |set| if (set) |pipes| for (pipes) |p| p.deinit();
         for (config.experts) |w| {
             if (w.group != 64 or (w.bits != 2 and w.bits != 3) or out.nax_coded[w.bits] != null) continue;
-            out.nax_coded[w.bits] = try naxLoadAs(device, .{ .bits = w.bits, .group = 64, .glu = .weighted, .int8 = int8_experts, .coded = true });
+            out.nax_coded[w.bits] = try naxLoadAs(device, .{ .bits = w.bits, .group = 64, .glu = .weighted, .int8 = int8_experts, .int8_cols = int8_cols, .coded = true });
         }
         for (widths[2..]) |w| if (w.fp4 and out.nax_fp4 == null) {
             out.nax_fp4 = try naxLoadAs(device, .{ .bits = 4, .group = 32, .glu = .weighted, .int8 = true, .coded = true, .fp4 = true });
+            if (fold_cols != 0) out.nax_fp4f = try naxLoadAs(device, .{ .bits = 4, .group = 32, .glu = .weighted, .int8 = true, .coded = true, .fp4 = true, .fold = fold_cols });
         };
     }
     return out;
@@ -187,13 +197,29 @@ pub fn load(device: mtl.Device, config: *const cfg.Config, block_dense: cfg.Widt
 
 /// core/affine_mm at `bits`, group 64, its gather GLU in DeepSeek's route-weighted form (the experts' gate and up).
 fn naxLoad(device: mtl.Device, bits: u8, int8: bool) !am.Pipes {
-    return naxLoadAs(device, .{ .bits = bits, .group = 64, .glu = .weighted, .int8 = int8 });
+    return naxLoadAs(device, .{ .bits = bits, .group = 64, .glu = .weighted, .int8 = int8, .int8_cols = int8_cols });
 }
 
 fn naxLoadAs(device: mtl.Device, format: am.Format) !am.Pipes {
     const a = std.heap.c_allocator;
-    const src = try am.source(device, a, format);
-    defer a.free(src);
+    const body = try am.source(device, a, format);
+    defer a.free(body);
+    // TF_DS_NAX_DEFS: comma-separated NAME=VALUE defines ahead of the int8 forms' text (a check of the tiles' variants)
+    var defs: std.ArrayList(u8) = .empty;
+    defer defs.deinit(a);
+    if (format.int8) if (std.c.getenv("TF_DS_NAX_DEFS")) |v| {
+        var it = std.mem.tokenizeScalar(u8, std.mem.span(v), ',');
+        while (it.next()) |d| {
+            const eq = std.mem.indexOfScalar(u8, d, '=') orelse d.len;
+            try defs.appendSlice(a, "#define ");
+            try defs.appendSlice(a, d[0..eq]);
+            try defs.append(a, ' ');
+            try defs.appendSlice(a, if (eq < d.len) d[eq + 1 ..] else "1");
+            try defs.append(a, '\n');
+        }
+    };
+    try defs.appendSlice(a, body);
+    const src = defs.items;
     const lib = try mtl.Library.fromSource(device, src, mtl.CompileOptions.mlx());
     defer lib.deinit();
     var pipes: am.Pipes = undefined;

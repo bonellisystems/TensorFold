@@ -63,6 +63,13 @@ pub fn matrixOf(x: row.Experts, by_code: bool) Matrix {
     return m;
 }
 
+/// `matrixOf` for the tiles a stack takes: `folded`, its rows' least scales as the biases (core/affine_mm's fold).
+pub fn matrixFor(x: row.Experts, by_code: bool, folded: bool) Matrix {
+    var m = matrixOf(x, by_code);
+    if (folded) m.b = .{ .buf = x.fold.? };
+    return m;
+}
+
 pub fn matrix(w: row.Weights) Matrix {
     return .{ .w = .{ .buf = w.w, .off = w.w_off }, .s = .{ .buf = w.scales, .off = w.s_off }, .b = .{ .buf = w.biases, .off = w.b_off }, .n = @intCast(w.n), .k = @intCast(w.k) };
 }

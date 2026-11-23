@@ -23,6 +23,24 @@ typedef float AM_ACC;
 #define AM_XA
 #define AM_XA_ARG nullptr
 #endif
+// TF_FOLD (the fp4 int8 form): a weight row's scales are powers of two a few octaves apart, so each group's codes go
+// into the tile shifted by its scale's octaves over the row's least one, and the int32 sums run on across groups:
+// the only step left between multiply-accumulates is where x's scale changes, every TF_QF columns (64, 128 or 256),
+// and the row's least scale multiplies its column once at the end. B holds a byte a weight row (its least scale
+// byte, [experts * n]), then a byte an expert: 1 when one of its rows spans more octaves than an int8 holds; that
+// expert's tiles keep the codes unshifted and scale each group's sums (`wide`).
+#if defined(TF_FOLD)
+#if !defined(TF_FP4) || !defined(TF_I8) || !defined(TF_CODED) || (TF_QF != 64 && TF_QF != 128 && TF_QF != 256)
+#error "TF_FOLD takes the fp4 int8 form, x's scale a 64, 128 or 256 columns"
+#endif
+#define AM_QCOLS TF_QF
+#define AM_WIDE(b, a, expert) (((const device uchar*)(b))[long((a).experts & 0xffff) * (a).n + (expert)] != 0)
+#else
+#define AM_WIDE(b, a, expert) false
+#if defined(TF_I8)
+#define AM_QCOLS TF_QG
+#endif
+#endif
 constant constexpr int STEP_BYTES = 8 * TF_BITS; // a weight row's bytes in one 64-deep step
 constant constexpr int HALF_BYTES = 4 * TF_BITS; // a thread's half of them (32 codes)
 constant constexpr int NG = TF_GROUP > 64 ? 1 : 64 / TF_GROUP; // groups a step touches (g128: one, over two steps)
@@ -298,19 +316,36 @@ inline void am_step128(thread frag<float> (&acc)[TM][2], thread frag<float> (&pa
 
 // TF_CODED: the scales and biases as a byte a group naming its pair in a table (row_projection.zig's encodePairs):
 // S holds the bytes and B the table's [256][2] bf16, the values the checkpoint has for the group.
-#if defined(TF_CODED)
+#if defined(TF_FOLD)
 #define AM_S_T uchar
-#define AM_B_AT(b, off) (b)
+#define AM_B_AT(b, wrow, off) ((const device bfloat*)((const device uchar*)(b) + (wrow))) // the row's least scale byte
+#elif defined(TF_CODED)
+#define AM_S_T uchar
+#define AM_B_AT(b, wrow, off) (b)
 #else
 #define AM_S_T bfloat
-#define AM_B_AT(b, off) ((b) + (off))
+#define AM_B_AT(b, wrow, off) ((b) + (off))
+#endif
+
+#if defined(TF_FOLD)
+// A folded tile's sums times their columns' least scales (sb's first 64: a value a weight row of the tile).
+template <int TM>
+inline void am_fold_scale(thread frag<float> (&acc)[TM][2], const threadgroup float* sb, int tn, short2 home) {
+  const threadgroup float* cols = sb + tn + home.x;
+  const float4 c0 = *(const threadgroup float4*)cols, c1 = *(const threadgroup float4*)(cols + 16);
+  TF_UNROLL
+  for (short i = 0; i < TM; i++) {
+    acc[i][0] *= frag<float>(c0, c0);
+    acc[i][1] *= frag<float>(c1, c1);
+  }
+}
 #endif
 
 // TM 16-row fragments (`live` rows; a dead row's start is a live one's) times a [64, K] code block.
 template <int TM>
 inline void am_k_loop(thread frag<float> (&acc)[TM][2], thread const AmRows<TM>& rows, int K, int live,
                       const device uchar* wq, const device AM_S_T* scales, const device bfloat* biases,
-                      threadgroup AM_T* tile, threadgroup float* sb, int tn, uint t, short2 home) {
+                      threadgroup AM_T* tile, threadgroup float* sb, int tn, uint t, short2 home, bool wide = false) {
   threadgroup AM_T* mine = tile + (t / 2) * PAD + 32 * (t % 2);
   const int g_mine = TF_GROUP == 32 ? int(t % 2) : 0; // at g32 each thread of a pair takes one group's scale and bias
 #if TF_GROUP == 128
@@ -321,8 +356,49 @@ inline void am_k_loop(thread frag<float> (&acc)[TM][2], thread const AmRows<TM>&
     acc[i][0] = frag<float>(0);
     acc[i][1] = frag<float>(0);
   }
+#if defined(TF_FOLD)
+  const int least = int(*(const device uchar*)biases); // the weight row's least scale byte
+  if (t % 2 == 0) sb[t / 2] = ldexp(0.5f, least - 127); // its value (the codes' values are in halves)
+  frag<AM_ACC> chain[TM][2]; // the int32 sums since x's scale last changed (`wide`: since the group began)
+  TF_UNROLL
+  for (short i = 0; i < TM; i++) {
+    chain[i][0] = frag<AM_ACC>(0);
+    chain[i][1] = frag<AM_ACC>(0);
+  }
   for (int k = 0; k < K; k += 64) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int over = int(scales[g_mine]) - least; // the group's scale over the row's least, in octaves
+#if defined(AM_X_NODECODE)
+    if (k == 0)
+#endif
+    am_codes(am_load(wq), mine, wide ? 0 : over);
+    if (wide) sb[128 + g_mine * 64 + t / 2] = ldexp(1.0f, over);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (wide) {
+      if (live > 16 * (TM - 1)) {
+        am_step_wide<TM, TM>(acc, chain, rows, k, tile, sb, tn, home);
+      } else if (TM > 1 && live > 0) {
+        am_step_wide<TM, 1>(acc, chain, rows, k, tile, sb, tn, home);
+      }
+    } else {
+      const bool ends = (k + 64) % TF_QF == 0 || k + 64 >= K;
+      if (live > 16 * (TM - 1)) {
+        am_step_fold<TM, TM>(acc, chain, rows, k, ends, tile, tn, home);
+      } else if (TM > 1 && live > 0) {
+        am_step_fold<TM, 1>(acc, chain, rows, k, ends, tile, tn, home);
+      }
+    }
+    wq += STEP_BYTES;
+    scales += NG;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  am_fold_scale<TM>(acc, sb, tn, home);
+#else
+  for (int k = 0; k < K; k += 64) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#if defined(AM_X_NODECODE) // a check's timing: the first step's codes stand for every step's
+    if (k == 0)
+#endif
     am_codes(am_load(wq), mine);
     if (TF_GROUP == 32 || t % 2 == 0) {
 #if defined(TF_CODED)
@@ -366,6 +442,7 @@ inline void am_k_loop(thread frag<float> (&acc)[TM][2], thread const AmRows<TM>&
 #endif
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
 }
 
 // A simdgroup's TM x 2 fragments to rows dst[i] of y (ld N), rows below live only: rows put back in another order.
@@ -440,7 +517,7 @@ inline AmRows<TM> am_rows(const device AM_T* x, int ldx, const device float* xs,
       r.x[m][h] = x + src * ldx;
       r.s[m][h] = xs + src * ldxs;
 #if defined(TF_I8)
-      r.a[m][h] = xa + src * ldxs * (TF_GROUP / TF_QG);
+      r.a[m][h] = xa + src * (ldxs * TF_GROUP / AM_QCOLS);
 #endif
     }
   }
@@ -453,7 +530,7 @@ inline void am_block(const device AM_T* x, int ldx, const device float* xs, int 
                      int ldy, int col, long wrow0, const device uint32_t* w, const device AM_S_T* scales,
                      const device bfloat* biases, device TF_OUT_T* y, threadgroup AM_T* tile, threadgroup float* sb,
                      uint sg, uint lane, const device float* xa, const device int32_t* dst = nullptr,
-                     const device int32_t* order = nullptr, int topk = 1, int kw = 0, int k0 = 0) {
+                     const device int32_t* order = nullptr, int topk = 1, int kw = 0, int k0 = 0, bool wide = false) {
   const int KW = kw > 0 ? kw : K; // the weight rows' whole depth, of which this call takes K from k0 (a stretch)
   constexpr int SM = BM / 2;
   constexpr int TM = SM / 16;
@@ -465,8 +542,8 @@ inline void am_block(const device AM_T* x, int ldx, const device float* xs, int 
   frag<float> acc[TM][2];
   am_k_loop<TM>(acc, starts, K, live,
                 (const device uchar*)w + wrow * (KW * TF_BITS / 8) + k0 * TF_BITS / 8 + HALF_BYTES * (t % 2),
-                scales + wrow * (KW / TF_GROUP) + k0 / TF_GROUP, AM_B_AT(biases, wrow * (KW / TF_GROUP) + k0 / TF_GROUP), tile,
-                sb, tn, uint(t), home);
+                scales + wrow * (KW / TF_GROUP) + k0 / TF_GROUP, AM_B_AT(biases, wrow, wrow * (KW / TF_GROUP) + k0 / TF_GROUP), tile,
+                sb, tn, uint(t), home, wide);
   if (dst != nullptr) {
     if (live > 0) am_scatter<TM>(acc, y, dst + row + tm, ldy, col + tn, live, home);
   } else {
@@ -508,7 +585,7 @@ inline void am_block(const device AM_T* x, int ldx, const device float* xs, int 
     if (!am_tile<BM>(OFFS, a.experts, a.rows, int(tg.y), lane, expert, row, rows)) return;                            \
     const int col = int(tg.x) * 64;                                                                                    \
     am_block<BM>(X, a.k, XS, a.k / TF_GROUP, row, rows, a.k, a.n, col, long(expert) * a.n + col, W, S, B, Y,   \
-                 tile, sb, sg, lane, AM_XA_ARG);                                                                       \
+                 tile, sb, sg, lane, AM_XA_ARG, nullptr, nullptr, 1, 0, 0, AM_WIDE(B, a, expert));                     \
   }
 TF_GATHER(32)
 TF_GATHER(64)
@@ -528,7 +605,7 @@ TF_GATHER(64)
     if (!am_tile<BM>(OFFS, a.experts, a.rows, int(tg.y), lane, expert, row, rows)) return;                            \
     const int col = int(tg.x) * 64;                                                                                    \
     am_block<BM>(X, a.k, XS, a.k / TF_GROUP, row, rows, a.k, a.n, col, long(expert) * a.n + col, W, S, B, Y,   \
-                 tile, sb, sg, lane, AM_XA_ARG, DST);                                                                  \
+                 tile, sb, sg, lane, AM_XA_ARG, DST, nullptr, 1, 0, 0, AM_WIDE(B, a, expert));                         \
   }
 TF_GATHER_SCATTER(32)
 TF_GATHER_SCATTER(64)
@@ -619,8 +696,8 @@ inline void am_store_glu(thread const frag<float> (&acc)[TM][2], device bfloat* 
     frag<float> acc[TM][2];                                                                                            \
     am_k_loop<TM>(acc, starts, a.k, live,                                                                              \
                   (const device uchar*)(up ? WU : WG) + wrow * (a.k * TF_BITS / 8) + HALF_BYTES * (t % 2),            \
-                  (up ? SU : SG) + wrow * (a.k / TF_GROUP), AM_B_AT((up ? BU : BG), wrow * (a.k / TF_GROUP)), tile, sb, tn, \
-                  uint(t), home);                                                                                      \
+                  (up ? SU : SG) + wrow * (a.k / TF_GROUP), AM_B_AT((up ? BU : BG), wrow, wrow * (a.k / TF_GROUP)), tile, sb, tn, \
+                  uint(t), home, AM_WIDE(BG, a, expert) || AM_WIDE(BU, a, expert));                                   \
     am_store_glu<TM>(acc, Y + long(row + tm) * a.n + c0 + tn / 2, a.n, live, home, glu.y, TF_GLU_WS_AT(row + tm));    \
   }
 TF_GATHER_GLU(32)

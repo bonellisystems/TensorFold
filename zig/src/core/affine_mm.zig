@@ -12,13 +12,17 @@ pub const Glu = enum { clipped, plain, weighted };
 pub const Format = struct { bits: u8 = 4, group: u16 = 64, out_f32: bool = false, glu: Glu = .clipped, int8: bool = false, int8_cols: u8 = 32, coded: bool = false,
     /// The codes are fp4 e2m1 values with an e8m0 scale a group (row_projection's `Weights.fp4`): 4 bits, groups of
     /// 32, int8 tiles, the scale bytes and their table bound as `coded` ones.
-    fp4: bool = false };
+    fp4: bool = false,
+    /// The fp4 form with each weight row's scales folded into its int8 codes (`row_projection.foldBases` bound as
+    /// the biases): the columns a scale of x (64, 128 or 256), where the only step between multiply-accumulates is; 0: off.
+    fold: u16 = 0 };
 
 /// The kernel source for `f` (nax.h inlined for this GPU).
 pub fn source(device: mtl.Device, a: std.mem.Allocator, f: Format) ![]u8 {
     const group_ok = f.group == 32 or f.group == 64 or f.group == 128;
     if (f.bits < 2 or f.bits > 8 or f.bits == 7 or !group_ok or (f.int8 and f.group == 128)) return error.UnsupportedFormat;
     if (f.fp4 and (f.bits != 4 or f.group != 32 or !f.int8 or !f.coded or f.int8_cols != 32)) return error.UnsupportedFormat;
+    if (f.fold != 0 and (!f.fp4 or (f.fold != 64 and f.fold != 128 and f.fold != 256))) return error.UnsupportedFormat;
     const with_i8 = try std.mem.replaceOwned(u8, a, ks.core_affine_mm, "#include \"affine_mm_i8.h\"", ks.core_affine_mm_i8);
     defer a.free(with_i8);
     const body = try frags.source(device, a, with_i8);
@@ -29,10 +33,12 @@ pub fn source(device: mtl.Device, a: std.mem.Allocator, f: Format) ![]u8 {
         .weighted => "#define TF_GLU_WEIGHTED 1\n",
     };
     const out = if (f.out_f32) "float" else "bfloat";
-    const head = "#define TF_BITS {d}\n#define TF_GROUP {d}\n#define TF_OUT_T {s}\n{s}{s}{s}{s}{s}";
+    const head = "#define TF_BITS {d}\n#define TF_GROUP {d}\n#define TF_OUT_T {s}\n{s}{s}{s}{s}{s}{s}";
     var line: [48]u8 = undefined;
     const int8 = if (f.int8) try std.fmt.bufPrint(&line, "#define TF_I8 1\n#define TF_QG {d}\n", .{f.int8_cols}) else "";
-    return std.fmt.allocPrint(a, head, .{ f.bits, f.group, out, glu, int8, if (f.coded) "#define TF_CODED 1\n" else "", if (f.fp4) "#define TF_FP4 1\n" else "", body });
+    var fold_line: [48]u8 = undefined;
+    const fold = if (f.fold != 0) try std.fmt.bufPrint(&fold_line, "#define TF_FOLD 1\n#define TF_QF {d}\n", .{f.fold}) else "";
+    return std.fmt.allocPrint(a, head, .{ f.bits, f.group, out, glu, int8, if (f.coded) "#define TF_CODED 1\n" else "", if (f.fp4) "#define TF_FP4 1\n" else "", fold, body });
 }
 
 /// Entry points: row sums, the dense matmul, gathers by tile height, scattering gathers, the experts' gate and up through a pair order into SwiGLU.
@@ -135,7 +141,7 @@ pub fn gatherToCounted(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytyp
     const pk = experts_packed; // from bit 16: a row count at or under which an expert has no tiles (am_tile)
     const few = pk >> 16;
     const experts = pk & 0xffff;
-    const bm: u32 = if (rows / experts < 64) 32 else 64;
+    const bm: u32 = tileRows(rows, experts, false);
     const scatter = @TypeOf(dst) != @TypeOf(null);
     e.setPipeline(p[@as(usize, if (bm == 64) 3 else 2) + if (scatter) 2 else 0]);
     if (scatter) bind(e, 8, dst);
@@ -158,8 +164,13 @@ pub fn gatherToCounted(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytyp
 /// The rows a tile of `gatherTo` (`glu` false) or `gatherGlu` takes for `rows` over `experts`: what a caller that
 /// counts the tiles itself (`counted`) divides each expert's rows by.
 pub fn tileRows(rows: u32, experts: u32, glu: bool) u32 {
-    return if (rows / experts < @as(u32, if (glu) 200 else 64)) 32 else 64;
+    return if (rows / experts < @as(u32, if (glu) glu_rows_64 else to_rows_64)) 32 else 64;
 }
+
+/// The mean rows an expert from which the gathers take 64-row tiles (below: 32-row ones, less of each expert's last
+/// tile wasted), for the GLU pair and for the plain gathers.
+pub var glu_rows_64: u32 = 200;
+pub var to_rows_64: u32 = 64;
 
 /// act = SwiGLU(x W_gate^T, x W_up^T) clipped at `limit` for expert-sorted pairs (`offsets`), pair i on x's row order[i] / topk.
 pub fn gatherGlu(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, gate: anytype, up: anytype, offsets: anytype, order: anytype, act: anytype, rows: u32, experts_packed: u32, topk: u32, limit: f32) void {
@@ -172,7 +183,7 @@ pub fn gatherGluCounted(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anyty
     const pk = experts_packed;
     const few = pk >> 16;
     const experts = pk & 0xffff;
-    const bm: u32 = if (rows / experts < 200) 32 else 64; // 32-row tiles waste less of each expert's last tile until ~200 rows
+    const bm: u32 = tileRows(rows, experts, true);
     e.setPipeline(p[if (bm == 64) 7 else 6]);
     bind(e, 0, x);
     bind(e, 1, gate.w);

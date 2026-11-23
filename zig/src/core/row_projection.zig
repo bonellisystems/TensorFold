@@ -60,6 +60,8 @@ pub const Experts = struct {
     codes: ?mtl.Buffer = null,
     codes_off: usize = 0,
     table: ?mtl.Buffer = null,
+    /// An fp4 stack's `foldBases`: a byte a weight row (its least scale byte), then a byte an expert.
+    fold: ?mtl.Buffer = null,
 
     pub fn validate(x: Experts) !void {
         try x.one.validate();
@@ -174,6 +176,51 @@ pub fn fp4Table(device: mtl.Device) !mtl.Buffer {
     const table = try device.buffer(256 * 4, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
     for (table.slice(u32, 256), 0..) |*pair, b| pair.* = @as(u32, @intCast(b)) << 7; // bf16 of 2^(b - 127): the f32's high half
     return table;
+}
+
+/// The octaves an fp4 row's scales may span for its codes to fold into an int8 (a value in halves takes five bits).
+pub const fold_span = 3;
+
+/// An fp4 stack's rows each as the least of their scale bytes (`x.fold` [experts * n]), then a byte an expert: 1
+/// when one of its rows' scales span more than `fold_span` octaves (`all_wide`, a check: every expert).
+/// core/affine_mm's folded form binds it as the biases. `threads` scan side by side. The count of such experts.
+pub fn foldBases(gpa: std.mem.Allocator, device: mtl.Device, x: *Experts, threads: usize, all_wide: bool) !usize {
+    std.debug.assert(x.one.fp4 and x.codes != null);
+    const rows = x.experts * x.one.n;
+    const sc: [*]const u8 = @ptrCast(x.codes.?.contents() + x.codes_off);
+    const buf = try device.buffer(std.mem.alignForward(usize, rows + x.experts, 16), mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
+    errdefer buf.deinit();
+    const out = buf.slice(u8, rows + x.experts);
+    const n = @max(1, @min(threads, 64));
+    const pool = try gpa.alloc(std.Thread, n);
+    defer gpa.free(pool);
+    const each = (x.experts + n - 1) / n;
+    for (pool, 0..) |*t, i| t.* = try std.Thread.spawn(.{}, foldScan, .{ sc, out, rows, x.one.n, x.one.k / x.one.group, @min(x.experts, i * each), @min(x.experts, (i + 1) * each) });
+    for (pool) |t| t.join();
+    var wide: usize = 0;
+    for (out[rows..]) |*w| {
+        if (all_wide) w.* = 1;
+        wide += w.*;
+    }
+    x.fold = buf;
+    return wide;
+}
+
+fn foldScan(sc: [*]const u8, out: []u8, rows: usize, n: usize, per_row: usize, from: usize, to: usize) void {
+    for (from..to) |e| {
+        var wide = false;
+        for (e * n..(e + 1) * n) |r| {
+            var lo: u8 = 255;
+            var hi: u8 = 0;
+            for (sc[r * per_row ..][0..per_row]) |b| {
+                lo = @min(lo, b);
+                hi = @max(hi, b);
+            }
+            out[r] = lo;
+            wide = wide or hi - lo > fold_span;
+        }
+        out[rows + e] = @intFromBool(wide);
+    }
 }
 
 /// A stack's distinct (scale, bias) pairs, at most 256 (DeepSeek's 2- and 3-bit experts hold a few dozen), and every

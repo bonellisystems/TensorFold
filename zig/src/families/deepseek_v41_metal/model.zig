@@ -65,6 +65,14 @@ pub const Model = struct {
         // TF_DS_BF16: a prompt chunk's routed experts read their inputs as bf16, not rounded to int8 (before the load:
         // the kernels are built for one or the other)
         if (std.c.getenv("TF_DS_BF16") != null) kernels.int8_experts = false;
+        if (std.c.getenv("TF_DS_QG")) |v| kernels.int8_cols = if (std.mem.eql(u8, std.mem.span(v), "32")) 32 else 64;
+        // TF_DS_FOLD=0|64|128|256: the fp4 experts' folded tiles off, or the columns a scale of x in them
+        if (std.c.getenv("TF_DS_FOLD")) |v| kernels.fold_cols = switch (std.fmt.parseInt(u16, std.mem.span(v), 10) catch 256) {
+            0 => 0,
+            64 => 64,
+            128 => 128,
+            else => 256,
+        };
         m.kernels = try kernels.load(m.device, &m.config, .{ .bits = @intCast(wq_b.bits), .group = @intCast(wq_b.group) });
         errdefer m.kernels.deinit();
         const l0 = &m.weights.layers[0];
@@ -81,6 +89,23 @@ pub const Model = struct {
                 stacks += 1;
             };
             if (stacks > 0) std.log.info("deepseek_v41: {d} expert stacks hold the release's fp4 codes", .{stacks});
+        }
+        // their rows' least scales, for the folded tiles (TF_DS_FOLD_WIDE, a check: every expert takes the wide steps)
+        if (m.kernels.nax_fp4f != null) {
+            const t0 = seconds();
+            const cpus = std.Thread.getCpuCount() catch 8;
+            const all_wide = std.c.getenv("TF_DS_FOLD_WIDE") != null;
+            var wide: usize = 0;
+            var all: usize = 0;
+            for (&m.weights.layers) |*l| for ([_]*row.Experts{ &l.moe.w1, &l.moe.w3, &l.moe.w2 }) |x| if (x.one.fp4) {
+                wide += try row.foldBases(gpa, m.device, x, cpus, all_wide);
+                all += x.experts;
+            };
+            if (m.weights.stages) |*stages| for (stages) |*st| for ([_]*row.Experts{ &st.block.moe.w1, &st.block.moe.w3, &st.block.moe.w2 }) |x| if (x.one.fp4) {
+                wide += try row.foldBases(gpa, m.device, x, cpus, all_wide);
+                all += x.experts;
+            };
+            std.log.info("deepseek_v41: the fp4 rows' least scales in {d:.1} s; {d} of {d} expert matrices hold a row over {d} octaves (their tiles scale each group)", .{ seconds() - t0, wide, all, row.fold_span });
         }
         // the routed experts' scales and biases as a byte a group (TF_DS_NO_CODED: as the checkpoint holds them)
         if (std.c.getenv("TF_DS_NO_CODED") == null) {
@@ -129,10 +154,12 @@ pub const Model = struct {
         for (&m.weights.layers) |*l| for ([_]*row.Experts{ &l.moe.w1, &l.moe.w3, &l.moe.w2 }) |x| {
             if (x.codes) |b| if (!x.one.fp4) b.deinit(); // fp4: the checkpoint's own bytes
             if (x.table) |b| b.deinit();
+            if (x.fold) |b| b.deinit();
         };
         if (m.weights.stages) |*stages| for (stages) |*st| for ([_]*row.Experts{ &st.block.moe.w1, &st.block.moe.w3, &st.block.moe.w2 }) |x| {
             if (x.codes) |b| if (!x.one.fp4) b.deinit(); // fp4: the checkpoint's own bytes
             if (x.table) |b| b.deinit();
+            if (x.fold) |b| b.deinit();
         };
         if (m.resident) |set| {
             m.queue.removeResidencySet(set);

@@ -126,6 +126,18 @@ pub const Metal = struct {
         if (std.c.getenv("TF_DS_BF16") != null) @import("kernels.zig").int8_experts = false;
         if (std.c.getenv("TF_DS_NO_SPLIT") != null) fwd.split_depth = false;
         if (std.c.getenv("TF_DS_NO_COUNTED") != null) fwd.counted_tiles = false;
+        // folded fp4 tiles have no step a group, so a 64-row tile's second fragment costs only its multiply-accumulates
+        // and an expert's codes are decoded once for 64 rows: 64-row tiles from a mean of 24 rows an expert
+        if (model.kernels.nax_fp4f != null and model.weights.layers[0].moe.w1.fold != null) {
+            am.glu_rows_64 = 24;
+            am.to_rows_64 = 24;
+        }
+        // TF_DS_TILE_ROWS=glu,plain: the mean rows an expert from which the gathers take 64-row tiles (200,64; folded 24,24)
+        if (std.c.getenv("TF_DS_TILE_ROWS")) |v| {
+            var it = std.mem.tokenizeScalar(u8, std.mem.span(v), ',');
+            if (it.next()) |t| am.glu_rows_64 = std.fmt.parseInt(u32, t, 10) catch am.glu_rows_64;
+            if (it.next()) |t| am.to_rows_64 = std.fmt.parseInt(u32, t, 10) catch am.to_rows_64;
+        }
         if (std.c.getenv("TF_DS_NO_LONG") != null) long_drafts = false;
         if (std.c.getenv("TF_DS_NO_LONG_COPIES") != null) long_copies = false;
         if (std.c.getenv("TF_DS_NO_WIDE_PROMPTS") != null) fwd.wide_prompts = false;
@@ -359,29 +371,7 @@ pub const Metal = struct {
             try self.splitCheck(&cache);
             try self.unitsCheck(&cache);
             try self.codedCheck(&cache);
-            // the tensor units alone: multiply-accumulates on register values, 16,384 threadgroups of four simdgroups
-            for (self.model.kernels.nax_peak, [_][]const u8{ "bf16", "int8" }) |pipe, name| if (pipe) |p| {
-                const reps: i32 = 100;
-                const tgs: [2]usize = .{ 128, 128 };
-                var peak_s: f64 = std.math.floatMax(f64);
-                for (0..3) |_| {
-                    const pool = mtl.objc.Pool.push();
-                    defer pool.pop();
-                    var cb = self.model.queue.commandBuffer();
-                    var e = cb.compute(.concurrent);
-                    e.setPipeline(p);
-                    e.setBuffer(self.scratch.logits, 0, 0);
-                    e.setBytes(std.mem.asBytes(&reps), 1);
-                    e.dispatchGroups(mtl.Size.of(tgs[0], tgs[1], 1), mtl.Size.of(128, 1, 1));
-                    e.end();
-                    cb.commit();
-                    cb.wait();
-                    if (cb.status() != .completed) return error.DeepseekGpuFailed;
-                    peak_s = @min(peak_s, cb.gpuSeconds());
-                }
-                const macs = @as(f64, @floatFromInt(tgs[0] * tgs[1] * 4 * @as(usize, @intCast(reps)) * 8)) * 8192.0;
-                std.log.info("deepseek_v41 latency: the tensor units alone, {s}: {d:.1}e12 multiply-accumulates a second ({d:.2} ms)", .{ name, macs / peak_s / 1e12, peak_s * 1e3 });
-            };
+            try self.peakCheck();
             { // where a forward's wall time goes: encoding (the GPU idle), the GPU, the rest (commit, wait, wake)
                 for ([_][2]usize{ .{ 1, 1 }, .{ 1, 6 }, .{ 1, 8 }, .{ 4, 16 }, .{ 16, 64 } }) |run| {
                     const n = run[0];
@@ -494,7 +484,13 @@ pub const Metal = struct {
                     }
                 }
             }
-            try self.latency(&cache);
+            try self.latency(&cache, false);
+        }
+        // TF_DS_TILE_LAT: a prompt chunk's routed-expert tiles alone, at even fills (us a dispatch, multiply-accumulates a second)
+        if (std.c.getenv("TF_DS_FOLD_CHECK") != null) try self.foldCheck();
+        if (std.c.getenv("TF_DS_TILE_LAT") != null) {
+            try self.peakCheck();
+            try self.latency(&cache, true);
         }
         if (std.c.getenv("TF_DS_LOGITS")) |in_path| if (std.c.getenv("TF_DS_LOGITS_OUT")) |out_path| {
             // every position's logits over a file's tokens (u32), in calls of 8 rows on the row kernels, to a file
@@ -627,6 +623,173 @@ pub const Metal = struct {
                 for (sections, fwd.sections) |v, name| std.log.info("deepseek_v41 profile:   {s}: {d:.2} ms", .{ name, v * 1e3 / reps });
             }
         }
+    }
+
+    /// TF_DS_FOLD_CHECK: the folded fp4 tiles against sums on the host, over the int8 x the kernels made and the
+    /// checkpoint's own codes and scale bytes: three experts' rows through the gate and up into SwiGLU, then
+    /// through w2; then the same with those experts' tiles taking the wide steps.
+    fn foldCheck(self: *Metal) !void {
+        const m = self.model;
+        const s = &self.scratch;
+        const p = m.kernels.nax_fp4f orelse return;
+        const qf: usize = @import("kernels.zig").fold_cols;
+        const fp4 = [16]f64{ 0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6 };
+        const picks = [_][2]usize{ .{ 5, 37 }, .{ 77, 3 }, .{ 300, 56 } }; // (expert, slots): partial tiles, a tail
+        const slots: usize = 96;
+        const rows = slots / c.topk;
+        const opts = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
+        const offs = try m.device.buffer(c.experts * 4, opts);
+        defer offs.deinit();
+        const order = try m.device.buffer(slots * 4, opts);
+        defer order.deinit();
+        var owner: [slots]usize = undefined;
+        {
+            var before: usize = 0;
+            for (offs.slice(i32, c.experts), 0..) |*v, ex| {
+                v.* = @intCast(before);
+                for (picks) |pk| if (pk[0] == ex) {
+                    for (owner[before..][0..pk[1]]) |*o| o.* = ex;
+                    before += pk[1];
+                };
+            }
+            std.debug.assert(before == slots);
+        }
+        for (order.slice(i32, slots), 0..) |*v, i| v.* = @intCast(i);
+        var prng = std.Random.DefaultPrng.init(11);
+        const rnd = prng.random();
+        const half = struct {
+            fn of(v: f32) u16 { // bf16, round to nearest even
+                const u: u32 = @bitCast(v);
+                return @intCast((u + 0x7fff + ((u >> 16) & 1)) >> 16);
+            }
+            fn back(h: u16) f64 {
+                return @as(f32, @bitCast(@as(u32, h) << 16));
+            }
+        };
+        for (s.normed.slice(u16, rows * c.hidden), 0..) |*v, i| v.* = half.of((rnd.float(f32) * 4 - 2) * @as(f32, if (i % 97 == 0) 40 else 1));
+        for (s.wsort.slice(f32, slots), 0..) |*v, i| v.* = 0.5 + @as(f32, @floatFromInt(i)) / 200.0;
+        const cols_glu = [_]usize{ 0, 1, 15, 16, 31, 32, 63, 64, 1000, c.moe_inter - 1 };
+        const cols_w2 = [_]usize{ 0, 1, 31, 32, 63, 64, 2500, c.hidden - 1 };
+        const sample = [_]usize{ 0, 15, 16, 36, 37, 39, 40, 71, 72, 95 };
+        const xq_keep = try self.gpa.alloc(i8, rows * c.hidden);
+        defer self.gpa.free(xq_keep);
+        const xa_keep = try self.gpa.alloc(f32, rows * (c.hidden / qf));
+        defer self.gpa.free(xa_keep);
+        for ([_]usize{ 0, 15 }) |li| {
+            const mo = &m.weights.layers[li].moe;
+            if (!mo.w1.one.fp4 or mo.w1.fold == null or mo.w3.fold == null or mo.w2.fold == null) continue;
+            for ([_]bool{ false, true }) |wide| {
+                var was: [3][picks.len]u8 = undefined;
+                for ([_]*const rowp.Experts{ &mo.w1, &mo.w3, &mo.w2 }, &was) |x, *keep| for (picks, keep) |pk, *k| {
+                    const flag = &x.fold.?.slice(u8, x.experts * x.one.n + x.experts)[x.experts * x.one.n + pk[0]];
+                    k.* = flag.*;
+                    if (wide) flag.* = 1;
+                };
+                defer for ([_]*const rowp.Experts{ &mo.w1, &mo.w3, &mo.w2 }, was) |x, keep| for (picks, keep) |pk, k| {
+                    x.fold.?.slice(u8, x.experts * x.one.n + x.experts)[x.experts * x.one.n + pk[0]] = k;
+                };
+                const sums = fwd.Ref{ .buf = s.sums };
+                const xq = fwd.Ref{ .buf = s.xq };
+                const xa = fwd.Ref{ .buf = s.xa };
+                { // the gate and up into SwiGLU
+                    const pool = mtl.objc.Pool.push();
+                    defer pool.pop();
+                    var cb = m.queue.commandBuffer();
+                    var e = cb.compute(.serial);
+                    am.quantRows(e, p, @intCast(qf), fwd.Ref{ .buf = s.normed }, sums, xq, xa, @intCast(rows), c.hidden);
+                    am.bindScales(e, xa);
+                    am.gatherGluWeighted(e, p, xq, sums, fwd.matrixFor(mo.w1, true, true), fwd.matrixFor(mo.w3, true, true), fwd.Ref{ .buf = offs }, fwd.Ref{ .buf = order }, fwd.Ref{ .buf = s.wsort }, fwd.Ref{ .buf = s.act }, @intCast(slots), c.experts, c.topk, c.swiglu_limit);
+                    e.end();
+                    cb.commit();
+                    cb.wait();
+                    if (cb.status() != .completed) return error.DeepseekGpuFailed;
+                }
+                @memcpy(xq_keep, s.xq.slice(i8, rows * c.hidden));
+                @memcpy(xa_keep, s.xa.slice(f32, rows * (c.hidden / qf)));
+                var worst: [2]f64 = .{ 0, 0 };
+                var checked: [2]usize = .{ 0, 0 };
+                const act = s.act.slice(u16, slots * c.moe_inter);
+                for (sample) |i| for (cols_glu) |n| {
+                    var gu: [2]f64 = .{ 0, 0 };
+                    for ([_]*const rowp.Experts{ &mo.w1, &mo.w3 }, &gu) |x, *sum| {
+                        const w: [*]const u8 = x.one.w.contents() + x.one.w_off + (owner[i] * x.one.n + n) * (x.one.k / 2);
+                        const sc: [*]const u8 = x.codes.?.contents() + x.codes_off + (owner[i] * x.one.n + n) * (x.one.k / 32);
+                        for (0..x.one.k) |k| {
+                            const nib = (w[k / 2] >> @intCast(4 * (k % 2))) & 15;
+                            const xv = @as(f64, xa_keep[(i / c.topk) * (c.hidden / qf) + k / qf]) * @as(f64, @floatFromInt(xq_keep[(i / c.topk) * c.hidden + k]));
+                            sum.* += fp4[nib] * std.math.ldexp(@as(f64, 1), @as(i32, sc[k / 32]) - 127) * xv;
+                        }
+                    }
+                    const g = @min(half.back(half.of(@floatCast(gu[0]))), @as(f64, c.swiglu_limit));
+                    const u = std.math.clamp(half.back(half.of(@floatCast(gu[1]))), -@as(f64, c.swiglu_limit), @as(f64, c.swiglu_limit));
+                    const want = @as(f64, s.wsort.slice(f32, slots)[i]) * (g / (1 + @exp(-g)) * u);
+                    const got = half.back(act[i * c.moe_inter + n]);
+                    worst[0] = @max(worst[0], @abs(got - want) / (@abs(want) + 1e-3));
+                    checked[0] += 1;
+                };
+                { // w2 over the activations the kernel wrote
+                    const pool = mtl.objc.Pool.push();
+                    defer pool.pop();
+                    var cb = m.queue.commandBuffer();
+                    var e = cb.compute(.serial);
+                    am.quantRows(e, p, @intCast(qf), fwd.Ref{ .buf = s.act }, sums, xq, xa, @intCast(slots), c.moe_inter);
+                    am.bindScales(e, xa);
+                    am.gatherTo(e, p, xq, sums, fwd.matrixFor(mo.w2, true, true), fwd.Ref{ .buf = offs }, fwd.Ref{ .buf = s.experts }, fwd.Ref{ .buf = order }, @intCast(slots), c.experts);
+                    e.end();
+                    cb.commit();
+                    cb.wait();
+                    if (cb.status() != .completed) return error.DeepseekGpuFailed;
+                }
+                const q2 = s.xq.slice(i8, slots * c.moe_inter);
+                const a2 = s.xa.slice(f32, slots * (c.moe_inter / qf));
+                const out = s.experts.slice(u16, slots * c.hidden);
+                for (sample) |i| for (cols_w2) |n| {
+                    const x = &mo.w2;
+                    const w: [*]const u8 = x.one.w.contents() + x.one.w_off + (owner[i] * x.one.n + n) * (x.one.k / 2);
+                    const sc: [*]const u8 = x.codes.?.contents() + x.codes_off + (owner[i] * x.one.n + n) * (x.one.k / 32);
+                    var want: f64 = 0;
+                    var mag: f64 = 0;
+                    for (0..x.one.k) |k| {
+                        const nib = (w[k / 2] >> @intCast(4 * (k % 2))) & 15;
+                        const xv = @as(f64, a2[i * (c.moe_inter / qf) + k / qf]) * @as(f64, @floatFromInt(q2[i * c.moe_inter + k]));
+                        const t = fp4[nib] * std.math.ldexp(@as(f64, 1), @as(i32, sc[k / 32]) - 127) * xv;
+                        want += t;
+                        mag += @abs(t);
+                    }
+                    const got = half.back(out[i * c.hidden + n]);
+                    worst[1] = @max(worst[1], @abs(got - want) / (@abs(want) + 1e-4 * mag + 1e-30));
+                    checked[1] += 1;
+                };
+                std.log.info("deepseek_v41 fold check: layer {d}{s}: gate, up and SwiGLU at {d} values off the host's by {e:.2} at most (relative); w2 at {d} values by {e:.2} (a bf16 step is 3.9e-3)", .{ li, if (wide) " (wide steps)" else "", checked[0], worst[0], checked[1], worst[1] });
+            }
+        }
+    }
+
+    /// TF_DS_LAT, TF_DS_TILE_LAT: the tensor units alone, by operand types.
+    fn peakCheck(self: *Metal) !void {
+        // the tensor units alone: multiply-accumulates on register values, 16,384 threadgroups of four simdgroups
+        for (self.model.kernels.nax_peak, [_][]const u8{ "bf16", "int8", "bf16 by int8" }) |pipe, name| if (pipe) |p| {
+            const reps: i32 = 100;
+            const tgs: [2]usize = .{ 128, 128 };
+            var peak_s: f64 = std.math.floatMax(f64);
+            for (0..3) |_| {
+                const pool = mtl.objc.Pool.push();
+                defer pool.pop();
+                var cb = self.model.queue.commandBuffer();
+                var e = cb.compute(.concurrent);
+                e.setPipeline(p);
+                e.setBuffer(self.scratch.logits, 0, 0);
+                e.setBytes(std.mem.asBytes(&reps), 1);
+                e.dispatchGroups(mtl.Size.of(tgs[0], tgs[1], 1), mtl.Size.of(128, 1, 1));
+                e.end();
+                cb.commit();
+                cb.wait();
+                if (cb.status() != .completed) return error.DeepseekGpuFailed;
+                peak_s = @min(peak_s, cb.gpuSeconds());
+            }
+            const macs = @as(f64, @floatFromInt(tgs[0] * tgs[1] * 4 * @as(usize, @intCast(reps)) * 8)) * 8192.0;
+            std.log.info("deepseek_v41 latency: the tensor units alone, {s}: {d:.1}e12 multiply-accumulates a second ({d:.2} ms)", .{ name, macs / peak_s / 1e12, peak_s * 1e3 });
+        };
     }
 
     /// TF_DS_LAT: a wide round's projections whole and in depth stretches on the same rows: how far their outputs
@@ -788,13 +951,23 @@ pub const Metal = struct {
     const LatOp = enum { w1, w2, touch_w1, touch_then_w1, wq_b, touch_wq_b, touch_then_wq_b, boundary, boundary_then_wq_b, touch_with_boundary_then_wq_b, head, sh_w1, wo_b, rows_boundary, b_w1, w1_b, split, split_w1, merge, merge_w1, router, router_w1, wqb_w1, w1_wqb, wqb_rows, woa_rows, woa_w1, w13, b_w13, tile_glu, tile_w2, u_wq_a, u_wkv, u_wq_b, u_wo_a, u_wo_b, u_sh_w1, u_boundary, u_rms, u_rope, u_fp8, u_sums_o, u_sums_x, u_head, u_qrows, units_w1, router_cols, router_row, u_attend, glu, sh_glu, route, emix, rms, kvfin, split_picks, merge_picks, pair, sh13, sh_w2, w2_sh, embed_none };
     const LatIds = enum { distinct, pairs, same };
     const LatCase = struct { op: LatOp, n: usize, layer: usize = 5, ids: LatIds = .distinct, cold: bool = false, stride: usize = 64, mode: u32 = 0, per: usize = 1 };
-    fn latency(self: *Metal, cache: *st.Cache) !void {
+    fn latency(self: *Metal, cache: *st.Cache, tiles: bool) !void {
         const m = self.model;
         const s = &self.scratch;
         const total = 32768;
         const ids = try m.device.buffer(total * 4, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
         defer ids.deinit();
-        const cases = [_]LatCase{
+        // the tiles at a chunk's size: n experts with `per` sorted rows each, layers of each width
+        const tile_cases = [_]LatCase{
+            .{ .op = .tile_glu, .n = 384, .per = 62, .cold = true },             .{ .op = .tile_w2, .n = 384, .per = 62, .cold = true },
+            .{ .op = .tile_glu, .n = 372, .per = 64, .cold = true },             .{ .op = .tile_w2, .n = 372, .per = 64, .cold = true },
+            .{ .op = .tile_glu, .n = 384, .per = 32, .cold = true },             .{ .op = .tile_w2, .n = 384, .per = 32, .cold = true },
+            .{ .op = .tile_glu, .n = 384, .per = 16, .cold = true },             .{ .op = .tile_w2, .n = 384, .per = 16, .cold = true },
+            .{ .op = .tile_glu, .n = 186, .per = 128, .cold = true },            .{ .op = .tile_w2, .n = 186, .per = 128, .cold = true },
+            .{ .op = .tile_glu, .n = 384, .per = 62, .cold = true, .layer = 15 }, .{ .op = .tile_w2, .n = 384, .per = 62, .cold = true, .layer = 15 },
+            .{ .op = .tile_glu, .n = 372, .per = 64, .cold = true, .layer = 15 }, .{ .op = .tile_w2, .n = 372, .per = 64, .cold = true, .layer = 15 },
+        };
+        const all_cases = [_]LatCase{
             .{ .op = .u_attend, .n = 64 },                  .{ .op = .u_attend, .n = 256 },
             // a lone window's stages, each alone behind barriers (n slots, n / 6 rows; cold: each repetition its weights)
             .{ .op = .emix, .n = 6 },                       .{ .op = .emix, .n = 36 },
@@ -830,13 +1003,16 @@ pub const Metal = struct {
             .{ .op = .w2_sh, .n = 6, .cold = true },        .{ .op = .w2_sh, .n = 36, .cold = true },
             .{ .op = .sh_w2, .n = 6, .cold = true },        .{ .op = .sh_w2, .n = 36, .cold = true },
         };
-        const reps: usize = 200;
+        const cases: []const LatCase = if (tiles) &tile_cases else &all_cases;
+        const reps: usize = if (tiles) 8 else 200;
+        const tile_counts = try m.device.buffer(64, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
+        defer tile_counts.deinit();
         // the tiles' sorted rows: repetition r's `n` experts (its own when cold) with `per` rows each, in expert order
         const offs_all = try m.device.buffer(reps * c.experts * 4, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
         defer offs_all.deinit();
-        const order = try m.device.buffer(16384 * 4, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
+        const order = try m.device.buffer(32768 * 4, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
         defer order.deinit();
-        for (order.slice(i32, 16384), 0..) |*v, i| v.* = @intCast(i);
+        for (order.slice(i32, 32768), 0..) |*v, i| v.* = @intCast(i);
         for (cases) |case| {
             const n = case.n;
             if (case.op == .u_attend) { // every row's picks: the cache's first 128 groups, then none
@@ -937,17 +1113,27 @@ pub const Metal = struct {
                             xu.fence();
                             am.quantRows(e, pp, 64, fwd.Ref{ .buf = s.normed }, fwd.Ref{ .buf = s.sums }, fwd.Ref{ .buf = s.xq }, fwd.Ref{ .buf = s.xa }, @intCast(n), c.hidden);
                         },
-                        .tile_glu, .tile_w2 => {
-                            const p = m.kernels.nax_i8[one.bits] orelse m.kernels.nax[one.bits].?;
-                            const int8 = m.kernels.nax_i8[one.bits] != null;
+                        .tile_glu, .tile_w2 => { // as moe() takes them: the fp4 form, else the coded one, else int8
+                            const fp4 = one.fp4;
+                            const by_code = fp4 or (rowp.coded and mo.w1.codes != null and mo.w3.codes != null and mo.w2.codes != null and m.kernels.nax_coded[one.bits] != null);
+                            const fold: ?am.Pipes = if (fp4 and mo.w1.fold != null) m.kernels.nax_fp4f else null;
+                            const folded = fold != null;
+                            const p = fold orelse if (fp4) m.kernels.nax_fp4.? else if (by_code) m.kernels.nax_coded[one.bits].? else m.kernels.nax_i8[one.bits] orelse m.kernels.nax[one.bits].?;
+                            const int8 = fp4 or m.kernels.nax_i8[one.bits] != null;
                             const slots: u32 = @intCast(n * case.per);
                             const offs = fwd.Ref{ .buf = offs_all, .off = r * c.experts * 4 };
                             const xin = fwd.Ref{ .buf = if (int8) s.xq else if (case.op == .tile_glu) s.normed else s.act };
+                            const glu = case.op == .tile_glu;
+                            const bm = am.tileRows(slots, c.experts, glu);
+                            const tc = tile_counts.slice(u32, 3);
+                            tc[0] = @intCast(if (glu) one.n / 32 else mo.w2.one.n / 64);
+                            tc[1] = @intCast(n * ((case.per + bm - 1) / bm));
+                            tc[2] = 1;
                             x.fence();
                             if (int8) am.bindScales(e, fwd.Ref{ .buf = s.xa });
-                            if (case.op == .tile_glu) {
-                                am.gatherGluWeighted(e, p, xin, fwd.Ref{ .buf = s.sums }, fwd.matrix(mo.w1.one), fwd.matrix(mo.w3.one), offs, fwd.Ref{ .buf = order }, fwd.Ref{ .buf = s.wsort }, fwd.Ref{ .buf = s.act }, slots, c.experts, c.topk, c.swiglu_limit);
-                            } else am.gatherTo(e, p, xin, fwd.Ref{ .buf = s.sums }, fwd.matrix(mo.w2.one), offs, fwd.Ref{ .buf = s.experts }, fwd.Ref{ .buf = order }, slots, c.experts);
+                            if (glu) {
+                                am.gatherGluWeightedCounted(e, p, xin, fwd.Ref{ .buf = s.sums }, fwd.matrixFor(mo.w1, by_code, folded), fwd.matrixFor(mo.w3, by_code, folded), offs, fwd.Ref{ .buf = order }, fwd.Ref{ .buf = s.wsort }, fwd.Ref{ .buf = s.act }, slots, c.experts, c.topk, c.swiglu_limit, fwd.Ref{ .buf = tile_counts });
+                            } else am.gatherToCounted(e, p, xin, fwd.Ref{ .buf = s.sums }, fwd.matrixFor(mo.w2, by_code, folded), offs, fwd.Ref{ .buf = s.experts }, fwd.Ref{ .buf = order }, slots, c.experts, fwd.Ref{ .buf = tile_counts });
                         },
                         // a small dispatch on n / 6 rows beside (`with`) the routed w1 of their n slots
                         .rows_boundary => xr.boundary(l.hc_attn, s.pre[0], s.pre[1], l.attn_norm),
@@ -1055,6 +1241,11 @@ pub const Metal = struct {
                 best = @min(best, cb.gpuSeconds() * 1e6 / @as(f64, @floatFromInt(reps)));
             }
             std.log.info("deepseek_v41 latency: {s} x{d} per {d} layer {d}{s}{s}: {d:.1} us", .{ @tagName(case.op), n, case.per, case.layer, if (case.cold) " cold" else " warm", if (!rowp.coded) " plain" else "", best });
+            if (case.op == .tile_glu or case.op == .tile_w2) {
+                const one = m.weights.layers[case.layer].moe.w1.one;
+                const macs = @as(f64, @floatFromInt(n * case.per * one.n * one.k)) * @as(f64, if (case.op == .tile_glu) 2 else 1);
+                std.log.info("deepseek_v41 latency:   {d} slots in tiles of {d} rows: {d:.1}e12 multiply-accumulates a second", .{ n * case.per, am.tileRows(@intCast(n * case.per), c.experts, case.op == .tile_glu), macs / best / 1e6 });
+            }
             if (case.op == .u_attend) {
                 var h: u64 = 0xcbf29ce484222325;
                 for (s.o.slice(u16, n * c.heads * c.head_dim)) |v| h = (h ^ v) *% 0x100000001b3;
