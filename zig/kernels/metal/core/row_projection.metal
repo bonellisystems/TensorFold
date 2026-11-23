@@ -2,6 +2,13 @@
 #include <metal_stdlib>
 using namespace metal;
 
+// fp4 e2m1 codes (BITS 14: four bits stored, a table's values): DeepSeek's release holds its routed experts this way,
+// two codes a byte (the even column low), one e8m0 scale a 32 columns. The coded kernels take them: the scale bytes
+// as the codes, a table of the powers of two (and no bias) as the pairs.
+constant float TF_FP4[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f, -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+// The bits a code takes in the weights.
+#define TF_RP_SB(BITS) ((BITS) == 14 ? 4 : (BITS))
+
 // 2^-e, exact: a code read in place at bit e times its input scaled by 2^-e is the same product.
 inline float tf_rp_p2(int e) { return as_type<float>(uint(127 - e) << 23); }
 
@@ -56,6 +63,12 @@ inline void tf_rp_qdot16(const device uint8_t* w, const thread float (*xt)[16], 
       for (int j = 0; j < 6; j++) q[8 * i + j] = float((lo >> (5 * j)) & 31u);
       q[8 * i + 6] = float(((lo >> 30) | (hi << 2)) & 31u);
       q[8 * i + 7] = float(hi >> 3);
+    }
+  } else if (BITS == 14) {
+    const device uint* ws = (const device uint*)w;
+    for (int i = 0; i < 2; i++) {
+      const uint v = ws[i];
+      for (int j = 0; j < 8; j++) q[8 * i + j] = TF_FP4[(v >> (4 * j)) & 15u];
     }
   } else {
     for (int i = 0; i < 16; i++) q[i] = float(w[i]);
@@ -449,11 +462,11 @@ template [[host_name("tf_row_projection_strided_q8_bf16")]] [[kernel]] decltype(
 template <int RPS, int BITS, bool BF16SUM>
 inline void tf_rp_rows_coded(const device uint8_t* w, const device uint8_t* cd, const device bfloat* tab,
                              const device bfloat* x0, int K, int GS, uint lane, thread float (*acc)[RPS]) {
-  const int KB = K * BITS / 8;
+  const int KB = K * TF_RP_SB(BITS) / 8;
   const int KG = K / GS;
   const int FULL = K / 512 * 512;
   const int per_lane = GS / 16;
-  w += lane * (16 * BITS / 8);
+  w += lane * (16 * TF_RP_SB(BITS) / 8);
   cd += lane / per_lane;
   const int xl = int(lane) * 16;
   float col[1];
@@ -469,7 +482,7 @@ inline void tf_rp_rows_coded(const device uint8_t* w, const device uint8_t* cd, 
       tf_rp_qdot16<1, BITS>(w + j * KB, xt, float(pr[0]), float(pr[1]), sum, col);
       acc[0][j] = col[0];
     }
-    w += 512 * BITS / 8; cd += 512 / GS;
+    w += 512 * TF_RP_SB(BITS) / 8; cd += 512 / GS;
   }
   for (int j = 0; j < RPS; j++) acc[0][j] = simd_sum(acc[0][j]);
 }
@@ -498,7 +511,7 @@ template <int RPS, int SG, int BITS, bool BF16SUM>
     return;
   }
   const size_t at = size_t(expert) * N + size_t(row0);
-  const device uint8_t* wr = (const device uint8_t*)W + at * (K * BITS / 8);
+  const device uint8_t* wr = (const device uint8_t*)W + at * (K * TF_RP_SB(BITS) / 8);
   const device uint8_t* cr = CD + at * (K / GS);
   float acc[1][RPS];
   tf_rp_rows_coded<RPS, BITS, BF16SUM>(wr, cr, TAB, X + size_t(slot / repeat) * K, K, GS, lane, acc);
@@ -515,11 +528,11 @@ template [[host_name("tf_row_projection_indexed_coded_q3_bf16")]] [[kernel]] dec
 template <int RPS, int MB, int BITS, bool BF16SUM>
 inline void tf_rp_rows_at_coded(const device uint8_t* w, const device uint8_t* cd, const device bfloat* tab, thread const TfRpRows<MB>& x,
                        int K, int GS, uint lane, thread float (*acc)[RPS]) {
-  const int KB = K * BITS / 8;
+  const int KB = K * TF_RP_SB(BITS) / 8;
   const int KG = K / GS;
   const int FULL = K / 512 * 512;
   const int per_lane = GS / 16;
-  w += lane * (16 * BITS / 8);
+  w += lane * (16 * TF_RP_SB(BITS) / 8);
   cd += lane / per_lane;
   const int xl = int(lane) * 16;
   float col[MB];
@@ -536,7 +549,7 @@ inline void tf_rp_rows_at_coded(const device uint8_t* w, const device uint8_t* c
       tf_rp_qdot16<MB, BITS>(w + j * KB, xt, float(pr[0]), float(pr[1]), sum, col);
       for (int b = 0; b < MB; b++) acc[b][j] = col[b];
     }
-    w += 512 * BITS / 8; cd += 512 / GS;
+    w += 512 * TF_RP_SB(BITS) / 8; cd += 512 / GS;
   }
   for (int j = 0; j < RPS; j++)
     for (int b = 0; b < MB; b++) acc[b][j] = simd_sum(acc[b][j]);
@@ -564,7 +577,7 @@ template <int RPS, int SG, int MB, int BITS, bool BF16SUM>
   const device uint* slots = un + (MB == 4 ? 2 : 1);
   const int n = MB == 4 ? int(un[1]) : MB;
   const size_t at = size_t(un[0]) * N + size_t(row0);
-  const device uint8_t* wr = (const device uint8_t*)W + at * (K * BITS / 8);
+  const device uint8_t* wr = (const device uint8_t*)W + at * (K * TF_RP_SB(BITS) / 8);
   const device uint8_t* cr = CD + at * (K / GS);
   TfRpRows<MB> x;
   for (int b = 0; b < MB; b++) x.x[b] = X + size_t(slots[b < n ? b : 0] / uint(repeat)) * K;
@@ -581,11 +594,11 @@ template <int RPS, int BITS, bool BF16SUM>
 inline void tf_rp_rows_pair_coded(const device uint8_t* w, const device uint8_t* cd, const device bfloat* tab,
                             const device bfloat* x0, const device bfloat* x1, int K, int GS, uint lane,
                             thread float (*acc)[RPS]) {
-  const int KB = K * BITS / 8;
+  const int KB = K * TF_RP_SB(BITS) / 8;
   const int KG = K / GS;
   const int FULL = K / 512 * 512;
   const int per_lane = GS / 16;
-  w += lane * (16 * BITS / 8);
+  w += lane * (16 * TF_RP_SB(BITS) / 8);
   cd += lane / per_lane;
   x0 += int(lane) * 16;
   x1 += int(lane) * 16;
@@ -601,6 +614,9 @@ inline void tf_rp_rows_pair_coded(const device uint8_t* w, const device uint8_t*
       if (BITS == 2) {
         v[j][0] = *(const device uint*)p;
         v[j][1] = 0u;
+      } else if (BITS == 14) {
+        v[j][0] = ((const device uint*)p)[0];
+        v[j][1] = ((const device uint*)p)[1];
       } else {
         v[j][0] = uint(p[0]) | (uint(p[1]) << 8) | (uint(p[2]) << 16);
         v[j][1] = uint(p[3]) | (uint(p[4]) << 8) | (uint(p[5]) << 16);
@@ -636,6 +652,9 @@ inline void tf_rp_rows_pair_coded(const device uint8_t* w, const device uint8_t*
         float q[4];
         if (BITS == 2) {
           for (int u = 0; u < 4; u++) q[u] = float(v[j][0] & (3u << (2 * (i + u))));
+        } else if (BITS == 14) {
+          const uint eight = v[j][g / 2];
+          for (int u = 0; u < 4; u++) q[u] = TF_FP4[(eight >> (4 * (4 * (g % 2) + u))) & 15u];
         } else {
           const uint eight = v[j][g / 2];
           for (int u = 0; u < 4; u++) q[u] = float((eight >> (3 * (4 * (g % 2) + u))) & 7u);
@@ -650,7 +669,7 @@ inline void tf_rp_rows_pair_coded(const device uint8_t* w, const device uint8_t*
       acc[0][j] += scale * accum[0][j] + sum0 * bias;
       acc[1][j] += scale * accum[1][j] + sum1 * bias;
     }
-    w += 512 * BITS / 8; cd += 512 / GS;
+    w += 512 * TF_RP_SB(BITS) / 8; cd += 512 / GS;
     x0 += 512; x1 += 512;
   }
   for (int j = 0; j < RPS; j++) {
@@ -678,7 +697,7 @@ template <int RPS, int SG, int BITS, bool BF16SUM>
   if (row0 >= N) return;
   const device uint* un = LIST + size_t(threadgroup_position_in_grid.y) * 3;
   const size_t at = size_t(un[0]) * N + size_t(row0);
-  const device uint8_t* wr = (const device uint8_t*)W + at * (K * BITS / 8);
+  const device uint8_t* wr = (const device uint8_t*)W + at * (K * TF_RP_SB(BITS) / 8);
   const device uint8_t* cr = CD + at * (K / GS);
   float acc[2][RPS];
   tf_rp_rows_pair_coded<RPS, BITS, BF16SUM>(wr, cr, TAB, X + size_t(un[1] / uint(repeat)) * K, X + size_t(un[2] / uint(repeat)) * K, K, GS, lane, acc);
@@ -703,3 +722,15 @@ template [[host_name("tf_row_projection_pairs_coded_q3_bf16")]] [[kernel]] declt
 template [[host_name("tf_row_projection_listed_coded1_q3_bf16")]] [[kernel]] decltype(tf_row_projection_listed_coded<4, 2, 1, 3, true>) tf_row_projection_listed_coded<4, 2, 1, 3, true>;
 template [[host_name("tf_row_projection_listed_coded2_q3_bf16")]] [[kernel]] decltype(tf_row_projection_listed_coded<4, 2, 2, 3, true>) tf_row_projection_listed_coded<4, 2, 2, 3, true>;
 template [[host_name("tf_row_projection_listed_coded4_q3_bf16")]] [[kernel]] decltype(tf_row_projection_listed_coded<4, 2, 4, 3, true>) tf_row_projection_listed_coded<4, 2, 4, 3, true>;
+
+// The same kernels over fp4 codes (BITS 14): CD the e8m0 scale bytes [experts, N, K/32], TAB 2^(byte - 127) and 0.
+template [[host_name("tf_row_projection_indexed_fp4_f32")]] [[kernel]] decltype(tf_row_projection_indexed_coded<4, 2, 14, false>) tf_row_projection_indexed_coded<4, 2, 14, false>;
+template [[host_name("tf_row_projection_indexed_fp4_bf16")]] [[kernel]] decltype(tf_row_projection_indexed_coded<4, 2, 14, true>) tf_row_projection_indexed_coded<4, 2, 14, true>;
+template [[host_name("tf_row_projection_pairs_fp4_f32")]] [[kernel]] decltype(tf_row_projection_pairs_coded<4, 2, 14, false>) tf_row_projection_pairs_coded<4, 2, 14, false>;
+template [[host_name("tf_row_projection_pairs_fp4_bf16")]] [[kernel]] decltype(tf_row_projection_pairs_coded<4, 2, 14, true>) tf_row_projection_pairs_coded<4, 2, 14, true>;
+template [[host_name("tf_row_projection_listed1_fp4_f32")]] [[kernel]] decltype(tf_row_projection_listed_coded<4, 2, 1, 14, false>) tf_row_projection_listed_coded<4, 2, 1, 14, false>;
+template [[host_name("tf_row_projection_listed2_fp4_f32")]] [[kernel]] decltype(tf_row_projection_listed_coded<4, 2, 2, 14, false>) tf_row_projection_listed_coded<4, 2, 2, 14, false>;
+template [[host_name("tf_row_projection_listed4_fp4_f32")]] [[kernel]] decltype(tf_row_projection_listed_coded<4, 2, 4, 14, false>) tf_row_projection_listed_coded<4, 2, 4, 14, false>;
+template [[host_name("tf_row_projection_listed1_fp4_bf16")]] [[kernel]] decltype(tf_row_projection_listed_coded<4, 2, 1, 14, true>) tf_row_projection_listed_coded<4, 2, 1, 14, true>;
+template [[host_name("tf_row_projection_listed2_fp4_bf16")]] [[kernel]] decltype(tf_row_projection_listed_coded<4, 2, 2, 14, true>) tf_row_projection_listed_coded<4, 2, 2, 14, true>;
+template [[host_name("tf_row_projection_listed4_fp4_bf16")]] [[kernel]] decltype(tf_row_projection_listed_coded<4, 2, 4, 14, true>) tf_row_projection_listed_coded<4, 2, 4, 14, true>;

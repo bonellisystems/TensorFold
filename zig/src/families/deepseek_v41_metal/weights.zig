@@ -146,6 +146,17 @@ fn affine(ckpt: *const ck.Checkpoint, prefix: []const u8, suffix: []const u8, co
 }
 
 fn stack(ckpt: *const ck.Checkpoint, prefix: []const u8, suffix: []const u8, experts: usize, n: usize, k: usize, w: c.Width, repeat: usize) !row.Experts {
+    if (w.fp4) {
+        // the release's bytes, stacked: fp4 codes two a byte, an e8m0 scale a 32 columns of a row (fp4_pack.py)
+        var buf: [256]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buf, "{s}{s}", .{ prefix, suffix });
+        const q = try tensor(ckpt, name, ".weight", .u8, &.{ experts, n, k / 2 });
+        const s = try tensor(ckpt, name, ".scale", .f8_e8m0, &.{ experts, n, k / 32 });
+        const one: Linear = .{ .w = q.buffer, .w_off = q.offset, .scales = s.buffer, .s_off = s.offset, .biases = s.buffer, .b_off = s.offset, .n = n, .k = k, .group = 32, .bits = 4, .fp4 = true };
+        const fp4: row.Experts = .{ .one = one, .experts = experts, .repeat = repeat, .codes = s.buffer, .codes_off = s.offset };
+        try fp4.validate();
+        return fp4;
+    }
     const out: row.Experts = .{ .one = try affine(ckpt, prefix, suffix, experts, n, k, w), .experts = experts, .repeat = repeat };
     try out.validate();
     return out;

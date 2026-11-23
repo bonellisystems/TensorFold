@@ -496,6 +496,27 @@ pub const Metal = struct {
             }
             try self.latency(&cache);
         }
+        if (std.c.getenv("TF_DS_LOGITS")) |in_path| if (std.c.getenv("TF_DS_LOGITS_OUT")) |out_path| {
+            // every position's logits over a file's tokens (u32), in windows of 8 rows on the row kernels, to a file
+            // (bf16 [tokens, vocab]): two packs' distributions over the same text, compared outside (kl.py)
+            const in = std.c.fopen(in_path, "rb") orelse return error.DeepseekLogitsFile;
+            defer _ = std.c.fclose(in);
+            const toks = try self.gpa.alloc(u32, 1 << 16);
+            defer self.gpa.free(toks);
+            const len = std.c.fread(@ptrCast(toks.ptr), 4, toks.len, in);
+            const out = std.c.fopen(out_path, "wb") orelse return error.DeepseekLogitsFile;
+            defer _ = std.c.fclose(out);
+            var text = try st.Cache.initWith(self.gpa, self.model.device, len + 64, true);
+            defer text.deinit();
+            var at: usize = 0;
+            while (at < len) {
+                const w = @min(8, len - at);
+                try fwd.run(self.model, &self.scratch, &text, toks[at..][0..w], .all, null);
+                if (std.c.fwrite(self.scratch.logits.contents(), c.vocab * 2, w, out) != w) return error.DeepseekLogitsFile;
+                at += w;
+            }
+            std.log.info("deepseek_v41: the logits after each of {d} tokens written", .{len});
+        };
         if (std.c.getenv("TF_DS_TAIL_CHECK") != null) {
             // a prompt pass with the decoder layers over a tail (runEncoder, runTail) against every layer over every
             // row: the logits and the kept state (the windows' last 128 keys, the sources, the draft rings), byte for byte

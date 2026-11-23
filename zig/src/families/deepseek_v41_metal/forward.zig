@@ -57,7 +57,7 @@ pub const Matrix = struct { w: Ref, s: Ref, b: Ref, n: u32, k: u32 };
 pub fn matrixOf(x: row.Experts, by_code: bool) Matrix {
     var m = matrix(x.one);
     if (by_code) {
-        m.s = .{ .buf = x.codes.? };
+        m.s = .{ .buf = x.codes.?, .off = x.codes_off };
         m.b = .{ .buf = x.table.? };
     }
     return m;
@@ -238,7 +238,7 @@ pub const Enc = struct {
 
     /// The tensor-unit pipelines for `w` when this call is a lone stream's prompt chunk.
     pub fn nax(self: Enc, w: row.Weights) ?am.Pipes {
-        if (!self.units) return null;
+        if (!self.units or w.fp4) return null; // fp4 codes: the row kernels (no tensor-unit form yet)
         return self.m.kernels.naxPipes(.{ .bits = w.bits, .group = @intCast(w.group) });
     }
 
@@ -437,7 +437,7 @@ pub const Enc = struct {
         self.buf(in, 0, 0);
         self.buf(x.one.w, x.one.w_off, 1);
         if (call.coded) { // a byte a group for its scale and bias, and the pairs the bytes name
-            self.buf(x.codes.?, 0, 2);
+            self.buf(x.codes.?, x.codes_off, 2);
             self.buf(x.table.?, 0, 3);
         } else {
             self.buf(x.one.scales, x.one.s_off, 2);
@@ -472,7 +472,7 @@ pub const Enc = struct {
             self.buf(in, 0, 0);
             self.buf(x.one.w, x.one.w_off, 1);
             if (call.coded) {
-                self.buf(x.codes.?, 0, 2);
+                self.buf(x.codes.?, x.codes_off, 2);
                 self.buf(x.table.?, 0, 3);
             } else {
                 self.buf(x.one.scales, x.one.s_off, 2);

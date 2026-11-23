@@ -81,7 +81,7 @@ pub fn engramIndex(layer: usize) ?usize {
 }
 
 /// An affine width (bits, group) as the row kernels read it.
-pub const Width = struct { bits: u8, group: u16 };
+pub const Width = struct { bits: u8, group: u16, fp4: bool = false };
 
 pub const Rope = struct {
     theta: f32,
@@ -149,6 +149,11 @@ fn width(v: std.json.Value) !Width {
     const o = try object(v);
     const bits = try integer(o, "bits");
     const group = try integer(o, "group_size");
+    if (o.get("mode")) |mode| if (mode == .string and std.mem.eql(u8, mode.string, "fp4")) {
+        // the release's own expert bytes: fp4 e2m1 codes, an e8m0 scale a 32 columns
+        if (bits != 4 or group != 32) return error.UnsupportedDeepseekQuantization;
+        return .{ .bits = 4, .group = 32, .fp4 = true };
+    };
     if (o.get("mode")) |mode| if (mode != .string or !std.mem.eql(u8, mode.string, "affine")) return error.UnsupportedDeepseekQuantization;
     if (std.mem.indexOfScalar(usize, &.{ 2, 3, 4, 5, 6, 8 }, bits) == null or std.mem.indexOfScalar(usize, &.{ 32, 64, 128 }, group) == null)
         return error.UnsupportedDeepseekQuantization;

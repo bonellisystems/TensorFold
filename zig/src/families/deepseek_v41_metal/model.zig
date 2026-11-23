@@ -66,6 +66,19 @@ pub const Model = struct {
         errdefer m.kernels.deinit();
         const l0 = &m.weights.layers[0];
         try kernels.checkTwins(&m.kernels, m.device, &.{ l0.attn.wq_a, l0.attn.wq_b, l0.attn.wkv, l0.attn.wo_b, l0.moe.shared.w1, l0.moe.shared.w2, l0.moe.shared.w3, m.weights.head });
+        // fp4 experts (the release's bytes): their scale bytes are the codes already; the table they name
+        {
+            var stacks: usize = 0;
+            for (&m.weights.layers) |*l| for ([_]*row.Experts{ &l.moe.w1, &l.moe.w3, &l.moe.w2 }) |x| if (x.one.fp4) {
+                x.table = try row.fp4Table(m.device);
+                stacks += 1;
+            };
+            if (m.weights.stages) |*stages| for (stages) |*st| for ([_]*row.Experts{ &st.block.moe.w1, &st.block.moe.w3, &st.block.moe.w2 }) |x| if (x.one.fp4) {
+                x.table = try row.fp4Table(m.device);
+                stacks += 1;
+            };
+            if (stacks > 0) std.log.info("deepseek_v41: {d} expert stacks hold the release's fp4 codes", .{stacks});
+        }
         // the routed experts' scales and biases as a byte a group (TF_DS_NO_CODED: as the checkpoint holds them)
         if (std.c.getenv("TF_DS_NO_CODED") == null) {
             const t0 = seconds();
@@ -111,11 +124,11 @@ pub const Model = struct {
 
     pub fn deinit(m: *Model) void {
         for (&m.weights.layers) |*l| for ([_]*row.Experts{ &l.moe.w1, &l.moe.w3, &l.moe.w2 }) |x| {
-            if (x.codes) |b| b.deinit();
+            if (x.codes) |b| if (!x.one.fp4) b.deinit(); // fp4: the checkpoint's own bytes
             if (x.table) |b| b.deinit();
         };
         if (m.weights.stages) |*stages| for (stages) |*st| for ([_]*row.Experts{ &st.block.moe.w1, &st.block.moe.w3, &st.block.moe.w2 }) |x| {
-            if (x.codes) |b| b.deinit();
+            if (x.codes) |b| if (!x.one.fp4) b.deinit(); // fp4: the checkpoint's own bytes
             if (x.table) |b| b.deinit();
         };
         if (m.resident) |set| {

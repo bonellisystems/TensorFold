@@ -34,8 +34,12 @@ pub const Weights = struct {
     group: usize = 64,
     bits: u8 = 4,
     sum: Sum = .f32,
+    /// The codes are fp4 e2m1 values (DeepSeek's release: two a byte, an e8m0 scale a 32 columns, no bias), not
+    /// affine steps: `bits` 4, `group` 32; the stack's `codes` are the scale bytes and its `table` `fp4Table`'s.
+    fp4: bool = false,
 
     pub fn validate(x: Weights) !void {
+        if (x.fp4 and (x.bits != 4 or x.group != 32)) return error.UnsupportedRowBits;
         if (x.n == 0 or x.n % (columns * groups) != 0 or x.k == 0 or x.k % 16 != 0 or x.group < 16 or x.group % 16 != 0 or x.k % x.group != 0 or 512 % x.group != 0 or x.k * x.bits % 32 != 0) return error.UnsupportedRowShape;
         if (std.mem.indexOfScalar(u8, &bit_widths, x.bits) == null) return error.UnsupportedRowBits;
     }
@@ -54,6 +58,7 @@ pub const Experts = struct {
     /// Every group's (scale, bias) pair as a byte naming it in `table` (256 pairs of bf16), when `encodePairs` built
     /// them: the indexed kernel then reads a byte a group where the checkpoint's layout has four.
     codes: ?mtl.Buffer = null,
+    codes_off: usize = 0,
     table: ?mtl.Buffer = null,
 
     pub fn validate(x: Experts) !void {
@@ -79,6 +84,10 @@ pub const Pipelines = struct {
     /// The listed kernels and the pairs kernel over coded scales and biases, else null.
     listed_coded: [3][variants]?mtl.Pipeline,
     pairs_coded: [variants]?mtl.Pipeline,
+    /// The coded kernels over fp4 codes (`Weights.fp4`), by sum mode: indexed, the listed classes, pairs.
+    fp4_indexed: [2]mtl.Pipeline,
+    fp4_listed: [3][2]mtl.Pipeline,
+    fp4_pairs: [2]mtl.Pipeline,
 
     pub fn load(device: mtl.Device) !Pipelines {
         const pool = mtl.objc.Pool.push();
@@ -100,6 +109,11 @@ pub const Pipelines = struct {
             inline for (.{ 1, 2, 4 }, 0..) |mb, cls| p.listed_coded[cls][i] = if (bits == 2 or bits == 3) try mtl.Pipeline.init(device, lib, std.fmt.comptimePrint("tf_row_projection_listed_coded{d}_q{d}_{s}", .{ mb, bits, sum }), false) else null;
             p.pairs_coded[i] = if (bits == 2 or bits == 3) try mtl.Pipeline.init(device, lib, std.fmt.comptimePrint("tf_row_projection_pairs_coded_q{d}_{s}", .{ bits, sum }), false) else null;
         };
+        inline for (.{ "f32", "bf16" }, 0..) |sum, m| {
+            p.fp4_indexed[m] = try mtl.Pipeline.init(device, lib, "tf_row_projection_indexed_fp4_" ++ sum, false);
+            p.fp4_pairs[m] = try mtl.Pipeline.init(device, lib, "tf_row_projection_pairs_fp4_" ++ sum, false);
+            inline for (.{ 1, 2, 4 }, 0..) |mb, cls| p.fp4_listed[cls][m] = try mtl.Pipeline.init(device, lib, std.fmt.comptimePrint("tf_row_projection_listed{d}_fp4_{s}", .{ mb, sum }), false);
+        }
         return p;
     }
 
@@ -114,6 +128,9 @@ pub const Pipelines = struct {
         for (p.coded) |x| if (x) |y| y.deinit();
         for (p.listed_coded) |set| for (set) |x| if (x) |y| y.deinit();
         for (p.pairs_coded) |x| if (x) |y| y.deinit();
+        for (p.fp4_indexed) |x| x.deinit();
+        for (p.fp4_pairs) |x| x.deinit();
+        for (p.fp4_listed) |set| for (set) |x| x.deinit();
     }
 };
 
@@ -141,12 +158,23 @@ pub fn callIndexed(p: *const Pipelines, x: Experts, slots: usize, relu2: bool) !
     try x.validate();
     if (slots == 0 or slots % x.repeat != 0 or slots > std.math.maxInt(u16)) return error.NoRows;
     const i = x.one.variant();
+    if (x.one.fp4) {
+        if (relu2 or x.codes == null or x.table == null) return error.UnsupportedRowBits;
+        return .{ .pipeline = p.fp4_indexed[@backingInt(x.one.sum)], .dims = .{ @intCast(x.one.k), @intCast(x.one.n), @intCast(x.one.group), @intCast(slots), @intCast(x.experts), @intCast(x.repeat) }, .groups = x.one.n / (columns * groups), .slots = slots, .coded = true };
+    }
     const by_code = coded and !relu2 and x.codes != null and x.table != null and p.coded[i] != null;
     return .{ .pipeline = if (by_code) p.coded[i].? else if (relu2) p.indexed_relu2[i] else p.indexed[i], .dims = .{ @intCast(x.one.k), @intCast(x.one.n), @intCast(x.one.group), @intCast(slots), @intCast(x.experts), @intCast(x.repeat) }, .groups = x.one.n / (columns * groups), .slots = slots, .coded = by_code };
 }
 
 /// Stacks with `codes` take the coded indexed kernel (a check turns it off: the checkpoint's scales and biases).
 pub var coded = true;
+
+/// The table an fp4 stack's scale bytes name: byte b's pair is (2^(b - 127), 0), the e8m0 value and no bias, as bf16.
+pub fn fp4Table(device: mtl.Device) !mtl.Buffer {
+    const table = try device.buffer(256 * 4, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
+    for (table.slice(u32, 256), 0..) |*pair, b| pair.* = @as(u32, @intCast(b)) << 7; // bf16 of 2^(b - 127): the f32's high half
+    return table;
+}
 
 /// A stack's distinct (scale, bias) pairs, at most 256 (DeepSeek's 2- and 3-bit experts hold a few dozen), and every
 /// group's pair as a byte: `x.codes` [experts, n, k / group] and `x.table` [256][2] bf16, the values the checkpoint
@@ -273,6 +301,11 @@ pub fn listOffset(cls: usize, slots: usize) usize {
 pub fn callListed(p: *const Pipelines, x: Experts, slots: usize, cls: usize) !Call {
     var c = try callIndexed(p, x, slots, false);
     const i = x.one.variant();
+    if (x.one.fp4) {
+        const m = @backingInt(x.one.sum);
+        c.pipeline = if (cls == 1 and lean_pairs) p.fp4_pairs[m] else p.fp4_listed[cls][m];
+        return c;
+    }
     c.coded = c.coded and p.listed_coded[cls][i] != null;
     c.pipeline = if (c.coded) p.listed_coded[cls][i].? else p.listed[cls][i];
     if (cls == 1 and lean_pairs) if (if (c.coded) p.pairs_coded[i] else p.pairs[i]) |pair| {

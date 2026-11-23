@@ -108,7 +108,7 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
     };
     // a wide engine's window too short for the tensor units (a lone stream's, two streams'): the experts two or more of
     // its slots share still go there, beside the rest on the row kernels
-    const small = fwd.wide and fwd.lone_few > 0 and !x.units and !x.prompts and rows > 1 and experts <= 1024 and mo.w1.one.n == mo.w3.one.n;
+    const small = fwd.wide and fwd.lone_few > 0 and !x.units and !x.prompts and rows > 1 and experts <= 1024 and mo.w1.one.n == mo.w3.one.n and !mo.w1.one.fp4;
     const tiles: ?am.Pipes = if (small) x.m.kernels.naxPipes(.{ .bits = mo.w1.one.bits, .group = @intCast(mo.w1.one.group) }) else x.nax(mo.w1.one);
     if (tiles) |p_bf| {
         // the experts' inputs as int8 when that form loaded (kernels.int8_experts), so the MMAs run int8 x int8
