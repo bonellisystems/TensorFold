@@ -46,9 +46,13 @@ inline const device bfloat* key_at(const device bfloat* RING, const device bfloa
   const int pos = a.first_pos + row, nwin = min(a.window, pos + 1), nkeys = nwin + a.picks;
   const device int* picks = PICKS + long(row) * a.picks;
   const short2 home = frag_home(ushort(lane));
+  // The query's fragments are read again at each block of keys, not held across them: 64 fewer live values a lane
+  // (the heads are 512 wide), the same bits, 3% less time at 256 rows (AT_HOLD_Q: held, as before)
+#if defined(AT_HOLD_Q)
   frag<bfloat> q[8];
   TF_UNROLL
   for (short t = 0; t < 8; t++) frag_get(q[t], Q + (long(row) * HEADS + h0) * HD + d0, HD, 0, 16 * t, home);
+#endif
   frag<float> acc[4][2];
   TF_UNROLL
   for (short c = 0; c < 4; c++) acc[c][0] = acc[c][1] = frag<float>(0);
@@ -71,7 +75,13 @@ inline const device bfloat* key_at(const device bfloat* RING, const device bfloa
     for (short t = 0; t < 8; t++) {
       const frag<bfloat> b0 = frag<bfloat>(*(const device bfloat4*)(kr[0] + 16 * t), *(const device bfloat4*)(kr[1] + 16 * t));
       const frag<bfloat> b1 = frag<bfloat>(*(const device bfloat4*)(kr[2] + 16 * t), *(const device bfloat4*)(kr[3] + 16 * t));
+#if !defined(AT_HOLD_Q)
+      frag<bfloat> qt;
+      frag_get(qt, Q + (long(row) * HEADS + h0) * HD + d0, HD, 0, 16 * t, home);
+      mma_16x32<false, true>(lo_s, hi_s, qt, b0, b1);
+#else
       mma_16x32<false, true>(lo_s, hi_s, q[t], b0, b1);
+#endif
     }
     TF_UNROLL
     for (short e = 0; e < 8; e++) {
@@ -131,9 +141,15 @@ inline const device bfloat* key_at(const device bfloat* RING, const device bfloa
         frag<bfloat> v0, v1;
         v0 = frag<bfloat>(*(const device bfloat4*)(va + 32 * c), *(const device bfloat4*)(vb + 32 * c));
         v1 = frag<bfloat>(*(const device bfloat4*)(va + 32 * c + 16), *(const device bfloat4*)(vb + 32 * c + 16));
+        // AT_PARTS 2 or 1: the probabilities' first two bf16 parts (16 bits of each), or the first alone (another
+        // rounding than the three parts' exact products)
         mma_16x32<false, false>(acc[c][0], acc[c][1], p1[kb], v0, v1);
+#if !defined(AT_PARTS) || AT_PARTS >= 2
         mma_16x32<false, false>(acc[c][0], acc[c][1], p2[kb], v0, v1);
+#endif
+#if !defined(AT_PARTS) || AT_PARTS >= 3
         mma_16x32<false, false>(acc[c][0], acc[c][1], p3[kb], v0, v1);
+#endif
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -154,3 +170,26 @@ inline const device bfloat* key_at(const device bfloat* RING, const device bfloa
     }
   }
 }
+
+// A check (TF_DS_LAT): 16x32x16 multiply-accumulates alone, on values in registers with no loads or barriers between
+// them: the rate the tensor units themselves take, in bf16 (fp32 sums) and in int8 (int32 sums).
+template <typename A, typename C>
+[[kernel]] void ds_nax_peak(device float* OUT [[buffer(0)]], constant int& reps [[buffer(1)]],
+                            uint lane [[thread_index_in_simdgroup]], uint s [[simdgroup_index_in_threadgroup]],
+                            uint2 tg [[threadgroup_position_in_grid]]) {
+  frag<A> a, b0, b1;
+  TF_UNROLL
+  for (short e = 0; e < 8; e++) {
+    a[e] = A(int((lane + e) & 3));
+    b0[e] = A(int((lane * 3 + e) & 3));
+    b1[e] = A(1);
+  }
+  frag<C> lo = frag<C>(0), hi = frag<C>(0);
+  for (int r = 0; r < reps; r++) {
+    TF_UNROLL
+    for (short t = 0; t < 8; t++) mma_16x32<false, true>(lo, hi, a, b0, b1);
+  }
+  if (lane == 0) OUT[(long(tg.y) * 64 + tg.x) * 4 + s] = float(lo[0]) + float(hi[0]);
+}
+template [[host_name("ds_nax_peak_bf")]] [[kernel]] decltype(ds_nax_peak<bfloat, float>) ds_nax_peak<bfloat, float>;
+template [[host_name("ds_nax_peak_i8")]] [[kernel]] decltype(ds_nax_peak<int8_t, int32_t>) ds_nax_peak<int8_t, int32_t>;

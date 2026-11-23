@@ -341,6 +341,29 @@ pub const Metal = struct {
             try self.splitCheck(&cache);
             try self.unitsCheck(&cache);
             try self.codedCheck(&cache);
+            // the tensor units alone: multiply-accumulates on register values, 16,384 threadgroups of four simdgroups
+            for (self.model.kernels.nax_peak, [_][]const u8{ "bf16", "int8" }) |pipe, name| if (pipe) |p| {
+                const reps: i32 = 100;
+                const tgs: [2]usize = .{ 128, 128 };
+                var peak_s: f64 = std.math.floatMax(f64);
+                for (0..3) |_| {
+                    const pool = mtl.objc.Pool.push();
+                    defer pool.pop();
+                    var cb = self.model.queue.commandBuffer();
+                    var e = cb.compute(.concurrent);
+                    e.setPipeline(p);
+                    e.setBuffer(self.scratch.logits, 0, 0);
+                    e.setBytes(std.mem.asBytes(&reps), 1);
+                    e.dispatchGroups(mtl.Size.of(tgs[0], tgs[1], 1), mtl.Size.of(128, 1, 1));
+                    e.end();
+                    cb.commit();
+                    cb.wait();
+                    if (cb.status() != .completed) return error.DeepseekGpuFailed;
+                    peak_s = @min(peak_s, cb.gpuSeconds());
+                }
+                const macs = @as(f64, @floatFromInt(tgs[0] * tgs[1] * 4 * @as(usize, @intCast(reps)) * 8)) * 8192.0;
+                std.log.info("deepseek_v41 latency: the tensor units alone, {s}: {d:.1}e12 multiply-accumulates a second ({d:.2} ms)", .{ name, macs / peak_s / 1e12, peak_s * 1e3 });
+            };
             { // where a forward's wall time goes: encoding (the GPU idle), the GPU, the rest (commit, wait, wake)
                 for ([_][2]usize{ .{ 1, 1 }, .{ 1, 6 }, .{ 1, 8 }, .{ 4, 16 }, .{ 16, 64 } }) |run| {
                     const n = run[0];
@@ -653,7 +676,7 @@ pub const Metal = struct {
 
     /// TF_DS_LAT: a kernel's dispatch (or a few) 200 times behind barriers in one command buffer: GPU us a repetition.
     /// `cold`: each repetition its own weights (other experts, another layer's matrix), as a forward meets them.
-    const LatOp = enum { w1, w2, touch_w1, touch_then_w1, wq_b, touch_wq_b, touch_then_wq_b, boundary, boundary_then_wq_b, touch_with_boundary_then_wq_b, head, sh_w1, wo_b, rows_boundary, b_w1, w1_b, split, split_w1, merge, merge_w1, router, router_w1, wqb_w1, w1_wqb, wqb_rows, woa_rows, woa_w1, w13, b_w13, tile_glu, tile_w2, u_wq_a, u_wkv, u_wq_b, u_wo_a, u_wo_b, u_sh_w1, u_boundary, u_rms, u_rope, u_fp8, u_sums_o, u_sums_x, u_head, u_qrows, units_w1, router_cols, router_row, glu, sh_glu, route, emix, rms, kvfin, split_picks, merge_picks, pair, sh13, sh_w2, w2_sh, embed_none };
+    const LatOp = enum { w1, w2, touch_w1, touch_then_w1, wq_b, touch_wq_b, touch_then_wq_b, boundary, boundary_then_wq_b, touch_with_boundary_then_wq_b, head, sh_w1, wo_b, rows_boundary, b_w1, w1_b, split, split_w1, merge, merge_w1, router, router_w1, wqb_w1, w1_wqb, wqb_rows, woa_rows, woa_w1, w13, b_w13, tile_glu, tile_w2, u_wq_a, u_wkv, u_wq_b, u_wo_a, u_wo_b, u_sh_w1, u_boundary, u_rms, u_rope, u_fp8, u_sums_o, u_sums_x, u_head, u_qrows, units_w1, router_cols, router_row, u_attend, glu, sh_glu, route, emix, rms, kvfin, split_picks, merge_picks, pair, sh13, sh_w2, w2_sh, embed_none };
     const LatIds = enum { distinct, pairs, same };
     const LatCase = struct { op: LatOp, n: usize, layer: usize = 5, ids: LatIds = .distinct, cold: bool = false, stride: usize = 64, mode: u32 = 0, per: usize = 1 };
     fn latency(self: *Metal, cache: *st.Cache) !void {
@@ -663,6 +686,7 @@ pub const Metal = struct {
         const ids = try m.device.buffer(total * 4, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
         defer ids.deinit();
         const cases = [_]LatCase{
+            .{ .op = .u_attend, .n = 64 },                  .{ .op = .u_attend, .n = 256 },
             // a lone window's stages, each alone behind barriers (n slots, n / 6 rows; cold: each repetition its weights)
             .{ .op = .emix, .n = 6 },                       .{ .op = .emix, .n = 36 },
             .{ .op = .emix, .n = 6, .mode = 2 },            .{ .op = .emix, .n = 36, .mode = 2 },           .{ .op = .emix, .n = 36, .stride = 1 },
@@ -706,6 +730,9 @@ pub const Metal = struct {
         for (order.slice(i32, 16384), 0..) |*v, i| v.* = @intCast(i);
         for (cases) |case| {
             const n = case.n;
+            if (case.op == .u_attend) { // every row's picks: the cache's first 128 groups, then none
+                for (s.picks.slice(i32, n * st.picks), 0..) |*v, i| v.* = if (i % st.picks < 128) @intCast(i % st.picks) else -1;
+            }
             for (ids.slice(u32, total), 0..) |*v, i| v.* = @intCast(switch (case.ids) {
                 .distinct => (i * 37 + 11) % c.experts,
                 .pairs => (i / 2 * 37 + 11) % c.experts,
@@ -873,6 +900,8 @@ pub const Metal = struct {
                             x.indexedAt(mo.w3, n, s.normed, ids, off, s.up);
                         },
                         .sh_w1 => x.linear(dl.moe.shared.w1, s.normed, 0, s.sh_gate, 0, n),
+                        // a prompt chunk's attention for n rows over their window and 512 picks
+                        .u_attend => xu.attendTensor(s.q, cache.windows[li], cache.sources[0].latents, s.picks, st.picks, l.attn.sink, s.o),
                         .router_cols => ffn.router(xr, mo.router, n / 6, c.experts),
                         .router_row => xr.gemvRows(mo.router, s.normed, c.hidden, s.router, n / 6, c.experts, c.hidden),
                         .glu => ffn.glu(x, n, true),
@@ -917,6 +946,11 @@ pub const Metal = struct {
                 best = @min(best, cb.gpuSeconds() * 1e6 / @as(f64, @floatFromInt(reps)));
             }
             std.log.info("deepseek_v41 latency: {s} x{d} per {d} layer {d}{s}{s}: {d:.1} us", .{ @tagName(case.op), n, case.per, case.layer, if (case.cold) " cold" else " warm", if (!rowp.coded) " plain" else "", best });
+            if (case.op == .u_attend) {
+                var h: u64 = 0xcbf29ce484222325;
+                for (s.o.slice(u16, n * c.heads * c.head_dim)) |v| h = (h ^ v) *% 0x100000001b3;
+                std.log.info("deepseek_v41 latency: u_attend x{d}: its outputs' hash {x}", .{ n, h });
+            }
         }
     }
 

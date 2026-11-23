@@ -38,6 +38,8 @@ pub const Kernels = struct {
     nax_coded: [9]?am.Pipes = @splat(null),
     /// A prompt chunk's attention on the tensor units (v41_attend_nax.metal); null without them.
     attend_nax: ?mtl.Pipeline = null,
+    /// A check's kernels: the tensor units' multiply-accumulates alone, bf16 and int8 (TF_DS_LAT).
+    nax_peak: [2]?mtl.Pipeline = .{ null, null },
     /// A prompt chunk's index scores on the tensor units (v41_index_nax.metal); null without them.
     index_nax: ?mtl.Pipeline = null,
     /// core/simd_qmm_bits: a window's dense projections on 8-row simdgroup-matrix tiles, a scalar twin at 1-2 rows.
@@ -63,6 +65,7 @@ pub const Kernels = struct {
         for (self.nax_coded) |set| if (set) |pipes| for (pipes) |p| p.deinit();
         for (self.nax_f32) |set| if (set) |pipes| for (pipes) |p| p.deinit();
         if (self.attend_nax) |p| p.deinit();
+        for (self.nax_peak) |q| if (q) |p| p.deinit();
         if (self.index_nax) |p| p.deinit();
         if (self.tiles) |*t| t.deinit();
         self.rows.deinit();
@@ -113,11 +116,27 @@ pub fn load(device: mtl.Device, config: *const cfg.Config, block_dense: cfg.Widt
     out.index_nax = null;
     if (device.tensorUnits()) {
         const a = std.heap.c_allocator;
-        const src = try frags.source(device, a, sources.deepseek_v41_attend_nax);
+        // TF_DS_ATTEND_DEFS: comma-separated NAME=VALUE defines ahead of the kernel's text (a check of its variants)
+        var defs: std.ArrayList(u8) = .empty;
+        defer defs.deinit(a);
+        if (std.c.getenv("TF_DS_ATTEND_DEFS")) |v| {
+            var it = std.mem.tokenizeScalar(u8, std.mem.span(v), ',');
+            while (it.next()) |d| {
+                const eq = std.mem.indexOfScalar(u8, d, '=') orelse d.len;
+                try defs.appendSlice(a, "#define ");
+                try defs.appendSlice(a, d[0..eq]);
+                try defs.append(a, ' ');
+                try defs.appendSlice(a, if (eq < d.len) d[eq + 1 ..] else "1");
+                try defs.append(a, '\n');
+            }
+        }
+        try defs.appendSlice(a, sources.deepseek_v41_attend_nax);
+        const src = try frags.source(device, a, defs.items);
         defer a.free(src);
         const nax_lib = try mtl.Library.fromSource(device, src, mtl.CompileOptions.mlx());
         defer nax_lib.deinit();
         out.attend_nax = try mtl.Pipeline.init(device, nax_lib, "ds_attend_nax", false);
+        out.nax_peak = .{ mtl.Pipeline.init(device, nax_lib, "ds_nax_peak_bf", false) catch null, mtl.Pipeline.init(device, nax_lib, "ds_nax_peak_i8", false) catch null };
     }
     errdefer if (out.attend_nax) |p| p.deinit();
     if (device.tensorUnits()) {
