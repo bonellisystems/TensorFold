@@ -358,15 +358,16 @@ struct GemvArgs {
 };
 
 // y[r, j] = sum_k x[r, (j / group_n) * k + kk] W[j, kk]: bf16 weights, fp32 sums; a column a simdgroup, 8 rows.
-template <typename XT, typename YT>
+// RT rows a threadgroup (8; 1: a row each, so a window's rows run side by side instead of one after another in a lane).
+template <typename XT, typename YT, int RT = 8>
 [[kernel]] void ds_gemv(const device XT* X [[buffer(0)]], const device bfloat* W [[buffer(1)]],
                         device YT* Y [[buffer(2)]], constant GemvArgs& a [[buffer(3)]],
                         uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
                         uint sg [[simdgroup_index_in_threadgroup]]) {
   const int j = int(tg.x) * 8 + int(sg);
   if (j >= a.n) return;
-  const int r0 = int(tg.y) * 8;
-  const int nr = min(8, a.rows - r0);
+  const int r0 = int(tg.y) * RT;
+  const int nr = min(RT, a.rows - r0);
   const device bfloat* w = W + size_t(j) * a.k;
   const int xo = (j / a.group_n) * a.k;
   float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -430,6 +431,7 @@ template [[host_name("ds_gemv_cols_bf_f32")]] [[kernel]]
 decltype(ds_gemv_cols<bfloat, float>) ds_gemv_cols<bfloat, float>;
 template [[host_name("ds_gemv_bf_bf")]] [[kernel]] decltype(ds_gemv<bfloat, bfloat>) ds_gemv<bfloat, bfloat>;
 template [[host_name("ds_gemv_bf_f32")]] [[kernel]] decltype(ds_gemv<bfloat, float>) ds_gemv<bfloat, float>;
+template [[host_name("ds_gemv_row_bf_f32")]] [[kernel]] decltype(ds_gemv<bfloat, float, 1>) ds_gemv<bfloat, float, 1>;
 
 // Reads of each item's `bytes` (item y at ids[y] * bytes, or y * bytes without ids), a measurement (TF_DS_LAT).
 // mode 0: one word every `stride` bytes, 32 a thread. mode 1: all of it, a thread its own `stride` contiguous bytes in

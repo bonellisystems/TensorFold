@@ -18,7 +18,7 @@ pub const names = [_][:0]const u8{
     "ds_vit_attend",        "ds_vit_glu",      "ds_unfold",        "ds_put_image",        "ds_attend_split",
     "ds_attend_merge",      "ds_kv_finish",    "ds_hc_expand_mix", "ds_sort_place",       "ds_hc_expand_mix_rows",
     "ds_gemv_cols_bf_f32",   "ds_group_units",  "ds_touch",        "ds_sum_segs",
-    "ds_route_rank",        "ds_route_shared",
+    "ds_route_rank",        "ds_route_shared", "ds_gemv_row_bf_f32",
 };
 
 /// A prompt chunk's routed experts in int8 (x a 32 columns and the codes as int8, int32 sums); set before loading.
@@ -33,6 +33,8 @@ pub const Kernels = struct {
     nax_f32: [9]?am.Pipes = @splat(null),
     /// The routed experts' widths in core/affine_mm's int8 form (int8_experts); null when off.
     nax_i8: [9]?am.Pipes = @splat(null),
+    /// The routed experts' form (`nax_i8`, else `nax`) over coded scales and biases (row_projection.encodePairs).
+    nax_coded: [9]?am.Pipes = @splat(null),
     /// A prompt chunk's attention on the tensor units (v41_attend_nax.metal); null without them.
     attend_nax: ?mtl.Pipeline = null,
     /// A prompt chunk's index scores on the tensor units (v41_index_nax.metal); null without them.
@@ -57,6 +59,7 @@ pub const Kernels = struct {
         for (self.pipelines) |p| p.deinit();
         for (self.nax) |set| if (set) |pipes| for (pipes) |p| p.deinit();
         for (self.nax_i8) |set| if (set) |pipes| for (pipes) |p| p.deinit();
+        for (self.nax_coded) |set| if (set) |pipes| for (pipes) |p| p.deinit();
         for (self.nax_f32) |set| if (set) |pipes| for (pipes) |p| p.deinit();
         if (self.attend_nax) |p| p.deinit();
         if (self.index_nax) |p| p.deinit();
@@ -103,6 +106,7 @@ pub fn load(device: mtl.Device, config: *const cfg.Config, block_dense: cfg.Widt
     errdefer if (out.tiles) |*t| t.deinit();
     out.nax = @splat(null);
     out.nax_i8 = @splat(null);
+    out.nax_coded = @splat(null);
     out.nax_f32 = @splat(null);
     out.attend_nax = null;
     out.index_nax = null;
@@ -145,6 +149,11 @@ pub fn load(device: mtl.Device, config: *const cfg.Config, block_dense: cfg.Widt
             if (w.group != 64 or out.nax_i8[w.bits] != null) continue;
             out.nax_i8[w.bits] = try naxLoad(device, w.bits, true);
         };
+        errdefer for (out.nax_coded) |set| if (set) |pipes| for (pipes) |p| p.deinit();
+        for (config.experts) |w| {
+            if (w.group != 64 or (w.bits != 2 and w.bits != 3) or out.nax_coded[w.bits] != null) continue;
+            out.nax_coded[w.bits] = try naxLoadAs(device, .{ .bits = w.bits, .group = 64, .glu = .weighted, .int8 = int8_experts, .coded = true });
+        }
     }
     return out;
 }

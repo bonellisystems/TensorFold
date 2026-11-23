@@ -124,6 +124,8 @@ pub const Metal = struct {
         if (std.c.getenv("TF_DS_NO_LONG_COPIES") != null) long_copies = false;
         if (std.c.getenv("TF_DS_NO_WIDE_PROMPTS") != null) fwd.wide_prompts = false;
         if (std.c.getenv("TF_DS_ALL_CHUNKS") != null) fwd.live_chunks = false;
+        if (std.c.getenv("TF_DS_MIX_ROWS")) |v| fwd.mix_rows = std.fmt.parseInt(usize, std.mem.span(v), 10) catch fwd.mix_rows;
+        if (std.c.getenv("TF_DS_ROUTER_ROWS")) |v| fwd.router_rows = std.fmt.parseInt(usize, std.mem.span(v), 10) catch fwd.router_rows;
         if (std.c.getenv("TF_DS_REROUTE")) |v| { // keep,among,rows (lossy): "4,12,9" is pico-dgx-ds4's setting
             var it = std.mem.splitScalar(u8, std.mem.span(v), ',');
             const keep = std.fmt.parseInt(u32, it.next() orelse "", 10) catch 0;
@@ -350,6 +352,33 @@ pub const Metal = struct {
                     std.log.info("deepseek_v41 latency: a {d}-row window, scales {s}: {d:.2} ms", .{ w, if (by_code) "coded" else "plain", ms });
                 };
             }
+            { // shared rounds the same way, and their logits' bytes against each other
+                defer rowp.coded = true;
+                const bytes = self.scratch.logits.length();
+                const keep = try self.gpa.alloc(u8, bytes);
+                defer self.gpa.free(keep);
+                for ([_][2]usize{ .{ 2, 16 }, .{ 4, 16 }, .{ 4, 24 }, .{ 8, 32 }, .{ 16, 64 } }) |run| {
+                    const n = run[0];
+                    const each = run[1] / n;
+                    var segs: [max_streams]fwd.Seg = undefined;
+                    for (segs[0..n], caches[0..n], 0..) |*g, cc, k| g.* = .{ .cache = cc, .tokens = ids[(k * 7) % 240 ..][0..each], .r0 = k * each };
+                    for ([_]bool{ true, false, true, false }, 0..) |by_code, turn| {
+                        rowp.coded = by_code;
+                        var ms: f64 = std.math.floatMax(f64);
+                        for (0..5) |_| {
+                            const t0 = now();
+                            try fwd.many(self.model, &self.scratch, segs[0..n], .all);
+                            ms = @min(ms, now() - t0);
+                            for (caches[0..n]) |cc| cc.len = base;
+                        }
+                        const got = self.scratch.logits.contents()[0..bytes];
+                        var differ: usize = 0;
+                        if (turn == 0) @memcpy(keep, got);
+                        for (keep, got) |u, v| differ += @intFromBool(u != v);
+                        std.log.info("deepseek_v41 latency: {d} streams {d} rows{s}, scales {s}: {d:.2} ms; {d} logit bytes differ from the first run", .{ n, run[1], if (fwd.wide and n >= fwd.wide_streams and run[1] >= fwd.wide_rows) " (wide)" else "", if (by_code) "coded" else "plain", ms, differ });
+                    }
+                }
+            }
             try self.latency(&cache);
         }
         if (std.c.getenv("TF_DS_PROFILE_CHUNK") != null) { // a lone prompt chunk by section, at depth one chunk
@@ -373,7 +402,7 @@ pub const Metal = struct {
             for (sections, fwd.sections) |v, name| std.log.info("deepseek_v41 profile:   {s}: {d:.1} ms", .{ name, v * 1e3 });
         }
         if (std.c.getenv("TF_DS_PROFILE") != null) { // GPU ms by section of shared forwards (each section its own waited buffer)
-            for ([_][2]usize{ .{ 1, 1 }, .{ 1, 6 }, .{ 4, 4 }, .{ 16, 16 }, .{ 16, 64 }, .{ 1, 16 }, .{ 1, 32 }, .{ 1, 64 }, .{ 1, 96 } }) |run| {
+            for ([_][2]usize{ .{ 1, 1 }, .{ 1, 6 }, .{ 2, 12 }, .{ 2, 16 }, .{ 4, 4 }, .{ 4, 16 }, .{ 4, 24 }, .{ 8, 32 }, .{ 16, 16 }, .{ 16, 64 }, .{ 1, 16 }, .{ 1, 32 }, .{ 1, 64 }, .{ 1, 96 } }) |run| {
                 const n = run[0];
                 const each = run[1] / n;
                 var segs: [max_streams]fwd.Seg = undefined;
@@ -550,7 +579,7 @@ pub const Metal = struct {
 
     /// TF_DS_LAT: a kernel's dispatch (or a few) 200 times behind barriers in one command buffer: GPU us a repetition.
     /// `cold`: each repetition its own weights (other experts, another layer's matrix), as a forward meets them.
-    const LatOp = enum { w1, w2, touch_w1, touch_then_w1, wq_b, touch_wq_b, touch_then_wq_b, boundary, boundary_then_wq_b, touch_with_boundary_then_wq_b, head, sh_w1, wo_b, rows_boundary, b_w1, w1_b, split, split_w1, merge, merge_w1, router, router_w1, wqb_w1, w1_wqb, wqb_rows, woa_rows, woa_w1, w13, b_w13, tile_glu, tile_w2, u_wq_a, u_wkv, u_wq_b, u_wo_a, u_wo_b, u_sh_w1, u_boundary, u_rms, u_rope, u_fp8, u_sums_o, u_sums_x, u_head, u_qrows, units_w1, glu, sh_glu, route, emix, rms, kvfin, split_picks, merge_picks, pair, sh13, sh_w2, w2_sh, embed_none };
+    const LatOp = enum { w1, w2, touch_w1, touch_then_w1, wq_b, touch_wq_b, touch_then_wq_b, boundary, boundary_then_wq_b, touch_with_boundary_then_wq_b, head, sh_w1, wo_b, rows_boundary, b_w1, w1_b, split, split_w1, merge, merge_w1, router, router_w1, wqb_w1, w1_wqb, wqb_rows, woa_rows, woa_w1, w13, b_w13, tile_glu, tile_w2, u_wq_a, u_wkv, u_wq_b, u_wo_a, u_wo_b, u_sh_w1, u_boundary, u_rms, u_rope, u_fp8, u_sums_o, u_sums_x, u_head, u_qrows, units_w1, router_cols, router_row, glu, sh_glu, route, emix, rms, kvfin, split_picks, merge_picks, pair, sh13, sh_w2, w2_sh, embed_none };
     const LatIds = enum { distinct, pairs, same };
     const LatCase = struct { op: LatOp, n: usize, layer: usize = 5, ids: LatIds = .distinct, cold: bool = false, stride: usize = 64, mode: u32 = 0, per: usize = 1 };
     fn latency(self: *Metal, cache: *st.Cache) !void {
@@ -573,6 +602,12 @@ pub const Metal = struct {
             .{ .op = .woa_rows, .n = 6, .cold = true },     .{ .op = .woa_rows, .n = 36, .cold = true },
             .{ .op = .wo_b, .n = 1, .cold = true },         .{ .op = .wo_b, .n = 6, .cold = true },
             .{ .op = .router, .n = 6, .cold = true },       .{ .op = .router, .n = 36, .cold = true },
+            .{ .op = .router_row, .n = 36, .cold = true },  .{ .op = .router, .n = 96, .cold = true },      .{ .op = .router_cols, .n = 96, .cold = true },
+            .{ .op = .router_row, .n = 96, .cold = true },  .{ .op = .router_cols, .n = 384, .cold = true }, .{ .op = .router_row, .n = 384, .cold = true },
+            .{ .op = .router_cols, .n = 1152, .cold = true }, .{ .op = .router_row, .n = 1152, .cold = true },
+            .{ .op = .emix, .n = 96 },                      .{ .op = .emix, .n = 96, .mode = 1 },           .{ .op = .emix, .n = 144 },
+            .{ .op = .emix, .n = 144, .mode = 1 },          .{ .op = .emix, .n = 384 },                     .{ .op = .emix, .n = 384, .mode = 1 },
+            .{ .op = .emix, .n = 1152 },                    .{ .op = .emix, .n = 1152, .mode = 1 },
             .{ .op = .sh13, .n = 6, .cold = true },         .{ .op = .sh13, .n = 36, .cold = true },
             .{ .op = .route, .n = 6 },                      .{ .op = .route, .n = 36 },
             .{ .op = .sh_glu, .n = 6 },                     .{ .op = .sh_glu, .n = 36 },
@@ -761,13 +796,18 @@ pub const Metal = struct {
                             x.indexedAt(mo.w3, n, s.normed, ids, off, s.up);
                         },
                         .sh_w1 => x.linear(dl.moe.shared.w1, s.normed, 0, s.sh_gate, 0, n),
+                        .router_cols => ffn.router(xr, mo.router, n / 6, c.experts),
+                        .router_row => xr.gemvRows(mo.router, s.normed, c.hidden, s.router, n / 6, c.experts, c.hidden),
                         .glu => ffn.glu(x, n, true),
                         .sh_glu => ffn.gluTo(xr, n / 6, false, s.route_weight, s.sh_gate, s.sh_up, s.sh_act),
                         .route => ffn.route(xr, mo, c.topk, c.experts),
-                        .emix => {
+                        .emix => { // mode 1: a threadgroup a row and slice at any row count
                             fwd.pending_expand = true;
                             fwd.pending_topk = c.topk;
+                            const was = fwd.mix_rows;
+                            if (case.mode == 1) fwd.mix_rows = std.math.maxInt(usize);
                             xr.boundary(l.hc_attn, s.pre[0], s.pre[1], l.attn_norm);
+                            fwd.mix_rows = was;
                         },
                         .rms => xr.rms(s.qr, 0, l.attn.q_norm, s.qr, 0, n / 6, c.q_rank),
                         .kvfin => xr.kvFinish(s.kv, l.attn.kv_norm, m.freq(li), cache.windows[li]),

@@ -37,7 +37,9 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
     const side = !x.units or (x.segs.len > 1 and !x.prompts and rows < fwd.side_rows);
     var xs = x; // the shared expert's view: never the tensor units
     xs.units = false;
-    if (rows >= fwd.nax_rows) {
+    if (rows > 1 and rows <= fwd.router_rows) {
+        x.gemvRows(mo.router, s.normed, c.hidden, s.router, rows, experts, c.hidden);
+    } else if (rows >= fwd.nax_rows) {
         router(x, mo.router, rows, experts);
     } else x.gemv(true, mo.router, s.normed, 0, c.hidden, s.router, 0, rows, experts, c.hidden, experts);
     if (side and x.split) {
@@ -109,7 +111,10 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
     if (tiles) |p_bf| {
         // the experts' inputs as int8 when that form loaded (kernels.int8_experts), so the MMAs run int8 x int8
         const p8: ?am.Pipes = x.m.kernels.nax_i8[mo.w1.one.bits];
-        const p = p8 orelse p_bf;
+        // the scales and biases a byte a group when the load coded them (the same values: fewer bytes a tile's step)
+        const pc: ?am.Pipes = if (row.coded and mo.w1.codes != null and mo.w3.codes != null and mo.w2.codes != null) x.m.kernels.nax_coded[mo.w1.one.bits] else null;
+        const by_code = pc != null;
+        const p = pc orelse p8 orelse p_bf;
         const int8 = p8 != null;
         // a prompt chunk: slots sorted by expert, each expert's rows through its weights once on the tensor units
         const blocks = (slots + st.sort_block - 1) / st.sort_block;
@@ -160,8 +165,8 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
         x.fence();
         if (int8) am.bindScales(e, xa);
         if (counted) {
-            am.gatherGluWeightedCounted(e, p, if (int8) xq else normed, sums, fwd.matrix(mo.w1.one), fwd.matrix(mo.w3.one), offs, order, fwd.Ref{ .buf = s.wsort }, act, @intCast(slots), pk, @intCast(topk), c.swiglu_limit, fwd.Ref{ .buf = s.tile_counts });
-        } else am.gatherGluWeighted(e, p, if (int8) xq else normed, sums, fwd.matrix(mo.w1.one), fwd.matrix(mo.w3.one), offs, order, fwd.Ref{ .buf = s.wsort }, act, @intCast(slots), pk, @intCast(topk), c.swiglu_limit);
+            am.gatherGluWeightedCounted(e, p, if (int8) xq else normed, sums, fwd.matrixOf(mo.w1, by_code), fwd.matrixOf(mo.w3, by_code), offs, order, fwd.Ref{ .buf = s.wsort }, act, @intCast(slots), pk, @intCast(topk), c.swiglu_limit, fwd.Ref{ .buf = s.tile_counts });
+        } else am.gatherGluWeighted(e, p, if (int8) xq else normed, sums, fwd.matrixOf(mo.w1, by_code), fwd.matrixOf(mo.w3, by_code), offs, order, fwd.Ref{ .buf = s.wsort }, act, @intCast(slots), pk, @intCast(topk), c.swiglu_limit);
         if (few > 0) {
             x.with();
             x.grouped(mo.w1, slots, s.normed, s.units, s.gate, false);
@@ -177,8 +182,8 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
         x.fence();
         if (int8) am.bindScales(e, xa);
         if (counted) {
-            am.gatherToCounted(e, p, if (int8) xq else act, sums, fwd.matrix(mo.w2.one), offs, fwd.Ref{ .buf = s.experts }, order, @intCast(slots), pk, fwd.Ref{ .buf = s.tile_counts, .off = 12 });
-        } else am.gatherTo(e, p, if (int8) xq else act, sums, fwd.matrix(mo.w2.one), offs, fwd.Ref{ .buf = s.experts }, order, @intCast(slots), pk);
+            am.gatherToCounted(e, p, if (int8) xq else act, sums, fwd.matrixOf(mo.w2, by_code), offs, fwd.Ref{ .buf = s.experts }, order, @intCast(slots), pk, fwd.Ref{ .buf = s.tile_counts, .off = 12 });
+        } else am.gatherTo(e, p, if (int8) xq else act, sums, fwd.matrixOf(mo.w2, by_code), offs, fwd.Ref{ .buf = s.experts }, order, @intCast(slots), pk);
         if (few > 0) {
             x.with();
             x.grouped(mo.w2, slots, s.gate, s.units, s.experts, true);
@@ -233,7 +238,7 @@ pub fn route(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) void {
 }
 
 /// A chunk's router logits: `gemv`'s sums, 4 outputs a simdgroup so each input is read once for them.
-fn router(x: Enc, w: wts.Tensor, rows: usize, experts: usize) void {
+pub fn router(x: Enc, w: wts.Tensor, rows: usize, experts: usize) void {
     x.pipe("ds_gemv_cols_bf_f32");
     x.buf(x.s.normed, 0, 0);
     x.tensor(w, 1);

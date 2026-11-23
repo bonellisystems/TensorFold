@@ -8,7 +8,8 @@ const frags = @import("frags.zig");
 pub const Glu = enum { clipped, plain, weighted };
 
 /// The weights' bits (2-6 or 8) and group (32, 64 or 128), the output's type and the GLU epilogue.
-pub const Format = struct { bits: u8 = 4, group: u16 = 64, out_f32: bool = false, glu: Glu = .clipped, int8: bool = false, int8_cols: u8 = 32 };
+/// `coded`: the scales and biases bound as a byte a group and the table of pairs the bytes name (row_projection.encodePairs).
+pub const Format = struct { bits: u8 = 4, group: u16 = 64, out_f32: bool = false, glu: Glu = .clipped, int8: bool = false, int8_cols: u8 = 32, coded: bool = false };
 
 /// The kernel source for `f` (nax.h inlined for this GPU).
 pub fn source(device: mtl.Device, a: std.mem.Allocator, f: Format) ![]u8 {
@@ -24,10 +25,10 @@ pub fn source(device: mtl.Device, a: std.mem.Allocator, f: Format) ![]u8 {
         .weighted => "#define TF_GLU_WEIGHTED 1\n",
     };
     const out = if (f.out_f32) "float" else "bfloat";
-    const head = "#define TF_BITS {d}\n#define TF_GROUP {d}\n#define TF_OUT_T {s}\n{s}{s}{s}";
+    const head = "#define TF_BITS {d}\n#define TF_GROUP {d}\n#define TF_OUT_T {s}\n{s}{s}{s}{s}";
     var line: [48]u8 = undefined;
     const int8 = if (f.int8) try std.fmt.bufPrint(&line, "#define TF_I8 1\n#define TF_QG {d}\n", .{f.int8_cols}) else "";
-    return std.fmt.allocPrint(a, head, .{ f.bits, f.group, out, glu, int8, body });
+    return std.fmt.allocPrint(a, head, .{ f.bits, f.group, out, glu, int8, if (f.coded) "#define TF_CODED 1\n" else "", body });
 }
 
 /// Entry points: row sums, the dense matmul, gathers by tile height, scattering gathers, the experts' gate and up through a pair order into SwiGLU.

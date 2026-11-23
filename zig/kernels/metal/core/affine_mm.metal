@@ -296,10 +296,20 @@ inline void am_step128(thread frag<float> (&acc)[TM][2], thread frag<float> (&pa
   }
 }
 
+// TF_CODED: the scales and biases as a byte a group naming its pair in a table (row_projection.zig's encodePairs):
+// S holds the bytes and B the table's [256][2] bf16, the values the checkpoint has for the group.
+#if defined(TF_CODED)
+#define AM_S_T uchar
+#define AM_B_AT(b, off) (b)
+#else
+#define AM_S_T bfloat
+#define AM_B_AT(b, off) ((b) + (off))
+#endif
+
 // TM 16-row fragments (`live` rows; a dead row's start is a live one's) times a [64, K] code block.
 template <int TM>
 inline void am_k_loop(thread frag<float> (&acc)[TM][2], thread const AmRows<TM>& rows, int K, int live,
-                      const device uchar* wq, const device bfloat* scales, const device bfloat* biases,
+                      const device uchar* wq, const device AM_S_T* scales, const device bfloat* biases,
                       threadgroup AM_T* tile, threadgroup float* sb, int tn, uint t, short2 home) {
   threadgroup AM_T* mine = tile + (t / 2) * PAD + 32 * (t % 2);
   const int g_mine = TF_GROUP == 32 ? int(t % 2) : 0; // at g32 each thread of a pair takes one group's scale and bias
@@ -315,9 +325,16 @@ inline void am_k_loop(thread frag<float> (&acc)[TM][2], thread const AmRows<TM>&
     threadgroup_barrier(mem_flags::mem_threadgroup);
     am_codes(am_load(wq), mine);
     if (TF_GROUP == 32 || t % 2 == 0) {
+#if defined(TF_CODED)
+      const device bfloat* pair = biases + 2 * int(scales[g_mine]);
+      const float s = float(pair[0]);
+      sb[g_mine * 128 + t / 2] = s;
+      sb[g_mine * 128 + 64 + t / 2] = float(pair[1]) - OFF * s;
+#else
       const float s = float(scales[g_mine]);
       sb[g_mine * 128 + t / 2] = s;
       sb[g_mine * 128 + 64 + t / 2] = float(biases[g_mine]) - OFF * s;
+#endif
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 #if TF_GROUP == 128
@@ -328,7 +345,9 @@ inline void am_k_loop(thread frag<float> (&acc)[TM][2], thread const AmRows<TM>&
     }
     wq += STEP_BYTES;
     scales += k % 128 == 64 ? 1 : 0;
+#if !defined(TF_CODED)
     biases += k % 128 == 64 ? 1 : 0;
+#endif
 #else
     if (live > 16 * (TM - 1)) {
       am_step<TM, TM>(acc, rows, k, tile, sb, tn, home);
@@ -337,7 +356,9 @@ inline void am_k_loop(thread frag<float> (&acc)[TM][2], thread const AmRows<TM>&
     }
     wq += STEP_BYTES;
     scales += NG;
+#if !defined(TF_CODED)
     biases += NG;
+#endif
 #endif
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -425,7 +446,7 @@ inline AmRows<TM> am_rows(const device AM_T* x, int ldx, const device float* xs,
 // Rows [row, row + rows) of x times weight rows [wrow0, wrow0 + 64) of a [*, K] matrix into y (ld N) at column col.
 template <int BM>
 inline void am_block(const device AM_T* x, int ldx, const device float* xs, int ldxs, int row, int rows, int K,
-                     int ldy, int col, long wrow0, const device uint32_t* w, const device bfloat* scales,
+                     int ldy, int col, long wrow0, const device uint32_t* w, const device AM_S_T* scales,
                      const device bfloat* biases, device TF_OUT_T* y, threadgroup AM_T* tile, threadgroup float* sb,
                      uint sg, uint lane, const device float* xa, const device int32_t* dst = nullptr,
                      const device int32_t* order = nullptr, int topk = 1, int kw = 0, int k0 = 0) {
@@ -440,7 +461,7 @@ inline void am_block(const device AM_T* x, int ldx, const device float* xs, int 
   frag<float> acc[TM][2];
   am_k_loop<TM>(acc, starts, K, live,
                 (const device uchar*)w + wrow * (KW * TF_BITS / 8) + k0 * TF_BITS / 8 + HALF_BYTES * (t % 2),
-                scales + wrow * (KW / TF_GROUP) + k0 / TF_GROUP, biases + wrow * (KW / TF_GROUP) + k0 / TF_GROUP, tile,
+                scales + wrow * (KW / TF_GROUP) + k0 / TF_GROUP, AM_B_AT(biases, wrow * (KW / TF_GROUP) + k0 / TF_GROUP), tile,
                 sb, tn, uint(t), home);
   if (dst != nullptr) {
     if (live > 0) am_scatter<TM>(acc, y, dst + row + tm, ldy, col + tn, live, home);
@@ -451,7 +472,7 @@ inline void am_block(const device AM_T* x, int ldx, const device float* xs, int 
 
 // y [rows, n] = x [rows, k] W^T, n a multiple of 64: 64x64 tiles, a batch along tg.z (MmStrides).
 [[kernel]] void tf_affine_mm(const device AM_T* X [[buffer(0)]], const device uint32_t* W [[buffer(1)]],
-                             const device bfloat* S [[buffer(2)]], const device bfloat* B [[buffer(3)]],
+                             const device AM_S_T* S [[buffer(2)]], const device bfloat* B [[buffer(3)]],
                              const device float* XS [[buffer(4)]], constant MmArgs& a [[buffer(5)]],
                              device TF_OUT_T* Y [[buffer(6)]], constant MmStrides& st [[buffer(7)]] AM_XA,
                              uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
@@ -473,7 +494,7 @@ inline void am_block(const device AM_T* x, int ldx, const device float* xs, int 
 #define TF_GATHER(BM)                                                                                                   \
   [[kernel]] void tf_affine_gather_##BM(                                                                                \
       const device AM_T* X [[buffer(0)]], const device uint32_t* W [[buffer(1)]],                                      \
-      const device bfloat* S [[buffer(2)]], const device bfloat* B [[buffer(3)]],                                      \
+      const device AM_S_T* S [[buffer(2)]], const device bfloat* B [[buffer(3)]],                                      \
       const device float* XS [[buffer(4)]], constant MmArgs& a [[buffer(5)]], device TF_OUT_T* Y [[buffer(6)]],       \
       const device int32_t* OFFS [[buffer(7)]] AM_XA, uint sg [[simdgroup_index_in_threadgroup]],                     \
       uint lane [[thread_index_in_simdgroup]], uint3 tg [[threadgroup_position_in_grid]]) {                           \
@@ -492,7 +513,7 @@ TF_GATHER(64)
 #define TF_GATHER_SCATTER(BM)                                                                                           \
   [[kernel]] void tf_affine_gather_scatter_##BM(                                                                        \
       const device AM_T* X [[buffer(0)]], const device uint32_t* W [[buffer(1)]],                                      \
-      const device bfloat* S [[buffer(2)]], const device bfloat* B [[buffer(3)]],                                      \
+      const device AM_S_T* S [[buffer(2)]], const device bfloat* B [[buffer(3)]],                                      \
       const device float* XS [[buffer(4)]], constant MmArgs& a [[buffer(5)]], device TF_OUT_T* Y [[buffer(6)]],       \
       const device int32_t* OFFS [[buffer(7)]], const device int32_t* DST [[buffer(8)]] AM_XA,                        \
       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],                            \
@@ -571,10 +592,10 @@ inline void am_store_glu(thread const frag<float> (&acc)[TM][2], device bfloat* 
 #define TF_GATHER_GLU(BM)                                                                                               \
   [[kernel]] void tf_affine_gather_glu_##BM(                                                                            \
       const device AM_T* X [[buffer(0)]], const device uint32_t* WG [[buffer(1)]],                                     \
-      const device bfloat* SG [[buffer(2)]], const device bfloat* BG [[buffer(3)]],                                    \
+      const device AM_S_T* SG [[buffer(2)]], const device bfloat* BG [[buffer(3)]],                                    \
       const device float* XS [[buffer(4)]], constant MmArgs& a [[buffer(5)]], device bfloat* Y [[buffer(6)]],          \
       const device int32_t* OFFS [[buffer(7)]], const device int32_t* ORDER [[buffer(8)]],                            \
-      const device uint32_t* WU [[buffer(9)]], const device bfloat* SU [[buffer(10)]],                                 \
+      const device uint32_t* WU [[buffer(9)]], const device AM_S_T* SU [[buffer(10)]],                                 \
       const device bfloat* BU [[buffer(11)]], constant float2& glu [[buffer(12)]] TF_GLU_WS AM_XA,                     \
       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],                            \
       uint3 tg [[threadgroup_position_in_grid]]) {                                                                     \
@@ -594,7 +615,7 @@ inline void am_store_glu(thread const frag<float> (&acc)[TM][2], device bfloat* 
     frag<float> acc[TM][2];                                                                                            \
     am_k_loop<TM>(acc, starts, a.k, live,                                                                              \
                   (const device uchar*)(up ? WU : WG) + wrow * (a.k * TF_BITS / 8) + HALF_BYTES * (t % 2),            \
-                  (up ? SU : SG) + wrow * (a.k / TF_GROUP), (up ? BU : BG) + wrow * (a.k / TF_GROUP), tile, sb, tn,     \
+                  (up ? SU : SG) + wrow * (a.k / TF_GROUP), AM_B_AT((up ? BU : BG), wrow * (a.k / TF_GROUP)), tile, sb, tn, \
                   uint(t), home);                                                                                      \
     am_store_glu<TM>(acc, Y + long(row + tm) * a.n + c0 + tn / 2, a.n, live, home, glu.y, TF_GLU_WS_AT(row + tm));    \
   }

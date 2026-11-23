@@ -50,7 +50,20 @@ pub const nax_rows = 16;
 /// A buffer and byte offset as core/affine_mm binds them.
 pub const Ref = struct { buf: Buffer, off: usize = 0 };
 
-pub fn matrix(w: row.Weights) struct { w: Ref, s: Ref, b: Ref, n: u32, k: u32 } {
+pub const Matrix = struct { w: Ref, s: Ref, b: Ref, n: u32, k: u32 };
+
+/// A stack's first matrix for core/affine_mm; `by_code`: its scales and biases as the coded kernels bind them
+/// (the bytes, then the table of pairs).
+pub fn matrixOf(x: row.Experts, by_code: bool) Matrix {
+    var m = matrix(x.one);
+    if (by_code) {
+        m.s = .{ .buf = x.codes.? };
+        m.b = .{ .buf = x.table.? };
+    }
+    return m;
+}
+
+pub fn matrix(w: row.Weights) Matrix {
     return .{ .w = .{ .buf = w.w, .off = w.w_off }, .s = .{ .buf = w.scales, .off = w.s_off }, .b = .{ .buf = w.biases, .off = w.b_off }, .n = @intCast(w.n), .k = @intCast(w.k) };
 }
 
@@ -133,6 +146,13 @@ const memory_bytes_us: f64 = 945e3;
 pub var reroute_keep: u32 = 0;
 pub var reroute_among: u32 = 12;
 pub var reroute_rows: usize = 9;
+/// Rows from which a boundary's expand and mix take four rows a threadgroup (the mix's weights read once for them:
+/// a prompt chunk's form); under it a threadgroup a row and slice, the same sums (measured, a boundary: 16 rows 21.7 us
+/// against 69.4, 64 rows 52.0 against 69.4, 192 rows 141 against 106; TF_DS_MIX_ROWS, 16: the control's rule).
+pub var mix_rows: usize = 96;
+/// Rows up to which the router's logits take a threadgroup a row (ds_gemv's sums, the rows side by side: 16 rows 25.5 us
+/// against 83.6, 64 rows 70 against 81, 192 rows 180 against 112; TF_DS_ROUTER_ROWS, 0: never).
+pub var router_rows: usize = 64;
 /// The split attention dispatches only the 16-key chunks its rows can see (TF_DS_ALL_CHUNKS: all 40, as the control):
 /// a chunk past a row's window and visible picks adds zeros to the merge's sums, so the outputs are the same bits.
 pub var live_chunks = true;
@@ -406,8 +426,13 @@ pub const Enc = struct {
             self.ep.*.setPipeline(call.pipeline);
             self.buf(in, 0, 0);
             self.buf(x.one.w, x.one.w_off, 1);
-            self.buf(x.one.scales, x.one.s_off, 2);
-            self.buf(x.one.biases, x.one.b_off, 3);
+            if (call.coded) {
+                self.buf(x.codes.?, 0, 2);
+                self.buf(x.table.?, 0, 3);
+            } else {
+                self.buf(x.one.scales, x.one.s_off, 2);
+                self.buf(x.one.biases, x.one.b_off, 3);
+            }
             self.ep.*.setBytes(std.mem.asBytes(&call.dims), 4);
             self.buf(out, 0, 5);
             self.buf(units, (row.units_header + row.listOffset(cls, slots)) * 4, 6);
@@ -455,6 +480,16 @@ pub const Enc = struct {
                 self.indexed(x, rows * c.o_groups, s.o, s.wo_ids, s.oa);
             },
         }
+    }
+
+    /// `gemv` to fp32 with a threadgroup a row: the same sums, the rows side by side.
+    pub fn gemvRows(self: Enc, w: wts.Tensor, x: Buffer, x_stride: usize, y: Buffer, rows: usize, n: usize, k: usize) void {
+        self.pipe("ds_gemv_row_bf_f32");
+        self.buf(x, 0, 0);
+        self.tensor(w, 1);
+        self.buf(y, 0, 2);
+        self.args(GemvArgs{ .rows = @intCast(rows), .n = @intCast(n), .k = @intCast(k), .group_n = @intCast(n), .x_stride = @intCast(x_stride), .y_stride = @intCast(n) }, 3);
+        self.groups(.{ (n + 7) / 8, rows, 1 }, .{ 256, 1, 1 });
     }
 
     /// y = x W^T with a bf16 W [n, k]; `group_n` outputs share one k-wide slice of each x row.
@@ -632,7 +667,7 @@ pub const Enc = struct {
         if (hc) |h| {
             if (pending_expand) {
                 pending_expand = false;
-                const by_rows = self.rows >= nax_rows; // a chunk's rows four to a threadgroup, FN read once for them
+                const by_rows = self.rows >= mix_rows; // a chunk's rows four to a threadgroup, FN read once for them
                 if (by_rows) self.pipe("ds_hc_expand_mix_rows") else self.pipe("ds_hc_expand_mix");
                 self.buf(s.x, 0, 0);
                 self.buf(s.branch, 0, 1);

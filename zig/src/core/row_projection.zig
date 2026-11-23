@@ -76,6 +76,9 @@ pub const Pipelines = struct {
     pairs: [variants]?mtl.Pipeline,
     /// The indexed kernel over coded scales and biases (`Experts.codes`: 2- and 3-bit codes), else null.
     coded: [variants]?mtl.Pipeline,
+    /// The listed kernels and the pairs kernel over coded scales and biases, else null.
+    listed_coded: [3][variants]?mtl.Pipeline,
+    pairs_coded: [variants]?mtl.Pipeline,
 
     pub fn load(device: mtl.Device) !Pipelines {
         const pool = mtl.objc.Pool.push();
@@ -94,6 +97,8 @@ pub const Pipelines = struct {
             inline for (.{ 1, 2, 4 }, 0..) |mb, cls| p.listed[cls][i] = try mtl.Pipeline.init(device, lib, std.fmt.comptimePrint("tf_row_projection_listed{d}_q{d}_{s}", .{ mb, bits, sum }), false);
             p.pairs[i] = if (bits == 2 or bits == 3) try mtl.Pipeline.init(device, lib, std.fmt.comptimePrint("tf_row_projection_pairs_q{d}_{s}", .{ bits, sum }), false) else null;
             p.coded[i] = if (bits == 2 or bits == 3) try mtl.Pipeline.init(device, lib, std.fmt.comptimePrint("tf_row_projection_indexed_coded_q{d}_{s}", .{ bits, sum }), false) else null;
+            inline for (.{ 1, 2, 4 }, 0..) |mb, cls| p.listed_coded[cls][i] = if (bits == 2 or bits == 3) try mtl.Pipeline.init(device, lib, std.fmt.comptimePrint("tf_row_projection_listed_coded{d}_q{d}_{s}", .{ mb, bits, sum }), false) else null;
+            p.pairs_coded[i] = if (bits == 2 or bits == 3) try mtl.Pipeline.init(device, lib, std.fmt.comptimePrint("tf_row_projection_pairs_coded_q{d}_{s}", .{ bits, sum }), false) else null;
         };
         return p;
     }
@@ -107,6 +112,8 @@ pub const Pipelines = struct {
         for (p.listed) |set| for (set) |x| x.deinit();
         for (p.pairs) |x| if (x) |y| y.deinit();
         for (p.coded) |x| if (x) |y| y.deinit();
+        for (p.listed_coded) |set| for (set) |x| if (x) |y| y.deinit();
+        for (p.pairs_coded) |x| if (x) |y| y.deinit();
     }
 };
 
@@ -265,8 +272,10 @@ pub fn listOffset(cls: usize, slots: usize) usize {
 /// `callIndexed` for the listed kernels' class `cls` (0, 1, 2: units of 1, 2, 3-4 slots); the dispatch is indirect.
 pub fn callListed(p: *const Pipelines, x: Experts, slots: usize, cls: usize) !Call {
     var c = try callIndexed(p, x, slots, false);
-    c.pipeline = p.listed[cls][x.one.variant()];
-    if (cls == 1 and lean_pairs) if (p.pairs[x.one.variant()]) |pair| {
+    const i = x.one.variant();
+    c.coded = c.coded and p.listed_coded[cls][i] != null;
+    c.pipeline = if (c.coded) p.listed_coded[cls][i].? else p.listed[cls][i];
+    if (cls == 1 and lean_pairs) if (if (c.coded) p.pairs_coded[i] else p.pairs[i]) |pair| {
         c.pipeline = pair;
     };
     return c;
