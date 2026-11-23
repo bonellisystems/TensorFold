@@ -27,7 +27,7 @@ pub const wide_window = 64;
 /// Window widths timed at load past the head's own (the costs between them are read off these).
 const copy_widths = [_]usize{ 12, exact_window, 16, 24, 32, 48, wide_window };
 /// Streams a shared forward takes at most.
-pub const max_streams = 32;
+pub const max_streams = 64;
 /// Shared forwards timed at load: streams and their total rows, split evenly over the streams.
 /// Prompts of at most this many tokens go several in one pass when they arrive together (TF_DS_NO_BATCH_PROMPTS: off).
 const many_rows = 1024;
@@ -43,7 +43,7 @@ var long_copies = true;
 var long_after: usize = c.draft_block - 1;
 /// TF_DS_PLOG=path: every tried draft's level, head probability and outcome, a line each (a measurement).
 var plog: ?*std.c.FILE = null;
-const shared_runs = [_][2]usize{ .{ 4, 8 }, .{ 4, 12 }, .{ 4, 16 }, .{ 4, 24 }, .{ 8, 32 }, .{ 8, 48 }, .{ 16, 64 }, .{ 16, 96 }, .{ 32, 128 }, .{ 32, 192 } };
+const shared_runs = [_][2]usize{ .{ 4, 8 }, .{ 4, 12 }, .{ 4, 16 }, .{ 4, 24 }, .{ 8, 32 }, .{ 8, 48 }, .{ 16, 64 }, .{ 16, 96 }, .{ 32, 128 }, .{ 32, 192 }, .{ 64, 256 }, .{ 64, 384 } };
 
 pub const Metal = struct {
     gpa: std.mem.Allocator,

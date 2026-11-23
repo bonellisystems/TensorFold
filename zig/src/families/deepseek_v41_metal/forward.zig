@@ -44,7 +44,7 @@ const RopeArgs = extern struct { heads: i32, stride: i32, offset: i32, inverse: 
 const CopyArgs = extern struct { width: i32, ring: i32 };
 const AttnArgs = extern struct { first_pos: i32, ring: i32, window: i32, picks: i32, scale: f32, window_end: i32 = -1 };
 /// Streams a forward takes at most (backend.max_streams).
-pub const max_segs = 32;
+pub const max_segs = 64;
 /// Rows from which a call's projections take the tensor units (core/affine_mm), on GPUs that have them.
 pub const nax_rows = 16;
 /// A buffer and byte offset as core/affine_mm binds them.

@@ -13,7 +13,7 @@ pub const picks = c.index_topk;
 /// Rows that take the split attention (decode, windows, drafts), and its 16-key chunks a row.
 pub const split_rows = 16;
 /// Rows whose split attention partials the scratch holds side by side (several streams' windows, encoded together).
-pub const split_cap = 192;
+pub const split_cap = 512;
 pub const split_chunks = (c.window + picks + 15) / 16;
 /// Routed slots a threadgroup of the prompt chunk's expert sort takes (v41_moe.metal's SORT_BLOCK).
 pub const sort_block = 256;
