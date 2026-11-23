@@ -18,6 +18,7 @@ pub const names = [_][:0]const u8{
     "ds_vit_attend",        "ds_vit_glu",      "ds_unfold",        "ds_put_image",        "ds_attend_split",
     "ds_attend_merge",      "ds_kv_finish",    "ds_hc_expand_mix", "ds_sort_place",       "ds_hc_expand_mix_rows",
     "ds_gemv_cols_bf_f32",   "ds_group_units",  "ds_touch",        "ds_sum_segs",
+    "ds_route_rank",        "ds_route_shared",
 };
 
 /// A prompt chunk's routed experts in int8 (x a 32 columns and the codes as int8, int32 sums); set before loading.

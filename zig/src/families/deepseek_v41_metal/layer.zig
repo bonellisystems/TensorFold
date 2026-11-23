@@ -78,15 +78,15 @@ fn attention(x: Enc, layer: usize, l: *const wts.Layer) !void {
         for (x.segs, 0..) |g, i| {
             const comp = if (si) |k| g.cache.sources[k].latents else g.cache.windows[layer];
             if (i > 0) x.with();
-            x.of(g).attendSplit(s.q, g.cache.windows[layer], comp, s.picks, picks, -1, freq, true);
+            x.of(g).attendSplit(s.q, g.cache.windows[layer], comp, s.picks, picks, x.of(g).attnChunks(picks, ratio, -1), -1, freq, true);
         }
         for (x.segs, 0..) |g, i| {
             if (i > 0) x.with();
-            x.of(g).attendMerge(picks, a.sink, s.o, freq, true);
+            x.of(g).attendMerge(x.of(g).attnChunks(picks, ratio, -1), a.sink, s.o, freq, true);
         }
     } else for (x.segs) |g| {
         const comp = if (si) |k| g.cache.sources[k].latents else g.cache.windows[layer]; // unread without picks
-        x.of(g).attend(s.q, g.cache.windows[layer], comp, s.picks, picks, a.sink, s.o, -1, freq);
+        x.of(g).attend(s.q, g.cache.windows[layer], comp, s.picks, picks, ratio, a.sink, s.o, -1, freq);
     }
     try x.cut(3);
     // the grouped low-rank output: block-diagonal wo_a, wo_b

@@ -51,6 +51,10 @@ pub const Experts = struct {
     one: Weights, // the first matrix; the rest follow at its stride
     experts: usize,
     repeat: usize = 1, // slots that share one x row (a token's top-k)
+    /// Every group's (scale, bias) pair as a byte naming it in `table` (256 pairs of bf16), when `encodePairs` built
+    /// them: the indexed kernel then reads a byte a group where the checkpoint's layout has four.
+    codes: ?mtl.Buffer = null,
+    table: ?mtl.Buffer = null,
 
     pub fn validate(x: Experts) !void {
         try x.one.validate();
@@ -70,6 +74,8 @@ pub const Pipelines = struct {
     listed: [3][variants]mtl.Pipeline,
     /// Units of 2 slots with fewer values live (tf_row_projection_pairs: 2- and 3-bit codes), else null.
     pairs: [variants]?mtl.Pipeline,
+    /// The indexed kernel over coded scales and biases (`Experts.codes`: 2- and 3-bit codes), else null.
+    coded: [variants]?mtl.Pipeline,
 
     pub fn load(device: mtl.Device) !Pipelines {
         const pool = mtl.objc.Pool.push();
@@ -87,6 +93,7 @@ pub const Pipelines = struct {
             p.strided[i] = try mtl.Pipeline.init(device, lib, std.fmt.comptimePrint("tf_row_projection_strided_q{d}_{s}", .{ bits, sum }), false);
             inline for (.{ 1, 2, 4 }, 0..) |mb, cls| p.listed[cls][i] = try mtl.Pipeline.init(device, lib, std.fmt.comptimePrint("tf_row_projection_listed{d}_q{d}_{s}", .{ mb, bits, sum }), false);
             p.pairs[i] = if (bits == 2 or bits == 3) try mtl.Pipeline.init(device, lib, std.fmt.comptimePrint("tf_row_projection_pairs_q{d}_{s}", .{ bits, sum }), false) else null;
+            p.coded[i] = if (bits == 2 or bits == 3) try mtl.Pipeline.init(device, lib, std.fmt.comptimePrint("tf_row_projection_indexed_coded_q{d}_{s}", .{ bits, sum }), false) else null;
         };
         return p;
     }
@@ -99,11 +106,12 @@ pub const Pipelines = struct {
         for (p.strided) |x| x.deinit();
         for (p.listed) |set| for (set) |x| x.deinit();
         for (p.pairs) |x| if (x) |y| y.deinit();
+        for (p.coded) |x| if (x) |y| y.deinit();
     }
 };
 
 /// One dispatch: its pipeline, dims (K, N, group, rows or slots, experts, repeat) and the grid; buffers x, W, S, B, dims, out at 0-5, ids at 6.
-pub const Call = struct { pipeline: mtl.Pipeline, dims: [6]i32, groups: usize, slots: usize = 1, threads: usize = 32 * groups };
+pub const Call = struct { pipeline: mtl.Pipeline, dims: [6]i32, groups: usize, slots: usize = 1, threads: usize = 32 * groups, coded: bool = false };
 
 /// y[rows, n] = x[rows, k] W^T (relu squared with `relu2`), x and y bf16 rows.
 pub fn call(p: *const Pipelines, w: Weights, rows: usize, relu2: bool) !Call {
@@ -126,8 +134,114 @@ pub fn callIndexed(p: *const Pipelines, x: Experts, slots: usize, relu2: bool) !
     try x.validate();
     if (slots == 0 or slots % x.repeat != 0 or slots > std.math.maxInt(u16)) return error.NoRows;
     const i = x.one.variant();
-    return .{ .pipeline = if (relu2) p.indexed_relu2[i] else p.indexed[i], .dims = .{ @intCast(x.one.k), @intCast(x.one.n), @intCast(x.one.group), @intCast(slots), @intCast(x.experts), @intCast(x.repeat) }, .groups = x.one.n / (columns * groups), .slots = slots };
+    const by_code = coded and !relu2 and x.codes != null and x.table != null and p.coded[i] != null;
+    return .{ .pipeline = if (by_code) p.coded[i].? else if (relu2) p.indexed_relu2[i] else p.indexed[i], .dims = .{ @intCast(x.one.k), @intCast(x.one.n), @intCast(x.one.group), @intCast(slots), @intCast(x.experts), @intCast(x.repeat) }, .groups = x.one.n / (columns * groups), .slots = slots, .coded = by_code };
 }
+
+/// Stacks with `codes` take the coded indexed kernel (a check turns it off: the checkpoint's scales and biases).
+pub var coded = true;
+
+/// A stack's distinct (scale, bias) pairs, at most 256 (DeepSeek's 2- and 3-bit experts hold a few dozen), and every
+/// group's pair as a byte: `x.codes` [experts, n, k / group] and `x.table` [256][2] bf16, the values the checkpoint
+/// holds. More pairs: `x` is left as it was. `threads` scan and write side by side.
+pub fn encodePairs(gpa: std.mem.Allocator, device: mtl.Device, x: *Experts, threads: usize) !void {
+    const count = x.experts * x.one.n * (x.one.k / x.one.group);
+    const sc: [*]align(1) const u16 = @ptrCast(x.one.scales.contents() + x.one.s_off);
+    const bi: [*]align(1) const u16 = @ptrCast(x.one.biases.contents() + x.one.b_off);
+    const n = @max(1, @min(threads, 64));
+    const sets = try gpa.alloc(PairSet, n);
+    defer gpa.free(sets);
+    const pool = try gpa.alloc(std.Thread, n);
+    defer gpa.free(pool);
+    const each = (count + n - 1) / n;
+    for (sets, pool, 0..) |*set, *t, i| {
+        set.* = .{};
+        t.* = try std.Thread.spawn(.{}, PairSet.scan, .{ set, sc, bi, @min(count, i * each), @min(count, (i + 1) * each) });
+    }
+    for (pool) |t| t.join();
+    var all: PairSet = .{};
+    for (sets) |*set| {
+        if (set.n > 256) return;
+        for (set.used, set.pair) |u, p| if (u) all.add(p);
+    }
+    if (all.n > 256) return;
+    var pairs: [256]u32 = undefined;
+    var np: usize = 0;
+    for (all.used, all.pair) |u, p| if (u) {
+        pairs[np] = p;
+        np += 1;
+    };
+    std.mem.sort(u32, pairs[0..np], {}, std.sort.asc(u32));
+    const opts = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
+    const table = try device.buffer(256 * 4, opts);
+    errdefer table.deinit();
+    const codes = try device.buffer(std.mem.alignForward(usize, count, 16), opts);
+    errdefer codes.deinit();
+    @memset(table.slice(u32, 256), 0);
+    @memcpy(table.slice(u32, 256)[0..np], pairs[0..np]);
+    var map: PairSet = .{};
+    for (pairs[0..np], 0..) |p, i| map.code[map.slot(p)] = @intCast(i);
+    const out = codes.slice(u8, count);
+    for (pool, 0..) |*t, i| t.* = try std.Thread.spawn(.{}, PairSet.write, .{ &map, sc, bi, out, @min(count, i * each), @min(count, (i + 1) * each) });
+    for (pool) |t| t.join();
+    x.codes = codes;
+    x.table = table;
+}
+
+/// An open-addressed set of (scale, bias) pairs (scale in the low half), sized for far more than the 256 a stack may hold.
+const PairSet = struct {
+    used: [4096]bool = @splat(false),
+    pair: [4096]u32 = undefined,
+    code: [4096]u8 = undefined,
+    n: usize = 0,
+
+    /// The pair's place: its own if present, else the empty one it would take (which this marks and counts).
+    fn slot(s: *PairSet, p: u32) usize {
+        var i: usize = (p *% 0x9E3779B1) >> 20;
+        while (s.used[i] and s.pair[i] != p) i = (i + 1) & 4095;
+        if (!s.used[i]) {
+            s.used[i] = true;
+            s.pair[i] = p;
+            s.n += 1;
+        }
+        return i;
+    }
+
+    fn add(s: *PairSet, p: u32) void {
+        if (s.n <= 256) _ = s.slot(p);
+    }
+
+    /// The place of a pair the set holds (read only: the writers share the set).
+    fn find(s: *const PairSet, p: u32) usize {
+        var i: usize = (p *% 0x9E3779B1) >> 20;
+        while (s.pair[i] != p or !s.used[i]) i = (i + 1) & 4095;
+        return i;
+    }
+
+    fn scan(s: *PairSet, sc: [*]align(1) const u16, bi: [*]align(1) const u16, from: usize, to: usize) void {
+        var last: u32 = ~@as(u32, 0);
+        for (from..to) |i| {
+            const p = @as(u32, sc[i]) | @as(u32, bi[i]) << 16;
+            if (p == last) continue;
+            last = p;
+            s.add(p);
+            if (s.n > 256) return;
+        }
+    }
+
+    fn write(s: *const PairSet, sc: [*]align(1) const u16, bi: [*]align(1) const u16, out: []u8, from: usize, to: usize) void {
+        var last: u32 = ~@as(u32, 0);
+        var last_code: u8 = 0;
+        for (from..to) |i| {
+            const p = @as(u32, sc[i]) | @as(u32, bi[i]) << 16;
+            if (p != last) {
+                last = p;
+                last_code = s.code[s.find(p)];
+            }
+            out[i] = last_code;
+        }
+    }
+};
 
 /// The units buffer a grouping kernel writes (deepseek's ds_group_units), in u32 words: six indirect dispatch triples
 /// (classes 1, 2, 3-4 slots for a matrix of `n` outputs, then for one of `n2`), then each class's list.

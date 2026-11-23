@@ -12,6 +12,7 @@ const row = @import("../../core/row_projection.zig");
 const am = @import("../../core/affine_mm.zig");
 
 const RouteArgs = extern struct { experts: i32, topk: i32, scale: f32 };
+const RerouteArgs = extern struct { experts: i32, topk: i32, scale: f32, keep: i32, among: i32, rows: i32 };
 const GluArgs = extern struct { width: i32, weighted: i32, limit: f32 };
 const SortArgs = extern struct { slots: i32, experts: i32, few: i32 = 0, bm_a: i32 = 0, cols_a: i32 = 0, bm_b: i32 = 0, cols_b: i32 = 0 };
 const GroupArgs = extern struct { slots: i32, experts: i32, nx1: i32, nx2: i32, single: i32, most: i32 = 0 };
@@ -50,15 +51,27 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
         x.with();
         xs.linear(mo.shared.w3, s.normed, 0, s.sh_up, 0, rows);
     }
-    x.pipe("ds_route");
-    x.buf(s.router, 0, 0);
-    x.tensor(mo.bias, 1);
-    x.buf(s.route_pick, 0, 2);
-    x.buf(s.route_weight, 0, 3);
-    x.args(RouteArgs{ .experts = @intCast(experts), .topk = @intCast(topk), .scale = c.route_scale }, 4);
-    x.buf(s.img, 0, 5);
-    x.tensor(mo.bias_vl, 6);
-    x.groups(.{ rows, 1, 1 }, .{ (experts + 31) / 32 * 32, 1, 1 });
+    // a shared round re-routed (lossy, TF_DS_REROUTE): ranks first, then each row's picks against the round's core
+    const reroute = fwd.reroute_keep > 0 and topk == c.topk and !x.prompts and x.segs.len > 1 and rows >= fwd.reroute_rows and experts <= 1024;
+    if (reroute) {
+        const ra = RerouteArgs{ .experts = @intCast(experts), .topk = @intCast(topk), .scale = c.route_scale, .keep = @intCast(fwd.reroute_keep), .among = @intCast(@max(topk, @min(fwd.reroute_among, 16))), .rows = @intCast(rows) };
+        x.pipe("ds_route_rank");
+        x.buf(s.router, 0, 0);
+        x.tensor(mo.bias, 1);
+        x.buf(s.route_rank, 0, 2);
+        x.buf(s.route_score, 0, 3);
+        x.args(ra, 4);
+        x.buf(s.img, 0, 5);
+        x.tensor(mo.bias_vl, 6);
+        x.groups(.{ rows, 1, 1 }, .{ (experts + 31) / 32 * 32, 1, 1 });
+        x.pipe("ds_route_shared");
+        x.buf(s.route_rank, 0, 0);
+        x.buf(s.route_score, 0, 1);
+        x.buf(s.route_pick, 0, 2);
+        x.buf(s.route_weight, 0, 3);
+        x.args(ra, 4);
+        x.threads(.{ rows, 1, 1 }, .{ @min(rows, 64), 1, 1 });
+    } else route(x, mo, topk, experts);
     if (side) {
         x.with();
         gluTo(x, rows, false, s.route_weight, s.sh_gate, s.sh_up, s.sh_act);
@@ -203,6 +216,20 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
     // the branch, routed rows plus the shared one, is summed where the expand that follows reads it
     fwd.pending_topk = @intCast(topk);
     try x.cut(7);
+}
+
+/// The plain routing dispatch: each row's top-k of its router logits into the picks and weights.
+pub fn route(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) void {
+    const s = x.s;
+    x.pipe("ds_route");
+    x.buf(s.router, 0, 0);
+    x.tensor(mo.bias, 1);
+    x.buf(s.route_pick, 0, 2);
+    x.buf(s.route_weight, 0, 3);
+    x.args(RouteArgs{ .experts = @intCast(experts), .topk = @intCast(topk), .scale = c.route_scale }, 4);
+    x.buf(s.img, 0, 5);
+    x.tensor(mo.bias_vl, 6);
+    x.groups(.{ x.rows, 1, 1 }, .{ (experts + 31) / 32 * 32, 1, 1 });
 }
 
 /// A chunk's router logits: `gemv`'s sums, 4 outputs a simdgroup so each input is read once for them.

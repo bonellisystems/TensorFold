@@ -123,6 +123,19 @@ pub const Metal = struct {
         if (std.c.getenv("TF_DS_NO_LONG") != null) long_drafts = false;
         if (std.c.getenv("TF_DS_NO_LONG_COPIES") != null) long_copies = false;
         if (std.c.getenv("TF_DS_NO_WIDE_PROMPTS") != null) fwd.wide_prompts = false;
+        if (std.c.getenv("TF_DS_ALL_CHUNKS") != null) fwd.live_chunks = false;
+        if (std.c.getenv("TF_DS_REROUTE")) |v| { // keep,among,rows (lossy): "4,12,9" is pico-dgx-ds4's setting
+            var it = std.mem.splitScalar(u8, std.mem.span(v), ',');
+            const keep = std.fmt.parseInt(u32, it.next() orelse "", 10) catch 0;
+            const among = std.fmt.parseInt(u32, it.next() orelse "12", 10) catch 12;
+            const from = std.fmt.parseInt(usize, it.next() orelse "9", 10) catch 9;
+            if (keep >= 1 and keep < c.topk and among >= c.topk and among <= 16 and from >= 2) {
+                fwd.reroute_keep = keep;
+                fwd.reroute_among = among;
+                fwd.reroute_rows = from;
+                std.log.info("deepseek_v41: TF_DS_REROUTE on (lossy): a shared round of {d} rows or more keeps each row's first {d} experts, the others prefer the round's core among its first {d}", .{ from, keep, among });
+            } else std.log.warn("deepseek_v41: TF_DS_REROUTE={s} ignored: keep,among,rows with 1 <= keep < {d}, {d} <= among <= 16, rows >= 2", .{ std.mem.span(v), c.topk, c.topk });
+        }
         if (std.c.getenv("TF_DS_LONG_AFTER")) |v| long_after = std.fmt.parseInt(usize, std.mem.span(v), 10) catch long_after;
         if (std.c.getenv("TF_DS_NO_LEAN") != null) rowp.lean_pairs = false;
         if (std.c.getenv("TF_DS_HYBRID_SINGLE")) |v| fwd.hybrid_single = std.fmt.parseInt(i32, std.mem.span(v), 10) catch 0;
@@ -293,12 +306,50 @@ pub const Metal = struct {
                     if (base_ms - ms > 0.05) std.log.info("deepseek_v41 ablate:   {d} rows without {s}: -{d:.2} ms", .{ w, key, base_ms - ms });
                 }
             }
+            // each kernel whose second run leaves its outputs as they were, twice: what it costs where it stands
+            const twice = [_][]const u8{ "ds_route", "ds_swiglu", "ds_gemv_bf_f32", "ds_gemv_bf_bf", "ds_hc_boundary", "ds_hc_expand_mix", "ds_attend_split", "ds_attend_merge", "ds_put_rows", "ds_put_rows_f32", "ds_index_scores_1x8", "ds_index_scores_2x16", "ds_index_scores_kept", "ds_kept_keys", "ds_block_max", "ds_topk", "ds_topk_bf", "ds_embed", "ds_pool2" };
+            for ([_]usize{ 1, 6 }) |w| {
+                var base_ms: f64 = std.math.floatMax(f64);
+                for (0..5) |_| {
+                    const t0 = now();
+                    try fwd.run(self.model, &self.scratch, &cache, ids[0..w], .all, null);
+                    base_ms = @min(base_ms, now() - t0);
+                    cache.len = base;
+                }
+                for (twice) |key| {
+                    fwd.dup = key;
+                    var ms: f64 = std.math.floatMax(f64);
+                    for (0..5) |_| {
+                        const t0 = now();
+                        fwd.run(self.model, &self.scratch, &cache, ids[0..w], .all, null) catch {};
+                        ms = @min(ms, now() - t0);
+                        cache.len = base;
+                    }
+                    fwd.dup = null;
+                    if (ms - base_ms > 0.05) std.log.info("deepseek_v41 ablate:   {d} rows with {s} twice: +{d:.2} ms", .{ w, key, ms - base_ms });
+                }
+            }
             try fwd.run(self.model, &self.scratch, &cache, ids[0..1], .all, null); // the cache's rows back to real values
             cache.len = base;
         }
         if (std.c.getenv("TF_DS_LAT") != null) {
             try self.splitCheck(&cache);
             try self.unitsCheck(&cache);
+            try self.codedCheck(&cache);
+            { // whole windows over coded scales against the checkpoint's own, turn about
+                defer rowp.coded = true;
+                for ([_]usize{ 1, 6, 8 }) |w| for ([_]bool{ true, false, true, false }) |by_code| {
+                    rowp.coded = by_code;
+                    var ms: f64 = std.math.floatMax(f64);
+                    for (0..5) |_| {
+                        const t0 = now();
+                        try fwd.run(self.model, &self.scratch, &cache, ids[0..w], .all, null);
+                        ms = @min(ms, now() - t0);
+                        cache.len = base;
+                    }
+                    std.log.info("deepseek_v41 latency: a {d}-row window, scales {s}: {d:.2} ms", .{ w, if (by_code) "coded" else "plain", ms });
+                };
+            }
             try self.latency(&cache);
         }
         if (std.c.getenv("TF_DS_PROFILE_CHUNK") != null) { // a lone prompt chunk by section, at depth one chunk
@@ -404,6 +455,56 @@ pub const Metal = struct {
 
     /// TF_DS_LAT: the routed w1 of slots that share experts, one slot after another against as units of two (and of
     /// up to four): the outputs must be the same bits.
+    /// TF_DS_LAT: the routed w1, w3 and w2 of slots over coded scales and biases against the checkpoint's own.
+    fn codedCheck(self: *Metal, cache: *st.Cache) !void {
+        const m = self.model;
+        const s = &self.scratch;
+        const slots = 72;
+        const ids = try m.device.buffer(slots * 4, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
+        defer ids.deinit();
+        defer rowp.coded = true;
+        for ([_]usize{ 0, 5, 15, 29, 39 }) |li| {
+            const mo = &m.weights.layers[li].moe;
+            if (mo.w1.codes == null) {
+                std.log.info("deepseek_v41 latency: layer {d}: no coded scales", .{li});
+                continue;
+            }
+            for (ids.slice(u32, slots), 0..) |*v, i| v.* = @intCast((i * 53 + li * 7 + 1) % c.experts);
+            inline for (.{ "w1", "w3", "w2" }) |name| {
+                const xs = @field(mo, name);
+                const wide_out = comptime std.mem.eql(u8, name, "w2");
+                const n = slots * xs.one.n;
+                const want = try self.gpa.alloc(u16, n);
+                defer self.gpa.free(want);
+                for ([_]bool{ false, true }) |by_code| {
+                    const pool = mtl.objc.Pool.push();
+                    defer pool.pop();
+                    rowp.coded = by_code;
+                    var cb = m.queue.commandBuffer();
+                    var e = cb.compute(.concurrent);
+                    const x: fwd.Enc = .{ .ep = &e, .cbp = &cb, .m = m, .s = s, .rows = slots / c.topk, .base = cache.len };
+                    if (wide_out) x.indexed(xs, slots, s.act, ids, s.experts) else x.indexed(xs, slots, s.normed, ids, s.gate);
+                    e.end();
+                    cb.commit();
+                    cb.wait();
+                    if (cb.status() != .completed) return error.DeepseekGpuFailed;
+                    const got = (if (wide_out) s.experts else s.gate).slice(u16, n);
+                    if (!by_code) {
+                        @memcpy(want, got);
+                        continue;
+                    }
+                    var differ: usize = 0;
+                    var nonzero: usize = 0;
+                    for (want, got) |u, v| {
+                        differ += @intFromBool(u != v);
+                        nonzero += @intFromBool(u & 0x7fff != 0);
+                    }
+                    std.log.info("deepseek_v41 latency: layer {d} ({d}-bit) {s} of {d} slots over coded scales: {d} of {d} values differ ({d} nonzero)", .{ li, xs.one.bits, name, slots, differ, n, nonzero });
+                }
+            }
+        }
+    }
+
     fn unitsCheck(self: *Metal, cache: *st.Cache) !void {
         const m = self.model;
         const s = &self.scratch;
@@ -449,7 +550,7 @@ pub const Metal = struct {
 
     /// TF_DS_LAT: a kernel's dispatch (or a few) 200 times behind barriers in one command buffer: GPU us a repetition.
     /// `cold`: each repetition its own weights (other experts, another layer's matrix), as a forward meets them.
-    const LatOp = enum { w1, w2, touch_w1, touch_then_w1, wq_b, touch_wq_b, touch_then_wq_b, boundary, boundary_then_wq_b, touch_with_boundary_then_wq_b, head, sh_w1, wo_b, rows_boundary, b_w1, w1_b, split, split_w1, merge, merge_w1, router, router_w1, wqb_w1, w1_wqb, wqb_rows, woa_rows, woa_w1, w13, b_w13, tile_glu, tile_w2, u_wq_a, u_wkv, u_wq_b, u_wo_a, u_wo_b, u_sh_w1, u_boundary, u_rms, u_rope, u_fp8, u_sums_o, u_sums_x, u_head, u_qrows, units_w1 };
+    const LatOp = enum { w1, w2, touch_w1, touch_then_w1, wq_b, touch_wq_b, touch_then_wq_b, boundary, boundary_then_wq_b, touch_with_boundary_then_wq_b, head, sh_w1, wo_b, rows_boundary, b_w1, w1_b, split, split_w1, merge, merge_w1, router, router_w1, wqb_w1, w1_wqb, wqb_rows, woa_rows, woa_w1, w13, b_w13, tile_glu, tile_w2, u_wq_a, u_wkv, u_wq_b, u_wo_a, u_wo_b, u_sh_w1, u_boundary, u_rms, u_rope, u_fp8, u_sums_o, u_sums_x, u_head, u_qrows, units_w1, glu, sh_glu, route, emix, rms, kvfin, split_picks, merge_picks, pair, sh13, sh_w2, w2_sh, embed_none };
     const LatIds = enum { distinct, pairs, same };
     const LatCase = struct { op: LatOp, n: usize, layer: usize = 5, ids: LatIds = .distinct, cold: bool = false, stride: usize = 64, mode: u32 = 0, per: usize = 1 };
     fn latency(self: *Metal, cache: *st.Cache) !void {
@@ -459,13 +560,31 @@ pub const Metal = struct {
         const ids = try m.device.buffer(total * 4, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
         defer ids.deinit();
         const cases = [_]LatCase{
-            // slots that share an expert in pairs: one after another (indexed), and as units of two
-            .{ .op = .w1, .n = 36, .cold = true },                                  .{ .op = .w1, .n = 36, .cold = true, .ids = .pairs },
-            .{ .op = .units_w1, .n = 36, .cold = true, .ids = .pairs, .stride = 2 }, .{ .op = .units_w1, .n = 36, .cold = true, .stride = 2 },
-            .{ .op = .units_w1, .n = 36, .cold = true, .ids = .pairs, .stride = 2, .layer = 15 }, .{ .op = .w1, .n = 36, .cold = true, .ids = .pairs, .layer = 15 },
-            .{ .op = .units_w1, .n = 144, .cold = true, .ids = .pairs, .stride = 2 }, .{ .op = .w1, .n = 144, .cold = true, .ids = .pairs },
-            .{ .op = .units_w1, .n = 36, .cold = true, .ids = .same, .stride = 2 },  .{ .op = .units_w1, .n = 36, .cold = true, .ids = .same, .stride = 0 },
-            .{ .op = .w1, .n = 36, .cold = true, .ids = .same },
+            // a lone window's stages, each alone behind barriers (n slots, n / 6 rows; cold: each repetition its weights)
+            .{ .op = .emix, .n = 6 },                       .{ .op = .emix, .n = 36 },
+            .{ .op = .pair, .n = 6, .cold = true },         .{ .op = .pair, .n = 36, .cold = true },
+            .{ .op = .rms, .n = 6 },                        .{ .op = .rms, .n = 36 },
+            .{ .op = .kvfin, .n = 6 },                      .{ .op = .kvfin, .n = 36 },
+            .{ .op = .wqb_rows, .n = 6, .cold = true },     .{ .op = .wqb_rows, .n = 36, .cold = true },
+            .{ .op = .split_picks, .n = 6, .stride = 0 },   .{ .op = .split_picks, .n = 36, .stride = 0 },
+            .{ .op = .merge_picks, .n = 6, .stride = 0 },   .{ .op = .merge_picks, .n = 36, .stride = 0 },
+            .{ .op = .split_picks, .n = 6, .stride = 2 },   .{ .op = .split_picks, .n = 36, .stride = 2 },
+            .{ .op = .merge_picks, .n = 6, .stride = 2 },   .{ .op = .merge_picks, .n = 36, .stride = 2 },
+            .{ .op = .woa_rows, .n = 6, .cold = true },     .{ .op = .woa_rows, .n = 36, .cold = true },
+            .{ .op = .wo_b, .n = 1, .cold = true },         .{ .op = .wo_b, .n = 6, .cold = true },
+            .{ .op = .router, .n = 6, .cold = true },       .{ .op = .router, .n = 36, .cold = true },
+            .{ .op = .sh13, .n = 6, .cold = true },         .{ .op = .sh13, .n = 36, .cold = true },
+            .{ .op = .route, .n = 6 },                      .{ .op = .route, .n = 36 },
+            .{ .op = .sh_glu, .n = 6 },                     .{ .op = .sh_glu, .n = 36 },
+            .{ .op = .w13, .n = 6, .cold = true },          .{ .op = .w13, .n = 36, .cold = true },
+            .{ .op = .w13, .n = 6, .cold = true, .mode = 1 }, .{ .op = .w13, .n = 36, .cold = true, .mode = 1 }, // mode 1: the checkpoint's scales and biases
+            .{ .op = .w13, .n = 36, .cold = true, .layer = 15 }, .{ .op = .w13, .n = 36, .cold = true, .layer = 15, .mode = 1 },
+            .{ .op = .w1, .n = 36 },                        .{ .op = .w1, .n = 36, .mode = 1 },
+            .{ .op = .glu, .n = 6 },                        .{ .op = .glu, .n = 36 },
+            .{ .op = .w2, .n = 6, .cold = true },           .{ .op = .w2, .n = 36, .cold = true },
+            .{ .op = .w2, .n = 36, .cold = true, .mode = 1 }, .{ .op = .w2, .n = 36, .cold = true, .layer = 15 }, .{ .op = .w2, .n = 36, .cold = true, .layer = 15, .mode = 1 },
+            .{ .op = .w2_sh, .n = 6, .cold = true },        .{ .op = .w2_sh, .n = 36, .cold = true },
+            .{ .op = .sh_w2, .n = 6, .cold = true },        .{ .op = .sh_w2, .n = 36, .cold = true },
         };
         const reps: usize = 200;
         // the tiles' sorted rows: repetition r's `n` experts (its own when cold) with `per` rows each, in expert order
@@ -490,6 +609,8 @@ pub const Metal = struct {
                 }
             }
             var best: f64 = std.math.floatMax(f64);
+            rowp.coded = !(case.mode == 1 and (case.op == .w1 or case.op == .w2 or case.op == .w13));
+            defer rowp.coded = true;
             for (0..3) |_| {
                 const pool = mtl.objc.Pool.push();
                 defer pool.pop();
@@ -592,15 +713,15 @@ pub const Metal = struct {
                             x.with();
                             xr.boundary(l.hc_attn, s.pre[0], s.pre[1], l.attn_norm);
                         },
-                        .split => xr.attendSplit(s.q, cache.windows[li], cache.windows[li], s.picks, 0, -1, m.freq(li), false),
+                        .split => xr.attendSplit(s.q, cache.windows[li], cache.windows[li], s.picks, 0, xr.attnChunks(0, 0, -1), -1, m.freq(li), false),
                         .split_w1 => {
-                            xr.attendSplit(s.q, cache.windows[li], cache.windows[li], s.picks, 0, -1, m.freq(li), false);
+                            xr.attendSplit(s.q, cache.windows[li], cache.windows[li], s.picks, 0, xr.attnChunks(0, 0, -1), -1, m.freq(li), false);
                             x.with();
                             x.indexedAt(mo.w1, n, s.normed, ids, off, s.gate);
                         },
-                        .merge => xr.attendMerge(0, l.attn.sink, s.o, m.freq(li), false),
+                        .merge => xr.attendMerge(xr.attnChunks(0, 0, -1), l.attn.sink, s.o, m.freq(li), false),
                         .merge_w1 => {
-                            xr.attendMerge(0, l.attn.sink, s.o, m.freq(li), false);
+                            xr.attendMerge(xr.attnChunks(0, 0, -1), l.attn.sink, s.o, m.freq(li), false);
                             x.with();
                             x.indexedAt(mo.w1, n, s.normed, ids, off, s.gate);
                         },
@@ -640,6 +761,31 @@ pub const Metal = struct {
                             x.indexedAt(mo.w3, n, s.normed, ids, off, s.up);
                         },
                         .sh_w1 => x.linear(dl.moe.shared.w1, s.normed, 0, s.sh_gate, 0, n),
+                        .glu => ffn.glu(x, n, true),
+                        .sh_glu => ffn.gluTo(xr, n / 6, false, s.route_weight, s.sh_gate, s.sh_up, s.sh_act),
+                        .route => ffn.route(xr, mo, c.topk, c.experts),
+                        .emix => {
+                            fwd.pending_expand = true;
+                            fwd.pending_topk = c.topk;
+                            xr.boundary(l.hc_attn, s.pre[0], s.pre[1], l.attn_norm);
+                        },
+                        .rms => xr.rms(s.qr, 0, l.attn.q_norm, s.qr, 0, n / 6, c.q_rank),
+                        .kvfin => xr.kvFinish(s.kv, l.attn.kv_norm, m.freq(li), cache.windows[li]),
+                        .split_picks => xr.attendSplit(s.q, cache.windows[li], cache.sources[0].latents, s.picks, st.picks, xr.attnChunks(st.picks, case.stride, -1), -1, m.freq(li), false),
+                        .merge_picks => xr.attendMerge(xr.attnChunks(st.picks, case.stride, -1), l.attn.sink, s.o, m.freq(li), false),
+                        .pair => xr.linearPair(dl.attn.wq_a, dl.attn.wkv, s.normed, 0, s.qr, s.kv, n / 6),
+                        .sh13 => {
+                            xr.linear(dl.moe.shared.w1, s.normed, 0, s.sh_gate, 0, n / 6);
+                            x.with();
+                            xr.linear(dl.moe.shared.w3, s.normed, 0, s.sh_up, 0, n / 6);
+                        },
+                        .sh_w2 => xr.linear(dl.moe.shared.w2, s.sh_act, 0, s.shared, 0, n / 6),
+                        .w2_sh => {
+                            x.indexedAt(mo.w2, n, s.act, ids, off, s.experts);
+                            x.with();
+                            xr.linear(dl.moe.shared.w2, s.sh_act, 0, s.shared, 0, n / 6);
+                        },
+                        .embed_none => {},
                         .wo_b => x.linear(dl.attn.wo_b, s.oa, 0, s.branch, 0, n),
                     }
                 }
@@ -649,7 +795,7 @@ pub const Metal = struct {
                 if (cb.status() != .completed) return error.DeepseekGpuFailed;
                 best = @min(best, cb.gpuSeconds() * 1e6 / @as(f64, @floatFromInt(reps)));
             }
-            std.log.info("deepseek_v41 latency: {s} x{d} per {d} layer {d}{s}: {d:.1} us", .{ @tagName(case.op), n, case.per, case.layer, if (case.cold) " cold" else " warm", best });
+            std.log.info("deepseek_v41 latency: {s} x{d} per {d} layer {d}{s}{s}: {d:.1} us", .{ @tagName(case.op), n, case.per, case.layer, if (case.cold) " cold" else " warm", if (!rowp.coded) " plain" else "", best });
         }
     }
 

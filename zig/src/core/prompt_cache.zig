@@ -95,6 +95,9 @@ pub const Rules = struct {
     page: u32 = 0,
     /// A paged store also keeps the prompt's last whole page, for a later turn whose history the request did not name.
     tail: bool = false,
+    /// A short prompt also keeps the state one token before its end (an added pass of one row): the same prompt sent
+    /// again resumes there. Off: short prompts keep only the history's mark.
+    keep_end: bool = false,
 };
 
 pub const Entry = struct {
@@ -414,24 +417,27 @@ pub const Store = struct {
     /// `marks` with the active rewind second: kept however near the other marks, never at or before the resume point.
     fn marksRewind(s: *const Store, a: Allocator, prompt: []const u32, from: u32, history_len: u32, rewind: u32, shared: []const u32, starts: []const u32, spans: []const modes.Span, previous: []const u32) ![]const u32 {
         const short = !s.rules.planned and prompt.len < s.rules.min_prompt; // the history's mark only, where the pass cuts a chunk anyway
-        if (short and s.rules.chunk == 0) return &.{};
+        if (short and s.rules.chunk == 0 and !s.rules.keep_end) return &.{};
         var out: std.ArrayList(u32) = .empty;
         var want: std.ArrayList(u32) = .empty;
         defer want.deinit(a);
         // a warm pass (its history the whole prompt) keeps where a state can be keyed, its lookahead before the end
         const warm_pass = s.rules.warm != .off and history_len == prompt.len and s.rules.lookahead > 0;
         const history: u32 = if (warm_pass) @intCast(prompt.len -| s.rules.lookahead) else history_len;
-        try want.append(a, if (short) cuts.chunkEnd(s.rules.chunk, from, history, prompt.len, starts, spans) else history);
+        if (!(short and s.rules.chunk == 0)) try want.append(a, if (short) cuts.chunkEnd(s.rules.chunk, from, history, prompt.len, starts, spans) else history);
         if (rewind > 0 and s.active_rewind_at == rewind) try want.append(a, rewind);
         if (previous.len > 0 and !short) {
             const stable: u32 = @intCast(std.mem.indexOfDiff(u32, previous, prompt) orelse @min(previous.len, prompt.len));
             if (stable > 0 and stable < history_len and stable >= history_len / 2) try want.append(a, stable);
         }
         if (!short) try want.appendSlice(a, shared);
+        // a short prompt's end (keep_end): the last mark wanted, kept however near the others
+        const end_at: usize = if (short and s.rules.keep_end and !s.rules.planned and prompt.len > 1 + @as(usize, s.rules.lookahead)) want.items.len else std.math.maxInt(usize);
+        if (end_at != std.math.maxInt(usize)) try want.append(a, @intCast(prompt.len - 1 - s.rules.lookahead));
         for (want.items, 0..) |w, k| {
             const at = if (s.rules.planned) s.startAt(starts, w) else w;
             if (at <= from or at + s.rules.lookahead > prompt.len or at >= prompt.len or !s.usable(at, starts)) continue;
-            const is_rewind = rewind > 0 and k == 1 and at == rewind;
+            const is_rewind = (rewind > 0 and k == 1 and at == rewind) or k == end_at;
             if (!is_rewind and !(k == 0 and warm_pass) and at - from < s.rules.min_gap and (k > 0 or (from > 0 and s.rules.warm == .on))) continue; // near the resume point
             if (k > 0 and !is_rewind) { // the history's mark always (warm families: away from the resume point); the others away from it and each other
                 const near = for (out.items) |o| {

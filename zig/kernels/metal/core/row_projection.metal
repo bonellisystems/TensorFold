@@ -442,3 +442,71 @@ template [[host_name("tf_row_projection_strided_q6_f32")]] [[kernel]] decltype(t
 template [[host_name("tf_row_projection_strided_q6_bf16")]] [[kernel]] decltype(tf_row_projection<4, 2, 2, false, 6, true, true>) tf_row_projection<4, 2, 2, false, 6, true, true>;
 template [[host_name("tf_row_projection_strided_q8_f32")]] [[kernel]] decltype(tf_row_projection<4, 2, 2, false, 8, false, true>) tf_row_projection<4, 2, 2, false, 8, false, true>;
 template [[host_name("tf_row_projection_strided_q8_bf16")]] [[kernel]] decltype(tf_row_projection<4, 2, 2, false, 8, true, true>) tf_row_projection<4, 2, 2, false, 8, true, true>;
+
+// tf_rp_rows_at for one row with each group's scale and bias named by a byte (cd) among the stack's distinct pairs
+// (tab: scale, bias; row_projection.zig's encodePairs): the same two values a group, so the same sums; a group's
+// four bytes of scale and bias become one.
+template <int RPS, int BITS, bool BF16SUM>
+inline void tf_rp_rows_coded(const device uint8_t* w, const device uint8_t* cd, const device bfloat* tab,
+                             const device bfloat* x0, int K, int GS, uint lane, thread float (*acc)[RPS]) {
+  const int KB = K * BITS / 8;
+  const int KG = K / GS;
+  const int FULL = K / 512 * 512;
+  const int per_lane = GS / 16;
+  w += lane * (16 * BITS / 8);
+  cd += lane / per_lane;
+  const int xl = int(lane) * 16;
+  float col[1];
+  for (int j = 0; j < RPS; j++) acc[0][j] = 0.0f;
+  for (int k0 = 0; k0 <= FULL; k0 += 512) {
+    if (k0 == FULL && !(FULL < K && int(lane) < (K - FULL) / 16)) break;
+    float xt[1][16];
+    float sum[1];
+    sum[0] = tf_rp_load16<BITS, BF16SUM>(x0 + xl + k0, xt[0]);
+    for (int j = 0; j < RPS; j++) {
+      col[0] = acc[0][j];
+      const device bfloat* pr = tab + 2 * int(cd[j * KG]);
+      tf_rp_qdot16<1, BITS>(w + j * KB, xt, float(pr[0]), float(pr[1]), sum, col);
+      acc[0][j] = col[0];
+    }
+    w += 512 * BITS / 8; cd += 512 / GS;
+  }
+  for (int j = 0; j < RPS; j++) acc[0][j] = simd_sum(acc[0][j]);
+}
+
+// tf_row_projection_indexed with the stack's scales and biases as CD [experts, N, K/GS] bytes and TAB [256, 2].
+template <int RPS, int SG, int BITS, bool BF16SUM>
+[[kernel]] void tf_row_projection_indexed_coded(const device bfloat* X [[buffer(0)]],
+                                                const device uint32_t* W [[buffer(1)]],
+                                                const device uint8_t* CD [[buffer(2)]],
+                                                const device bfloat* TAB [[buffer(3)]],
+                                                constant int* dims [[buffer(4)]],
+                                                device bfloat* OUT [[buffer(5)]],
+                                                const device uint* ids [[buffer(6)]],
+                                                uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+                                                uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+                                                uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]) {
+  const int K = dims[0], N = dims[1], GS = dims[2], experts = dims[4], repeat = dims[5];
+  const uint lane = thread_index_in_simdgroup;
+  const int row0 = (int(threadgroup_position_in_grid.x) * SG + int(simdgroup_index_in_threadgroup)) * RPS;
+  if (row0 >= N) return;
+  const uint slot = threadgroup_position_in_grid.y;
+  const uint expert = ids[slot];
+  device bfloat* out = OUT + size_t(slot) * N + row0;
+  if (expert >= uint(experts)) {
+    if (lane < uint(RPS)) out[lane] = bfloat(0.0f);
+    return;
+  }
+  const size_t at = size_t(expert) * N + size_t(row0);
+  const device uint8_t* wr = (const device uint8_t*)W + at * (K * BITS / 8);
+  const device uint8_t* cr = CD + at * (K / GS);
+  float acc[1][RPS];
+  tf_rp_rows_coded<RPS, BITS, BF16SUM>(wr, cr, TAB, X + size_t(slot / repeat) * K, K, GS, lane, acc);
+  if (lane == 0)
+    for (int j = 0; j < RPS; j++) out[j] = bfloat(acc[0][j]);
+}
+
+template [[host_name("tf_row_projection_indexed_coded_q2_f32")]] [[kernel]] decltype(tf_row_projection_indexed_coded<4, 2, 2, false>) tf_row_projection_indexed_coded<4, 2, 2, false>;
+template [[host_name("tf_row_projection_indexed_coded_q2_bf16")]] [[kernel]] decltype(tf_row_projection_indexed_coded<4, 2, 2, true>) tf_row_projection_indexed_coded<4, 2, 2, true>;
+template [[host_name("tf_row_projection_indexed_coded_q3_f32")]] [[kernel]] decltype(tf_row_projection_indexed_coded<4, 2, 3, false>) tf_row_projection_indexed_coded<4, 2, 3, false>;
+template [[host_name("tf_row_projection_indexed_coded_q3_bf16")]] [[kernel]] decltype(tf_row_projection_indexed_coded<4, 2, 3, true>) tf_row_projection_indexed_coded<4, 2, 3, true>;

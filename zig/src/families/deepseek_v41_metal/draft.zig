@@ -137,7 +137,8 @@ pub fn stageAttention(x: Enc, l: *const wts.Layer, reqs: []const DraftSeg, stage
         v.r0 = i * each;
         v.comp_off = v.r0 * c.head_dim * 2;
         if (i > 0) x.with(); // the streams' halves side by side
-        if (first) v.attendSplit(s.q, r.cache.stage_rings.?[stage], s.kv, picks, each, @intCast(r.at), freq, true) else v.attendMerge(each, a.sink, s.o, freq, true);
+        const chunks = v.attnChunks(each, 0, @intCast(r.at));
+        if (first) v.attendSplit(s.q, r.cache.stage_rings.?[stage], s.kv, picks, each, chunks, @intCast(r.at), freq, true) else v.attendMerge(chunks, a.sink, s.o, freq, true);
     };
     x.woA(a.wo_a, n);
     x.linear(a.wo_b, s.oa, 0, s.branch, 0, n);

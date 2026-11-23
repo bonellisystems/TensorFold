@@ -5,6 +5,7 @@ const cfg = @import("config.zig");
 const ckpt = @import("../../core/checkpoint_metal.zig");
 const shards = @import("../../core/checkpoint.zig");
 const weights = @import("weights.zig");
+const row = @import("../../core/row_projection.zig");
 const kernels = @import("kernels.zig");
 const engram = @import("engram.zig");
 const vision = @import("vision.zig");
@@ -59,6 +60,22 @@ pub const Model = struct {
         errdefer m.kernels.deinit();
         const l0 = &m.weights.layers[0];
         try kernels.checkTwins(&m.kernels, m.device, &.{ l0.attn.wq_a, l0.attn.wq_b, l0.attn.wkv, l0.attn.wo_b, l0.moe.shared.w1, l0.moe.shared.w2, l0.moe.shared.w3, m.weights.head });
+        // the routed experts' scales and biases as a byte a group (TF_DS_NO_CODED: as the checkpoint holds them)
+        if (std.c.getenv("TF_DS_NO_CODED") == null) {
+            const t0 = seconds();
+            const cpus = std.Thread.getCpuCount() catch 8;
+            var made: usize = 0;
+            var bytes: usize = 0;
+            for (&m.weights.layers) |*l| for ([_]*row.Experts{ &l.moe.w1, &l.moe.w3, &l.moe.w2 }) |x| {
+                if (x.one.bits != 2 and x.one.bits != 3) continue;
+                row.encodePairs(gpa, m.device, x, cpus) catch continue;
+                if (x.codes) |cd| {
+                    made += 1;
+                    bytes += cd.length();
+                }
+            };
+            std.log.info("deepseek_v41: {d} expert stacks' scales and biases coded a byte a group ({d:.1} GiB) in {d:.1} s", .{ made, @as(f64, @floatFromInt(bytes)) / (1 << 30), seconds() - t0 });
+        }
         m.engram = try engram.Engram.open(gpa, io, dir, &m.config);
         errdefer m.engram.deinit();
         const opts = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
@@ -77,6 +94,10 @@ pub const Model = struct {
     }
 
     pub fn deinit(m: *Model) void {
+        for (&m.weights.layers) |*l| for ([_]*row.Experts{ &l.moe.w1, &l.moe.w3, &l.moe.w2 }) |x| {
+            if (x.codes) |b| b.deinit();
+            if (x.table) |b| b.deinit();
+        };
         if (m.resident) |set| {
             m.queue.removeResidencySet(set);
             set.deinit();
@@ -91,6 +112,12 @@ pub const Model = struct {
         m.gpa.destroy(m);
     }
 };
+
+fn seconds() f64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    return @as(f64, @floatFromInt(ts.sec)) + @as(f64, @floatFromInt(ts.nsec)) / 1e9;
+}
 
 /// precompute_freqs_cis's 64-dim frequencies 1 / theta^(2i/64), with YaRN's ramp when `compressed`.
 pub fn frequencies(r: cfg.Rope, compressed: bool, out: []f32) void {

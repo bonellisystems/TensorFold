@@ -86,6 +86,131 @@ struct RouteArgs {
   }
 }
 
+struct RerouteArgs {
+  int experts;
+  int topk;
+  float scale;
+  int keep;   // a row's own first picks, kept
+  int among;  // its ranks the round's core may fill the others from (at most 16)
+  int rows;
+};
+
+// ds_route's ranking a threadgroup a row, carried to `among` ranks: each rank's expert and score, for ds_route_shared.
+[[kernel]] void ds_route_rank(const device float* LOGITS [[buffer(0)]], const device float* BIAS [[buffer(1)]],
+                              device uint* RANK [[buffer(2)]], device float* SCORE [[buffer(3)]],
+                              constant RerouteArgs& a [[buffer(4)]], const device int* IMG [[buffer(5)]],
+                              const device float* BIAS_VL [[buffer(6)]], uint r [[threadgroup_position_in_grid]],
+                              uint t [[thread_position_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                              uint sg [[simdgroup_index_in_threadgroup]], uint nsg [[simdgroups_per_threadgroup]]) {
+  threadgroup float best_v[16];
+  threadgroup int best_i[16];
+  threadgroup int sel[16];
+  threadgroup float w[16];
+  const device float* z = LOGITS + size_t(r) * a.experts;
+  float score = 0.0f, key = -INFINITY;
+  if (int(t) < a.experts) {
+    const float x = z[t];
+    score = precise::sqrt(x > 20.0f ? x : precise::log(1.0f + precise::exp(x)));
+    key = score + (IMG[r] ? BIAS_VL[t] : BIAS[t]);
+  }
+  for (int k = 0; k < a.among; k++) {
+    float v = key;
+    int id = int(t) < a.experts ? int(t) : 0x7fffffff;
+    for (ushort o = 16; o > 0; o >>= 1) {
+      const float ov = simd_shuffle_down(v, o);
+      const int oi = simd_shuffle_down(id, o);
+      if (ov > v || (ov == v && oi < id)) {
+        v = ov;
+        id = oi;
+      }
+    }
+    if (lane == 0) {
+      best_v[sg] = v;
+      best_i[sg] = id;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t == 0) {
+      float bv = best_v[0];
+      int bi = best_i[0];
+      for (uint g = 1; g < nsg; g++)
+        if (best_v[g] > bv || (best_v[g] == bv && best_i[g] < bi)) {
+          bv = best_v[g];
+          bi = best_i[g];
+        }
+      sel[k] = bi;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (int(t) == sel[k]) {
+      w[k] = score;
+      key = -INFINITY;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if (t == 0)
+    for (int k = 0; k < a.among; k++) {
+      RANK[r * 16 + k] = uint(sel[k]);
+      SCORE[r * 16 + k] = w[k];
+    }
+}
+
+// Lossy (TF_DS_REROUTE, a shared round's rows only): a row keeps its first `keep` experts; its other picks prefer the
+// experts some row of the round keeps (the round's core), in the row's own rank order among its first `among`; picks
+// the core does not fill are the row's next by rank. Weights as ds_route's over the chosen scores, expert order.
+// A thread a row.
+[[kernel]] void ds_route_shared(const device uint* RANK [[buffer(0)]], const device float* SCORE [[buffer(1)]],
+                                device uint* PICK [[buffer(2)]], device float* WEIGHT [[buffer(3)]],
+                                constant RerouteArgs& a [[buffer(4)]], uint r [[thread_position_in_grid]]) {
+  if (int(r) >= a.rows) return;
+  uint core[32];
+  for (int i = 0; i < 32; i++) core[i] = 0u;
+  for (int q = 0; q < a.rows; q++)
+    for (int k = 0; k < a.keep; k++) {
+      const uint e = RANK[q * 16 + k];
+      core[(e >> 5) & 31u] |= 1u << (e & 31u);
+    }
+  int s2[16];
+  float w2[16];
+  int n = 0;
+  uint used = 0u;
+  for (int k = 0; k < a.keep; k++) {
+    s2[n] = int(RANK[r * 16 + k]);
+    w2[n] = SCORE[r * 16 + k];
+    n++;
+    used |= 1u << uint(k);
+  }
+  for (int k = a.keep; k < a.among && n < a.topk; k++) {
+    const uint e = RANK[r * 16 + k];
+    if ((core[(e >> 5) & 31u] >> (e & 31u)) & 1u) {
+      s2[n] = int(e);
+      w2[n] = SCORE[r * 16 + k];
+      n++;
+      used |= 1u << uint(k);
+    }
+  }
+  for (int k = a.keep; k < a.among && n < a.topk; k++)
+    if (!((used >> uint(k)) & 1u)) {
+      s2[n] = int(RANK[r * 16 + k]);
+      w2[n] = SCORE[r * 16 + k];
+      n++;
+    }
+  float sum = 0.0f;
+  for (int k = 0; k < a.topk; k++) sum += w2[k];
+  for (int k = 0; k < a.topk; k++) w2[k] = w2[k] / (sum + 1e-20f) * a.scale;
+  for (int i = 1; i < a.topk; i++)
+    for (int j = i; j > 0 && s2[j - 1] > s2[j]; j--) {
+      const int ts = s2[j];
+      s2[j] = s2[j - 1];
+      s2[j - 1] = ts;
+      const float tw = w2[j];
+      w2[j] = w2[j - 1];
+      w2[j - 1] = tw;
+    }
+  for (int k = 0; k < a.topk; k++) {
+    PICK[r * a.topk + k] = uint(s2[k]);
+    WEIGHT[r * a.topk + k] = w2[k];
+  }
+}
+
 struct GluArgs {
   int width;    // the intermediate width
   int weighted; // multiply by WEIGHT[slot] (routed experts) or not (the shared expert)

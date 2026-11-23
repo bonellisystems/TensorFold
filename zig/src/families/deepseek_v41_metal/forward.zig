@@ -61,6 +61,10 @@ pub var timing: ?*[3]f64 = null;
 /// A check's ablation (DS_SKIP): dispatches of the pipeline of this name are left out, to time what each costs.
 pub var skip: ?[]const u8 = null;
 var skipping = false;
+/// A check (TF_DS_ABLATE): dispatches of the pipeline of this name run twice, the second behind its own barrier, to
+/// time what each costs in place (skipping one changes the rows after it, and with them the experts picked).
+pub var dup: ?[]const u8 = null;
+var dupping = false;
 
 /// Whether DS_SKIP names `key`: a comma-separated list, or "!a,b" for everything but those.
 fn skips(key: []const u8) bool {
@@ -123,6 +127,15 @@ pub var split_depth = true;
 /// reads or writes (945 GB/s, measured): what `Enc.stretches` balances (TF_DS_SPLIT_STEP_US).
 pub var step_us: f64 = 1.6;
 const memory_bytes_us: f64 = 945e3;
+/// Lossy, off unless TF_DS_REROUTE=keep,among,rows (pico-dgx-ds4's DSGB10_OEA): in a round of two streams or more and
+/// at least `reroute_rows` rows, a row keeps its first `reroute_keep` experts and its other picks prefer experts some
+/// row of the round keeps, among its first `reroute_among` by rank: fewer distinct experts a layer, another output.
+pub var reroute_keep: u32 = 0;
+pub var reroute_among: u32 = 12;
+pub var reroute_rows: usize = 9;
+/// The split attention dispatches only the 16-key chunks its rows can see (TF_DS_ALL_CHUNKS: all 40, as the control):
+/// a chunk past a row's window and visible picks adds zeros to the merge's sums, so the outputs are the same bits.
+pub var live_chunks = true;
 /// Draft rows (five a stream) from which a wide engine's draft round takes the tensor units.
 pub var wide_draft_rows: usize = 40;
 
@@ -198,12 +211,14 @@ pub const Enc = struct {
 
     pub fn pipe(self: Enc, comptime key: []const u8) void {
         skipping = skips(key);
+        dupping = if (dup) |d| std.mem.eql(u8, d, key) else false;
         self.ep.*.setPipeline(self.m.kernels.get(key));
     }
     /// DS_SKIP for a pipeline set by hand (the tensor-unit ones outside `names`).
     pub fn skipAs(self: Enc, key: []const u8) void {
         _ = self;
         skipping = skips(key);
+        dupping = false;
     }
     pub fn buf(self: Enc, b: Buffer, off: usize, slot: usize) void {
         self.ep.*.setBuffer(b, off, slot);
@@ -218,11 +233,19 @@ pub const Enc = struct {
         if (skipped()) return;
         self.fence();
         self.ep.*.dispatchThreads(mtl.Size.of(grid[0], grid[1], grid[2]), mtl.Size.of(group[0], group[1], group[2]));
+        if (dupping) {
+            self.ep.*.barrier();
+            self.ep.*.dispatchThreads(mtl.Size.of(grid[0], grid[1], grid[2]), mtl.Size.of(group[0], group[1], group[2]));
+        }
     }
     pub fn groups(self: Enc, grid: [3]usize, group: [3]usize) void {
         if (skipped()) return;
         self.fence();
         self.ep.*.dispatchGroups(mtl.Size.of(grid[0], grid[1], grid[2]), mtl.Size.of(group[0], group[1], group[2]));
+        if (dupping) {
+            self.ep.*.barrier();
+            self.ep.*.dispatchGroups(mtl.Size.of(grid[0], grid[1], grid[2]), mtl.Size.of(group[0], group[1], group[2]));
+        }
     }
 
     /// The stretches a projection's depth goes in and the float-output pipelines, when this call's go in stretches
@@ -348,8 +371,13 @@ pub const Enc = struct {
         self.ep.*.setPipeline(call.pipeline);
         self.buf(in, 0, 0);
         self.buf(x.one.w, x.one.w_off, 1);
-        self.buf(x.one.scales, x.one.s_off, 2);
-        self.buf(x.one.biases, x.one.b_off, 3);
+        if (call.coded) { // a byte a group for its scale and bias, and the pairs the bytes name
+            self.buf(x.codes.?, 0, 2);
+            self.buf(x.table.?, 0, 3);
+        } else {
+            self.buf(x.one.scales, x.one.s_off, 2);
+            self.buf(x.one.biases, x.one.b_off, 3);
+        }
         self.ep.*.setBytes(std.mem.asBytes(&call.dims), 4);
         self.buf(out, 0, 5);
         self.buf(ids, ids_off, 6);
@@ -440,7 +468,7 @@ pub const Enc = struct {
     }
 
     /// Attention over rows' windows and `picks` compressed keys (RoPE in and out, fp8): split by keys, or by row.
-    pub fn attend(self: Enc, q: Buffer, ring: Buffer, comp: Buffer, picks_buf: Buffer, picks: usize, sink: wts.Tensor, o: Buffer, window_end: i32, freq: Buffer) void {
+    pub fn attend(self: Enc, q: Buffer, ring: Buffer, comp: Buffer, picks_buf: Buffer, picks: usize, ratio: usize, sink: wts.Tensor, o: Buffer, window_end: i32, freq: Buffer) void {
         const s = self.s;
         const aa = AttnArgs{ .first_pos = @intCast(self.base), .ring = st.ring, .window = c.window, .picks = @intCast(picks), .scale = 1.0 / @sqrt(@as(f32, c.head_dim)), .window_end = window_end };
         if (self.units and self.rows >= nax_rows) {
@@ -462,8 +490,20 @@ pub const Enc = struct {
             self.fp8(o, self.rows, c.heads * c.head_dim);
             return;
         }
-        self.attendSplit(q, ring, comp, picks_buf, picks, window_end, freq, false);
-        self.attendMerge(picks, sink, o, freq, false);
+        const chunks = self.attnChunks(picks, ratio, window_end);
+        self.attendSplit(q, ring, comp, picks_buf, picks, chunks, window_end, freq, false);
+        self.attendMerge(chunks, sink, o, freq, false);
+    }
+
+    /// The 16-key chunks a split attention's rows can see: their window, then their visible picks (ds_topk writes a
+    /// row's picks first and -1 after; `ratio` 0 or a fixed window end: every pick may be one). Chunks past those hold
+    /// no key: each would add zeros to the merge's sums.
+    pub fn attnChunks(self: Enc, picks: usize, ratio: usize, window_end: i32) usize {
+        const all = (c.window + picks + 15) / 16;
+        if (!live_chunks) return all;
+        const end = if (window_end >= 0) @as(usize, @intCast(window_end)) + 1 else self.base + self.rows;
+        const seen = if (ratio == 0 or window_end >= 0) picks else @min(picks, (self.base + self.rows) / ratio);
+        return @max(1, @min(all, (@min(c.window, end) + seen + 15) / 16));
     }
 
     /// A wide shared forward's attention for one stream's rows on the tensor units (the prompt path's kernel), q
@@ -493,10 +533,9 @@ pub const Enc = struct {
 
     /// The split attention's first half: the rows' chunk partials. `apart`: at the view's own scratch rows, so several
     /// streams' halves run side by side (`with`).
-    pub fn attendSplit(self: Enc, q: Buffer, ring: Buffer, comp: Buffer, picks_buf: Buffer, picks: usize, window_end: i32, freq: Buffer, apart: bool) void {
+    pub fn attendSplit(self: Enc, q: Buffer, ring: Buffer, comp: Buffer, picks_buf: Buffer, picks: usize, chunks: usize, window_end: i32, freq: Buffer, apart: bool) void {
         const s = self.s;
         const aa = AttnArgs{ .first_pos = @intCast(self.base), .ring = st.ring, .window = c.window, .picks = @intCast(picks), .scale = 1.0 / @sqrt(@as(f32, c.head_dim)), .window_end = window_end };
-        const chunks: usize = (c.window + picks + 15) / 16;
         const r: usize = if (apart) self.r0 else 0;
         self.pipe("ds_attend_split");
         self.at(q, c.heads * c.head_dim * 2, 0);
@@ -512,9 +551,8 @@ pub const Enc = struct {
     }
 
     /// The split attention's second half: the partials merged into the rows' outputs.
-    pub fn attendMerge(self: Enc, picks: usize, sink: wts.Tensor, o: Buffer, freq: Buffer, apart: bool) void {
+    pub fn attendMerge(self: Enc, chunks: usize, sink: wts.Tensor, o: Buffer, freq: Buffer, apart: bool) void {
         const s = self.s;
-        const chunks: usize = (c.window + picks + 15) / 16;
         const r: usize = if (apart) self.r0 else 0;
         self.pipe("ds_attend_merge");
         self.buf(s.attn_po, r * c.heads * st.split_chunks * c.head_dim * 4, 0);
