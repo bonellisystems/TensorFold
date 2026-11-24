@@ -259,7 +259,49 @@ inline void am_step_wide(thread frag<float> (&acc)[TM][2], thread frag<AM_ACC> (
   }
 }
 
-// x as int8 (XQ [rows, k]) with a scale a TF_QF columns (XA [rows, k / TF_QF], max |x| / 127); no sums: fp4 has no bias.
+#endif
+
+#if defined(TF_SYM)
+// A step of the symmetric form: its four slices onto the running int32 sums; where the scales end (`ends`), the sums
+// times x's scale and the weight row's (sb: a value a tile row).
+template <int TM, int TL>
+inline void am_step_sym(thread frag<float> (&acc)[TM][2], thread frag<AM_ACC> (&chain)[TM][2],
+                        thread const AmRows<TM>& rows, int k, bool ends, const threadgroup AM_T* tile,
+                        const threadgroup float* sb, int tn, short2 home) {
+  TF_UNROLL
+  for (short q = 0; q < 4; q++) {
+    frag<AM_T> b0, b1, a[TL];
+    am_tile_frag(b0, tile, PAD, tn, 16 * q, home);
+    am_tile_frag(b1, tile, PAD, tn + 16, 16 * q, home);
+    TF_UNROLL
+    for (short m = 0; m < TL; m++) {
+      a[m] = am_frag(rows.x[m][0], rows.x[m][1], k + 16 * q, home);
+    }
+    TF_UNROLL
+    for (short m = 0; m < TL; m++) {
+      mma_16x32<false, true>(chain[m][0], chain[m][1], a[m], b0, b1);
+    }
+  }
+  if (ends) {
+    const threadgroup float* cols = sb + tn + home.x;
+    const float4 sc[2] = {*(const threadgroup float4*)cols, *(const threadgroup float4*)(cols + 16)};
+    TF_UNROLL
+    for (short m = 0; m < TL; m++) {
+      const float xa0 = rows.a[m][0][k / TF_QF], xa1 = rows.a[m][1][k / TF_QF];
+      TF_UNROLL
+      for (short j = 0; j < 2; j++) {
+        const thread frag<AM_ACC>& p = chain[m][j];
+        const float4 p0 = float4(int4(p[0], p[1], p[2], p[3])), p1 = float4(int4(p[4], p[5], p[6], p[7]));
+        acc[m][j] += frag<float>(sc[j] * (xa0 * p0), sc[j] * (xa1 * p1));
+        chain[m][j] = frag<AM_ACC>(0);
+      }
+    }
+  }
+}
+#endif
+
+#if defined(TF_FOLD) || defined(TF_SYM)
+// x as int8 (XQ [rows, k]) with a scale a TF_QF columns (XA [rows, k / TF_QF], max |x| / 127); no sums: no bias to take them.
 [[kernel]] void tf_affine_row_sums(const device bfloat* X [[buffer(0)]], constant MmArgs& a [[buffer(5)]],
                                    device float* XS [[buffer(6)]], device int8_t* XQ [[buffer(7)]],
                                    device float* XA [[buffer(8)]], uint2 gid [[thread_position_in_grid]]) {

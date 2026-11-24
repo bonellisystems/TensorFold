@@ -37,7 +37,16 @@ typedef float AM_ACC;
 #define AM_WIDE(b, a, expert) (((const device uchar*)(b))[long((a).experts & 0xffff) * (a).n + (expert)] != 0)
 #else
 #define AM_WIDE(b, a, expert) false
-#if defined(TF_I8)
+// TF_SYM (8-bit codes, groups of 64): a weight row's scale is the same over each TF_QF columns (256) and its bias
+// minus 128 scales, so a weight is its scale times the int8 code q - 128 (`row_projection.symScan` checks a matrix).
+// The int32 sums then run on over those columns, as the folded form's: one step where x's scale and the row's
+// change, no bias and no row sums.
+#if defined(TF_SYM)
+#if !defined(TF_I8) || TF_BITS != 8 || TF_GROUP != 64 || TF_QF != 256
+#error "TF_SYM takes the int8 form at 8 bits, groups of 64, a scale a 256 columns"
+#endif
+#define AM_QCOLS TF_QF
+#elif defined(TF_I8)
 #define AM_QCOLS TF_QG
 #endif
 #endif
@@ -393,6 +402,28 @@ inline void am_k_loop(thread frag<float> (&acc)[TM][2], thread const AmRows<TM>&
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   am_fold_scale<TM>(acc, sb, tn, home);
+#elif defined(TF_SYM)
+  frag<AM_ACC> chain[TM][2]; // the int32 sums since x's and the row's scales last changed
+  TF_UNROLL
+  for (short i = 0; i < TM; i++) {
+    chain[i][0] = frag<AM_ACC>(0);
+    chain[i][1] = frag<AM_ACC>(0);
+  }
+  for (int k = 0; k < K; k += 64) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    am_codes(am_load(wq), mine);
+    if (k % TF_QF == 0 && t % 2 == 0) sb[t / 2] = float(scales[0]); // the row's scale over these TF_QF columns
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const bool ends = (k + 64) % TF_QF == 0 || k + 64 >= K;
+    if (live > 16 * (TM - 1)) {
+      am_step_sym<TM, TM>(acc, chain, rows, k, ends, tile, sb, tn, home);
+    } else if (TM > 1 && live > 0) {
+      am_step_sym<TM, 1>(acc, chain, rows, k, ends, tile, sb, tn, home);
+    }
+    wq += STEP_BYTES;
+    scales += NG;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
 #else
   for (int k = 0; k < K; k += 64) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -565,7 +596,7 @@ inline void am_block(const device AM_T* x, int ldx, const device float* xs, int 
                st.sums_row * (a.k / TF_GROUP), row, min(64, a.rows - row), a.k, st.y_row, col,
                long(b) * st.w_batch + col, W, S, B, Y + long(b) * st.y_batch, tile, sb, sg, lane,
 #if defined(TF_I8)
-               XA + long(b) * st.sums_batch * (a.k / TF_GROUP),
+               XA + long(b) * st.sums_batch * (a.k / AM_QCOLS),
 #else
                nullptr,
 #endif

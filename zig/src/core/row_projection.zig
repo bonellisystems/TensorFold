@@ -37,6 +37,10 @@ pub const Weights = struct {
     /// The codes are fp4 e2m1 values (DeepSeek's release: two a byte, an e8m0 scale a 32 columns, no bias), not
     /// affine steps: `bits` 4, `group` 32; the stack's `codes` are the scale bytes and its `table` `fp4Table`'s.
     fp4: bool = false,
+    /// 8-bit codes in the symmetric form (`symScan` found it so): each row's scale the same over each 256 columns
+    /// and each bias minus 128 scales, so a weight is its scale times q - 128. The row kernels read it as any 8-bit
+    /// matrix; the tensor units' tiles run its int32 sums on over those columns (affine_mm's `sym`).
+    sym: bool = false,
 
     pub fn validate(x: Weights) !void {
         if (x.fp4 and (x.bits != 4 or x.group != 32)) return error.UnsupportedRowBits;
@@ -51,6 +55,22 @@ pub const Weights = struct {
 };
 
 /// `experts` matrices of one shape back to back in W, S and B; slot i reads expert ids[i] on x row i / repeat.
+/// Whether `rows` rows of `x` from its first (8-bit codes, groups of 64) are in the symmetric form: a row's scale the
+/// same over each 256 columns, each bias minus 128 scales (exact in bf16: the scale's bits with the sign set and the
+/// exponent seven up).
+pub fn symScan(x: Weights, rows: usize) bool {
+    if (x.fp4 or x.bits != 8 or x.group != 64 or x.k % 256 != 0) return false;
+    const per_row = x.k / 64;
+    const sc: [*]align(1) const u16 = @ptrCast(x.scales.contents() + x.s_off);
+    const bi: [*]align(1) const u16 = @ptrCast(x.biases.contents() + x.b_off);
+    for (0..rows * per_row) |i| {
+        const s = sc[i];
+        if (s != sc[i & ~@as(usize, 3)]) return false; // groups of 64 run in fours from each row's start (k a multiple of 256)
+        if (s & 0x8000 != 0 or s == 0 or bi[i] != (s | 0x8000) + (7 << 7)) return false;
+    }
+    return true;
+}
+
 pub const Experts = struct {
     one: Weights, // the first matrix; the rest follow at its stride
     experts: usize,

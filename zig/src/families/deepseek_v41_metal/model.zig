@@ -74,10 +74,25 @@ pub const Model = struct {
             128 => 128,
             else => 256,
         };
+        // a pack with the release's fp4 experts has no control whose prompt path it must match: its 8-bit dense
+        // projections go on the int8 tiles and its prompt attention takes one probability part
+        const free = for (m.config.experts) |w| {
+            if (w.fp4) break true;
+        } else false;
+        kernels.int8_dense = free;
+        kernels.attend_parts = if (free) 1 else 3;
+        if (std.c.getenv("TF_DS_DENSE8")) |v| kernels.int8_dense = !std.mem.eql(u8, std.mem.span(v), "0");
+        if (std.c.getenv("TF_DS_ATTEND_PARTS")) |v| kernels.attend_parts = std.math.clamp(std.fmt.parseInt(u8, std.mem.span(v), 10) catch 3, 1, 3);
         m.kernels = try kernels.load(m.device, &m.config, .{ .bits = @intCast(wq_b.bits), .group = @intCast(wq_b.group) });
         errdefer m.kernels.deinit();
         const l0 = &m.weights.layers[0];
         try kernels.checkTwins(&m.kernels, m.device, &.{ l0.attn.wq_a, l0.attn.wq_b, l0.attn.wkv, l0.attn.wo_b, l0.moe.shared.w1, l0.moe.shared.w2, l0.moe.shared.w3, m.weights.head });
+        // the 8-bit dense projections in the symmetric form (dense_pack.py --sym): the int8 tiles run their sums on
+        if (m.kernels.nax_s8 != null) {
+            const t0 = seconds();
+            const marked = weights.markSym(&m.weights);
+            if (marked[0] > 0) std.log.info("deepseek_v41: {d} of {d} 8-bit dense projections are in the symmetric form (found in {d:.1} s)", .{ marked[0], marked[1], seconds() - t0 });
+        }
         // fp4 experts (the release's bytes): their scale bytes are the codes already; the table they name
         {
             var stacks: usize = 0;

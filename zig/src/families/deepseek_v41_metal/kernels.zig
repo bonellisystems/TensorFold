@@ -32,6 +32,16 @@ pub var int8_cols: u8 = 32;
 /// The folded fp4 experts' columns a scale of x (64, 128 or 256; 0: the form with a step a group; TF_DS_FOLD).
 pub var fold_cols: u16 = 256;
 
+/// A prompt chunk's (and a wide round's) 8-bit dense projections on the int8 tiles: x as int8 with a scale a 64
+/// columns, the codes as int8 (q - 128), int32 sums a group. On for a pack with the release's fp4 experts (no control
+/// engine reads one, so its prompt path's rounding is this engine's to choose); TF_DS_DENSE8=0 or 1; set before loading.
+pub var int8_dense = false;
+
+/// The bf16 parts a probability of the prompt attention goes in (v41_attend_nax.metal's AT_PARTS): 3, exact products
+/// (the control's sums); 1 for a pack with the release's fp4 experts (16% less of that kernel, the logits as near the
+/// row kernels'); TF_DS_ATTEND_PARTS=1, 2 or 3; set before loading.
+pub var attend_parts: u8 = 3;
+
 pub const Kernels = struct {
     pipelines: [names.len]mtl.Pipeline,
     rows: row.Pipelines,
@@ -47,6 +57,12 @@ pub const Kernels = struct {
     nax_fp4: ?am.Pipes = null,
     /// `nax_fp4` with each row's scales folded into its codes (core/affine_mm's `fold`); null without them or when off.
     nax_fp4f: ?am.Pipes = null,
+    /// The 8-bit dense projections' int8 form (`int8_dense`), bf16 outputs and fp32 ones (depth stretches); null when off.
+    nax_d8: ?am.Pipes = null,
+    nax_d8_f32: ?am.Pipes = null,
+    /// The same for a matrix in the symmetric form (row_projection's `sym`): the sums run on over 256 columns.
+    nax_s8: ?am.Pipes = null,
+    nax_s8_f32: ?am.Pipes = null,
     /// A prompt chunk's attention on the tensor units (v41_attend_nax.metal); null without them.
     attend_nax: ?mtl.Pipeline = null,
     /// A check's kernels: the tensor units' multiply-accumulates alone, bf16 and int8 (TF_DS_LAT).
@@ -77,6 +93,10 @@ pub const Kernels = struct {
         for (self.nax_f32) |set| if (set) |pipes| for (pipes) |p| p.deinit();
         if (self.nax_fp4) |pipes| for (pipes) |p| p.deinit();
         if (self.nax_fp4f) |pipes| for (pipes) |p| p.deinit();
+        if (self.nax_d8) |pipes| for (pipes) |p| p.deinit();
+        if (self.nax_d8_f32) |pipes| for (pipes) |p| p.deinit();
+        if (self.nax_s8) |pipes| for (pipes) |p| p.deinit();
+        if (self.nax_s8_f32) |pipes| for (pipes) |p| p.deinit();
         if (self.attend_nax) |p| p.deinit();
         for (self.nax_peak) |q| if (q) |p| p.deinit();
         if (self.index_nax) |p| p.deinit();
@@ -127,6 +147,10 @@ pub fn load(device: mtl.Device, config: *const cfg.Config, block_dense: cfg.Widt
     out.nax_f32 = @splat(null);
     out.nax_fp4 = null;
     out.nax_fp4f = null;
+    out.nax_d8 = null;
+    out.nax_d8_f32 = null;
+    out.nax_s8 = null;
+    out.nax_s8_f32 = null;
     out.attend_nax = null;
     out.index_nax = null;
     if (device.tensorUnits()) {
@@ -144,6 +168,10 @@ pub fn load(device: mtl.Device, config: *const cfg.Config, block_dense: cfg.Widt
                 try defs.appendSlice(a, if (eq < d.len) d[eq + 1 ..] else "1");
                 try defs.append(a, '\n');
             }
+        }
+        if (attend_parts != 3) {
+            var line: [32]u8 = undefined;
+            try defs.appendSlice(a, try std.fmt.bufPrint(&line, "#define AT_PARTS {d}\n", .{attend_parts}));
         }
         try defs.appendSlice(a, sources.deepseek_v41_attend_nax);
         const src = try frags.source(device, a, defs.items);
@@ -192,6 +220,12 @@ pub fn load(device: mtl.Device, config: *const cfg.Config, block_dense: cfg.Widt
         for (widths[2..]) |w| if (w.fp4 and out.nax_fp4 == null) {
             out.nax_fp4 = try naxLoadAs(device, .{ .bits = 4, .group = 32, .glu = .weighted, .int8 = true, .coded = true, .fp4 = true });
             if (fold_cols != 0) out.nax_fp4f = try naxLoadAs(device, .{ .bits = 4, .group = 32, .glu = .weighted, .int8 = true, .coded = true, .fp4 = true, .fold = fold_cols });
+        };
+        if (int8_dense) for (widths[0..2]) |w| if (w.bits == 8 and w.group == 64 and out.nax_d8 == null) {
+            out.nax_d8 = try naxLoadAs(device, .{ .bits = 8, .group = 64, .glu = .weighted, .int8 = true, .int8_cols = 64 });
+            out.nax_d8_f32 = try naxLoadAs(device, .{ .bits = 8, .group = 64, .glu = .weighted, .int8 = true, .int8_cols = 64, .out_f32 = true });
+            out.nax_s8 = try naxLoadAs(device, .{ .bits = 8, .group = 64, .glu = .weighted, .int8 = true, .int8_cols = 64, .sym = true });
+            out.nax_s8_f32 = try naxLoadAs(device, .{ .bits = 8, .group = 64, .glu = .weighted, .int8 = true, .int8_cols = 64, .sym = true, .out_f32 = true });
         };
     }
     return out;

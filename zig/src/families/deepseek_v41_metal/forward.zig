@@ -250,6 +250,20 @@ pub const Enc = struct {
         return self.m.kernels.naxPipes(.{ .bits = w.bits, .group = @intCast(w.group) });
     }
 
+    /// The int8 tensor-unit pipelines for a dense `w` (8-bit codes, groups of 64; not the head) when the kernels
+    /// loaded them and `rows` of x fit a half of the scratch: x goes there as int8 with a scale a 64 columns.
+    fn nax8(self: Enc, w: row.Weights, rows: usize, fp32: bool) ?am.Pipes {
+        if (!self.units or w.fp4 or w.bits != 8 or w.group != 64 or w.n >= c.vocab) return null;
+        if (rows * w.k > self.s.dq.length() / 2) return null;
+        if (w.sym) return if (fp32) self.m.kernels.nax_s8_f32 else self.m.kernels.nax_s8;
+        return if (fp32) self.m.kernels.nax_d8_f32 else self.m.kernels.nax_d8;
+    }
+
+    /// The columns a scale of x for `nax8`'s form of `w`: the weights' own group, or the symmetric form's 256.
+    fn cols8(w: row.Weights) u32 {
+        return if (w.sym) 256 else @intCast(w.group);
+    }
+
     /// With `profile`, everything encoded since the last cut runs now and its GPU time counts for `section`.
     pub fn cut(self: Enc, section: usize) !void {
         const p = profile orelse return;
@@ -334,6 +348,7 @@ pub const Enc = struct {
         var best_us = step_us * @as(f64, @floatFromInt(steps));
         for (2..steps + 1) |segs| {
             if (steps % segs != 0) continue;
+            if (w.sym and (steps / segs) % 4 != 0) continue; // whole 256-column blocks a stretch
             const us = step_us * @as(f64, @floatFromInt(steps / segs)) + sums_us * @as(f64, @floatFromInt(segs));
             if (us < best_us) {
                 best = segs;
@@ -357,24 +372,40 @@ pub const Enc = struct {
     /// Two projections of the same rows side by side (a wide round's in three stages: the rows' sums once, the
     /// stretches, their sums).
     pub fn linearPair(self: Enc, wa: wts.Linear, wb: wts.Linear, x: Buffer, x_off: usize, ya: Buffer, yb: Buffer, rows: usize) void {
-        if (rows >= nax_rows and wa.k == wb.k and wa.group == wb.group and wa.bits == wb.bits) if (self.nax(wa)) |p| {
+        if (rows >= nax_rows and wa.k == wb.k and wa.group == wb.group and wa.bits == wb.bits and wa.sym == wb.sym) if (self.nax(wa)) |p| {
+            const xr = Ref{ .buf = x, .off = x_off };
+            const half_sums = self.s.sums.length() / 2 & ~@as(usize, 15);
+            const sums = Ref{ .buf = self.s.sums, .off = if (joined) half_sums else 0 };
+            // int8: x rounded once for the pair
+            const xq = Ref{ .buf = self.s.dq, .off = if (joined) self.s.dq.length() / 2 else 0 };
+            const xa = Ref{ .buf = self.s.da, .off = if (joined) self.s.da.length() / 2 else 0 };
             if (self.stretches(wa, rows, 1, wa.n + wb.n)) |sa| if (self.stretches(wb, rows, 1, wa.n + wb.n)) |sb| {
-                const xr = Ref{ .buf = x, .off = x_off };
-                const half_sums = self.s.sums.length() / 2 & ~@as(usize, 15);
+                const p8 = if (self.nax8(wb, rows, true) != null) self.nax8(wa, rows, true) else null;
                 const half = self.s.parts.length() / 2;
-                const sums = Ref{ .buf = self.s.sums, .off = if (joined) half_sums else 0 };
                 const pa = Ref{ .buf = self.s.parts, .off = 0 };
                 const pb = Ref{ .buf = self.s.parts, .off = half };
                 self.fence();
-                am.rowSums(self.ep.*, p, @intCast(wa.group), xr, sums, @intCast(rows), @intCast(wa.k));
+                if (p8) |q8| am.quantRows(self.ep.*, q8, cols8(wa), xr, sums, xq, xa, @intCast(rows), @intCast(wa.k)) else am.rowSums(self.ep.*, p, @intCast(wa.group), xr, sums, @intCast(rows), @intCast(wa.k));
                 self.fence();
-                am.denseSplit(self.ep.*, sa.p, xr, sums, matrix(wa), pa, @intCast(rows), sa.segs, @intCast(wa.group), 0, 0);
+                if (p8 != null) am.bindScales(self.ep.*, xa);
+                am.denseSplit(self.ep.*, p8 orelse sa.p, if (p8 != null) xq else xr, sums, matrix(wa), pa, @intCast(rows), sa.segs, @intCast(wa.group), 0, 0);
                 self.with();
                 self.fence();
-                am.denseSplit(self.ep.*, sb.p, xr, sums, matrix(wb), pb, @intCast(rows), sb.segs, @intCast(wb.group), 0, 0);
+                am.denseSplit(self.ep.*, p8 orelse sb.p, if (p8 != null) xq else xr, sums, matrix(wb), pb, @intCast(rows), sb.segs, @intCast(wb.group), 0, 0);
                 self.sumSegs(pa, ya, 0, rows, wa.n, wa.n, sa.segs);
                 self.with();
                 self.sumSegs(pb, yb, 0, rows, wb.n, wb.n, sb.segs);
+                return;
+            };
+            if (self.nax8(wa, rows, false)) |q8| if (self.nax8(wb, rows, false) != null) {
+                self.fence();
+                am.quantRows(self.ep.*, q8, cols8(wa), xr, sums, xq, xa, @intCast(rows), @intCast(wa.k));
+                self.fence();
+                am.bindScales(self.ep.*, xa);
+                am.dense(self.ep.*, q8, xq, sums, matrix(wa), Ref{ .buf = ya }, @intCast(rows));
+                self.with();
+                self.fence();
+                am.dense(self.ep.*, q8, xq, sums, matrix(wb), Ref{ .buf = yb }, @intCast(rows));
                 return;
             };
         };
@@ -387,15 +418,20 @@ pub const Enc = struct {
     pub fn linear(self: Enc, w: wts.Linear, x: Buffer, x_off: usize, y: Buffer, y_off: usize, rows: usize) void {
         if (rows >= nax_rows) if (self.nax(w)) |p| {
             const xr = Ref{ .buf = x, .off = x_off };
+            // int8: x rounded into the scratch (its second half beside the projection before it)
+            const xq = Ref{ .buf = self.s.dq, .off = if (joined) self.s.dq.length() / 2 else 0 };
+            const xa = Ref{ .buf = self.s.da, .off = if (joined) self.s.da.length() / 2 else 0 };
             if (self.stretches(w, rows, 1, w.n)) |st_| {
                 // a wide round: the depth in stretches (a threadgroup each), then their sums
+                const p8 = self.nax8(w, rows, true);
                 const half_sums = self.s.sums.length() / 2 & ~@as(usize, 15);
                 const sums = Ref{ .buf = self.s.sums, .off = if (joined) half_sums else 0 };
                 const parts = Ref{ .buf = self.s.parts, .off = if (joined) self.s.parts.length() / 2 else 0 };
                 self.fence();
-                am.rowSums(self.ep.*, p, @intCast(w.group), xr, sums, @intCast(rows), @intCast(w.k));
+                if (p8) |q8| am.quantRows(self.ep.*, q8, cols8(w), xr, sums, xq, xa, @intCast(rows), @intCast(w.k)) else am.rowSums(self.ep.*, p, @intCast(w.group), xr, sums, @intCast(rows), @intCast(w.k));
                 self.fence();
-                am.denseSplit(self.ep.*, st_.p, xr, sums, matrix(w), parts, @intCast(rows), st_.segs, @intCast(w.group), 0, 0);
+                if (p8 != null) am.bindScales(self.ep.*, xa);
+                am.denseSplit(self.ep.*, p8 orelse st_.p, if (p8 != null) xq else xr, sums, matrix(w), parts, @intCast(rows), st_.segs, @intCast(w.group), 0, 0);
                 self.sumSegs(parts, y, y_off, rows, w.n, w.n, st_.segs);
                 return;
             }
@@ -403,10 +439,12 @@ pub const Enc = struct {
             const half = self.s.sums.length() / 2 & ~@as(usize, 15);
             std.debug.assert(!joined or rows * (w.k / w.group) * 4 <= half);
             const sums = Ref{ .buf = self.s.sums, .off = if (joined) half else 0 };
+            const p8 = self.nax8(w, rows, false);
             self.fence();
-            am.rowSums(self.ep.*, p, @intCast(w.group), xr, sums, @intCast(rows), @intCast(w.k));
+            if (p8) |q8| am.quantRows(self.ep.*, q8, cols8(w), xr, sums, xq, xa, @intCast(rows), @intCast(w.k)) else am.rowSums(self.ep.*, p, @intCast(w.group), xr, sums, @intCast(rows), @intCast(w.k));
             self.fence();
-            am.dense(self.ep.*, p, xr, sums, matrix(w), Ref{ .buf = y, .off = y_off }, @intCast(rows));
+            if (p8 != null) am.bindScales(self.ep.*, xa);
+            am.dense(self.ep.*, p8 orelse p, if (p8 != null) xq else xr, sums, matrix(w), Ref{ .buf = y, .off = y_off }, @intCast(rows));
             return;
         };
         skipping = skips("rows");
@@ -505,9 +543,15 @@ pub const Enc = struct {
                     const g: i32 = c.o_groups;
                     const xr = Ref{ .buf = s.o };
                     const sums = Ref{ .buf = s.sums };
+                    const will_split = self.stretches(x.one, rows, c.o_groups, c.o_groups * c.o_rank);
+                    // int8: the rows' eight groups rounded as [rows * 8] rows of a group's inputs
+                    var whole = x.one; // a row's inputs: every group's
+                    whole.k = c.o_groups * c.group_in;
+                    const p8 = self.nax8(whole, rows, will_split != null);
+                    const xq = Ref{ .buf = s.dq };
                     self.fence();
-                    am.rowSums(self.ep.*, p, @intCast(x.one.group), xr, sums, @intCast(rows * c.o_groups), c.group_in);
-                    if (self.stretches(x.one, rows, c.o_groups, c.o_groups * c.o_rank)) |st_| {
+                    if (p8) |q8| am.quantRows(self.ep.*, q8, cols8(x.one), xr, sums, xq, Ref{ .buf = s.da }, @intCast(rows * c.o_groups), c.group_in) else am.rowSums(self.ep.*, p, @intCast(x.one.group), xr, sums, @intCast(rows * c.o_groups), c.group_in);
+                    if (will_split) |st_| {
                         // a wide round: each group's block in depth stretches, the groups side by side
                         const kg = c.group_in / x.one.group;
                         const each = st_.segs * rows * c.o_rank * 4;
@@ -518,7 +562,8 @@ pub const Enc = struct {
                             q.b.off += gi * c.o_rank * kg * 2;
                             if (gi > 0) self.with();
                             self.fence();
-                            am.denseSplit(self.ep.*, st_.p, Ref{ .buf = s.o, .off = gi * c.group_in * 2 }, Ref{ .buf = s.sums, .off = gi * kg * 4 }, q, Ref{ .buf = s.parts, .off = gi * each }, @intCast(rows), st_.segs, @intCast(x.one.group), c.o_groups * c.group_in, @intCast(c.o_groups * kg));
+                            if (p8 != null) am.bindScales(self.ep.*, Ref{ .buf = s.da, .off = gi * (c.group_in / cols8(x.one)) * 4 });
+                            am.denseSplit(self.ep.*, p8 orelse st_.p, if (p8 != null) Ref{ .buf = s.dq, .off = gi * c.group_in } else Ref{ .buf = s.o, .off = gi * c.group_in * 2 }, Ref{ .buf = s.sums, .off = gi * kg * 4 }, q, Ref{ .buf = s.parts, .off = gi * each }, @intCast(rows), st_.segs, @intCast(x.one.group), c.o_groups * c.group_in, @intCast(c.o_groups * kg));
                         }
                         for (0..c.o_groups) |gi| {
                             if (gi > 0) self.with();
@@ -527,7 +572,8 @@ pub const Enc = struct {
                         return;
                     }
                     self.fence();
-                    am.denseBatch(self.ep.*, p, xr, sums, matrix(x.one), Ref{ .buf = s.oa }, @intCast(rows), c.o_groups, .{ .x_row = g * c.group_in, .y_row = g * c.o_rank, .sums_row = g, .x_batch = c.group_in, .y_batch = c.o_rank, .sums_batch = 1, .w_batch = c.o_rank });
+                    if (p8 != null) am.bindScales(self.ep.*, Ref{ .buf = s.da });
+                    am.denseBatch(self.ep.*, p8 orelse p, if (p8 != null) xq else xr, sums, matrix(x.one), Ref{ .buf = s.oa }, @intCast(rows), c.o_groups, .{ .x_row = g * c.group_in, .y_row = g * c.o_rank, .sums_row = g, .x_batch = c.group_in, .y_batch = c.o_rank, .sums_batch = 1, .w_batch = c.o_rank });
                     return;
                 };
                 self.indexed(x, rows * c.o_groups, s.o, s.wo_ids, s.oa);

@@ -7,6 +7,41 @@ const c = @import("config.zig");
 pub const Tensor = ck.Tensor;
 pub const Linear = row.Weights;
 
+/// Each 8-bit dense projection of `w` that is in the symmetric form marked so (`row.symScan`); how many of how many.
+pub fn markSym(w: *Weights) [2]usize {
+    var n: [2]usize = .{ 0, 0 };
+    const one = struct {
+        fn mark(x: *Linear, rows: usize, count: *[2]usize) void {
+            if (x.bits != 8 or x.fp4) return;
+            x.sym = row.symScan(x.*, rows);
+            count[0] += @intFromBool(x.sym);
+            count[1] += 1;
+        }
+        fn block(l: *Layer, count: *[2]usize) void {
+            const a = &l.attn;
+            mark(&a.wq_a, a.wq_a.n, count);
+            mark(&a.wq_b, a.wq_b.n, count);
+            mark(&a.wkv, a.wkv.n, count);
+            mark(&a.wo_b, a.wo_b.n, count);
+            switch (a.wo_a) {
+                .affine => |*x| mark(&x.one, x.experts * x.one.n, count),
+                .bf16 => {},
+            }
+            if (a.indexer) |*ix| mark(&ix.wq_b, ix.wq_b.n, count);
+            if (l.engram) |*eg| mark(&eg.wkv, eg.wkv.n, count);
+            mark(&l.moe.shared.w1, l.moe.shared.w1.n, count);
+            mark(&l.moe.shared.w2, l.moe.shared.w2.n, count);
+            mark(&l.moe.shared.w3, l.moe.shared.w3.n, count);
+        }
+    };
+    for (&w.layers) |*l| one.block(l, &n);
+    if (w.stages) |*stages| for (stages) |*st| {
+        one.block(&st.block, &n);
+        if (st.main_proj) |*mp| one.mark(mp, mp.n, &n);
+    };
+    return n;
+}
+
 pub const Hc = struct { fn_: Tensor, base: Tensor, scale: Tensor };
 
 pub const Compressor = struct {

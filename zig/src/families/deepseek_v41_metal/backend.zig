@@ -598,6 +598,8 @@ pub const Metal = struct {
             var enc: [fwd.sections.len]f64 = @splat(0);
             fwd.profile = &enc;
             try fwd.runEncoder(self.model, &self.scratch, &big, toks[2 * n ..], null, carry);
+            const tc = self.scratch.tile_counts.slice(u32, 6); // the last encoder layer's gathers, as its sort counted them
+            std.log.info("deepseek_v41 profile: the last encoder layer's expert tiles for {d} slots: {d} of the gate and up, {d} of w2", .{ n * c.topk, tc[1], tc[4] });
             var dec: [fwd.sections.len]f64 = @splat(0);
             fwd.profile = &dec;
             try fwd.runTail(self.model, &self.scratch, &big, toks[3 * n - rows ..], carry, .last);

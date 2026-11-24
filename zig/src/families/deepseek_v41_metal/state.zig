@@ -205,6 +205,10 @@ pub const Scratch = struct {
     /// The int8 experts' x (tokens by hidden or slots by moe_inter) and its fp32 scales a 32 columns; empty when off.
     xq: mtl.Buffer,
     xa: mtl.Buffer,
+    /// The int8 dense projections' x (two projections' side by side: [2][rows, 8 x 4096] at most) and its fp32
+    /// scales a 64 columns; empty when off (kernels.int8_dense).
+    dq: mtl.Buffer,
+    da: mtl.Buffer,
     /// bf16 [rows, 24 x 256] a layer, filled on the host: two sets, so a chunk's gather overlaps the chunk before.
     engram_rows: [2][c.engram_layers.len]mtl.Buffer,
     /// The set this call's rows read.
@@ -302,6 +306,9 @@ pub const Scratch = struct {
         const quantized: usize = if (@import("kernels.zig").int8_experts) @max(rows * c.hidden, slots * c.moe_inter) else 0;
         out.xq = try m.alloc(quantized);
         out.xa = try m.alloc(quantized / 32 * 4);
+        const dense_q: usize = if (@import("kernels.zig").int8_dense) 2 * rows * c.o_groups * c.group_in else 0;
+        out.dq = try m.alloc(dense_q);
+        out.da = try m.alloc(dense_q / 64 * 4);
         for (&out.engram_rows) |*set| for (set) |*b| {
             b.* = try m.alloc(rows * c.engram_cols * c.engram_dim * 2);
         };
