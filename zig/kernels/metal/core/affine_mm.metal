@@ -375,6 +375,9 @@ inline void am_k_loop(thread frag<float> (&acc)[TM][2], thread const AmRows<TM>&
     chain[i][1] = frag<AM_ACC>(0);
   }
   for (int k = 0; k < K; k += 64) {
+#if defined(AM_X_NOBARRIER) // a check's timing: the first step's barriers alone
+    if (k == 0)
+#endif
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const int over = int(scales[g_mine]) - least; // the group's scale over the row's least, in octaves
 #if defined(AM_X_NODECODE)
@@ -382,6 +385,9 @@ inline void am_k_loop(thread frag<float> (&acc)[TM][2], thread const AmRows<TM>&
 #endif
     am_codes(am_load(wq), mine, wide ? 0 : over);
     if (wide) sb[128 + g_mine * 64 + t / 2] = ldexp(1.0f, over);
+#if defined(AM_X_NOBARRIER)
+    if (k == 0)
+#endif
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (wide) {
       if (live > 16 * (TM - 1)) {
@@ -687,7 +693,11 @@ inline void am_store_glu(thread const frag<float> (&acc)[TM][2], device bfloat* 
 #else
       const float w = 1.0f;
 #endif
+#if defined(AM_X_NOGLU) // a check's timing: the sums stored as they are
+      if (r < live) y[long(r) * N + home.x + TF_COL(e)] = bfloat(acc[i][0][e] + acc[i][1][e] + w);
+#else
       if (r < live) y[long(r) * N + home.x + TF_COL(e)] = am_swiglu(acc[i][0][e], acc[i][1][e], limit, w);
+#endif
     }
   }
 }

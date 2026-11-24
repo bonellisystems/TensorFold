@@ -200,11 +200,20 @@ inline void am_step_fold(thread frag<float> (&acc)[TM][2], thread frag<AM_ACC> (
     am_tile_frag(b1, tile, PAD, tn + 16, 16 * q, home);
     TF_UNROLL
     for (short m = 0; m < TL; m++) {
+#if defined(AM_X_NOX) // a check's timing: x's first 64 columns stand for every step's
+      a[m] = am_frag(rows.x[m][0], rows.x[m][1], 16 * q, home);
+#else
       a[m] = am_frag(rows.x[m][0], rows.x[m][1], k + 16 * q, home);
+#endif
     }
     TF_UNROLL
     for (short m = 0; m < TL; m++) {
+#if defined(AM_X_NOMMA) // a check's timing: no multiply-accumulates (the operands' first elements stand for the sums)
+      chain[m][0] = frag<AM_ACC>(int(a[m][0]) + int(b0[0]) + chain[m][0][0]);
+      chain[m][1] = frag<AM_ACC>(int(a[m][1]) + int(b1[0]) + chain[m][1][0]);
+#else
       mma_16x32<false, true>(chain[m][0], chain[m][1], a[m], b0, b1);
+#endif
     }
   }
   if (ends) {
