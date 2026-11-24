@@ -83,7 +83,19 @@ pub const Model = struct {
         kernels.attend_parts = if (free) 1 else 3;
         if (std.c.getenv("TF_DS_DENSE8")) |v| kernels.int8_dense = !std.mem.eql(u8, std.mem.span(v), "0");
         if (std.c.getenv("TF_DS_ATTEND_PARTS")) |v| kernels.attend_parts = std.math.clamp(std.fmt.parseInt(u8, std.mem.span(v), 10) catch 3, 1, 3);
-        m.kernels = try kernels.load(m.device, &m.config, .{ .bits = @intCast(wq_b.bits), .group = @intCast(wq_b.group) });
+        // the blocks' dense widths: the first layer's wq_b's, and another when a pack holds its projections at two
+        const first: cfg.Width = .{ .bits = @intCast(wq_b.bits), .group = @intCast(wq_b.group) };
+        var block_dense = [2]cfg.Width{ first, first };
+        for (m.weights.layers) |l| {
+            const wo_a = switch (l.attn.wo_a) {
+                .affine => |x| x.one,
+                .bf16 => wq_b,
+            };
+            for ([_]@TypeOf(wq_b){ l.attn.wq_a, l.attn.wq_b, l.attn.wkv, wo_a, l.attn.wo_b, l.moe.shared.w1, l.moe.shared.w2, l.moe.shared.w3 }) |w| {
+                if (w.bits != first.bits or w.group != first.group) block_dense[1] = .{ .bits = @intCast(w.bits), .group = @intCast(w.group) };
+            }
+        }
+        m.kernels = try kernels.load(m.device, &m.config, block_dense);
         errdefer m.kernels.deinit();
         const l0 = &m.weights.layers[0];
         try kernels.checkTwins(&m.kernels, m.device, &.{ l0.attn.wq_a, l0.attn.wq_b, l0.attn.wkv, l0.attn.wo_b, l0.moe.shared.w1, l0.moe.shared.w2, l0.moe.shared.w3, m.weights.head });

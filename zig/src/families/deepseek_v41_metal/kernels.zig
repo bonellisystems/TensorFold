@@ -125,7 +125,7 @@ pub fn checkTwins(self: *Kernels, device: mtl.Device, mats: []const row.Weights)
     }
 }
 
-pub fn load(device: mtl.Device, config: *const cfg.Config, block_dense: cfg.Width) !Kernels {
+pub fn load(device: mtl.Device, config: *const cfg.Config, block_dense: [2]cfg.Width) !Kernels {
     const pool = mtl.objc.Pool.push();
     defer pool.pop();
     const lib = try mtl.Library.fromSource(device, sources.deepseek_v41, mtl.CompileOptions.mlx());
@@ -193,17 +193,18 @@ pub fn load(device: mtl.Device, config: *const cfg.Config, block_dense: cfg.Widt
     errdefer if (out.index_nax) |p| p.deinit();
     if (device.tensorUnits()) {
         errdefer for (out.nax) |set| if (set) |pipes| for (pipes) |p| p.deinit();
-        var widths: [cfg.layers + cfg.stages + 2]cfg.Width = undefined;
+        var widths: [cfg.layers + cfg.stages + 3]cfg.Width = undefined;
         widths[0] = config.dense;
-        widths[1] = block_dense; // the blocks' projections, when their own entries differ from the global width
-        @memcpy(widths[2..][0..cfg.layers], &config.experts);
-        @memcpy(widths[2 + cfg.layers ..], &config.draft_experts);
+        widths[1] = block_dense[0]; // the blocks' projections, when their own entries differ from the global width
+        widths[2] = block_dense[1]; // and a second width among them (a pack with some of them at 4 bits, some at 8)
+        @memcpy(widths[3..][0..cfg.layers], &config.experts);
+        @memcpy(widths[3 + cfg.layers ..], &config.draft_experts);
         for (widths) |w| {
             if (w.group != 64 or out.nax[w.bits] != null) continue;
             out.nax[w.bits] = try naxLoad(device, w.bits, false);
         }
         errdefer for (out.nax_f32) |set| if (set) |pipes| for (pipes) |p| p.deinit();
-        for (widths[0..2]) |w| { // the dense widths (the blocks' projections, the shared experts)
+        for (widths[0..3]) |w| { // the dense widths (the blocks' projections, the shared experts)
             if (w.group != 64 or out.nax_f32[w.bits] != null) continue;
             out.nax_f32[w.bits] = try naxLoadAs(device, .{ .bits = w.bits, .group = 64, .glu = .weighted, .out_f32 = true });
         }
@@ -217,11 +218,11 @@ pub fn load(device: mtl.Device, config: *const cfg.Config, block_dense: cfg.Widt
             if (w.group != 64 or (w.bits != 2 and w.bits != 3) or out.nax_coded[w.bits] != null) continue;
             out.nax_coded[w.bits] = try naxLoadAs(device, .{ .bits = w.bits, .group = 64, .glu = .weighted, .int8 = int8_experts, .int8_cols = int8_cols, .coded = true });
         }
-        for (widths[2..]) |w| if (w.fp4 and out.nax_fp4 == null) {
+        for (widths[3..]) |w| if (w.fp4 and out.nax_fp4 == null) {
             out.nax_fp4 = try naxLoadAs(device, .{ .bits = 4, .group = 32, .glu = .weighted, .int8 = true, .coded = true, .fp4 = true });
             if (fold_cols != 0) out.nax_fp4f = try naxLoadAs(device, .{ .bits = 4, .group = 32, .glu = .weighted, .int8 = true, .coded = true, .fp4 = true, .fold = fold_cols });
         };
-        if (int8_dense) for (widths[0..2]) |w| if (w.bits == 8 and w.group == 64 and out.nax_d8 == null) {
+        if (int8_dense) for (widths[0..3]) |w| if (w.bits == 8 and w.group == 64 and out.nax_d8 == null) {
             out.nax_d8 = try naxLoadAs(device, .{ .bits = 8, .group = 64, .glu = .weighted, .int8 = true, .int8_cols = 64 });
             out.nax_d8_f32 = try naxLoadAs(device, .{ .bits = 8, .group = 64, .glu = .weighted, .int8 = true, .int8_cols = 64, .out_f32 = true });
             out.nax_s8 = try naxLoadAs(device, .{ .bits = 8, .group = 64, .glu = .weighted, .int8 = true, .int8_cols = 64, .sym = true });
