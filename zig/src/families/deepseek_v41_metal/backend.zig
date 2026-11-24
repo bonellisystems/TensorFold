@@ -537,6 +537,82 @@ pub const Metal = struct {
             if (fwd.capture != null and cap.failed) return error.DeepseekLogitsFile;
             std.log.info("deepseek_v41: the logits after each of {d} tokens written", .{len});
         };
+        if (std.c.getenv("TF_DS_DRAFT_IN")) |in_path| if (std.c.getenv("TF_DS_DRAFT_OUT")) |dir| {
+            // what a draft head trains on: a file's texts (u32 n, then n tokens, a text after another), each through
+            // the model from position 0 in calls of TF_DS_LOGITS_ROWS rows (8). To files in the folder, a position
+            // after another: what the head reads of it (the target layers' stream means, bf16 [targets x hidden]:
+            // mh.bf16), the model's own head's input (bf16 [hidden]: normed.bf16) and its greedy next token
+            // (pick.u32). And a call after another (draft.bin): the head's own picks and their probabilities from
+            // the call's last row with that greedy token pending, as a round of the block's five rows and as one
+            // of draft_rows (u32 [5], f32 [5], u32 [draft_rows], f32 [draft_rows]): what a trainer's forward of
+            // the head must give, and how often each level lands as it is (TF_DS_DRAFT_NO_BLOCKS: left out).
+            if (self.drafts == null) return error.DeepseekCheckpointHasNoDraftHead;
+            const src = std.c.fopen(in_path, "rb") orelse return error.DeepseekLogitsFile;
+            defer _ = std.c.fclose(src);
+            var outs: [4]*std.c.FILE = undefined;
+            for (&outs, [_][]const u8{ "mh.bf16", "normed.bf16", "pick.u32", "draft.bin" }) |*f, name| {
+                var buf: [1024]u8 = undefined;
+                const path = try std.fmt.bufPrint(&buf, "{s}/{s}\x00", .{ std.mem.span(dir), name });
+                f.* = std.c.fopen(@ptrCast(path.ptr), "wb") orelse return error.DeepseekLogitsFile;
+            }
+            defer for (outs) |f| {
+                _ = std.c.fclose(f);
+            };
+            const call_rows: usize = if (std.c.getenv("TF_DS_LOGITS_ROWS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 8 else 8;
+            const text_ids = try self.gpa.alloc(u32, 1 << 16);
+            defer self.gpa.free(text_ids);
+            const greedy = try self.gpa.alloc(u32, @max(1, @min(call_rows, self.scratch.rows)));
+            defer self.gpa.free(greedy);
+            const blocks = std.c.getenv("TF_DS_DRAFT_NO_BLOCKS") == null; // set: draft.bin stays empty (a long pass)
+            var n_texts: usize = 0;
+            var n_rows: usize = 0;
+            var wrote = true;
+            const began = now();
+            while (true) {
+                var n: u32 = 0;
+                if (std.c.fread(@ptrCast(&n), 4, 1, src) != 1) break;
+                if (n == 0 or n > text_ids.len or std.c.fread(@ptrCast(text_ids.ptr), 4, n, src) != n) return error.DeepseekLogitsFile;
+                var one = try st.Cache.initWith(self.gpa, self.model.device, n + 64, true);
+                defer one.deinit();
+                var at: usize = 0;
+                while (at < n) {
+                    const w = @min(greedy.len, n - at);
+                    try fwd.run(self.model, &self.scratch, &one, text_ids[at..][0..w], .all, null);
+                    const gpu_ids = self.scratch.argmax.slice(u32, w);
+                    const rows_logits = self.scratch.logits.slice(u16, w * c.vocab);
+                    for (greedy[0..w], 0..) |*p, r| {
+                        if (fwd.gpu_pick and gpu_ids[r] < c.vocab) {
+                            p.* = gpu_ids[r];
+                            continue;
+                        }
+                        var top: f32 = -std.math.inf(f32);
+                        for (rows_logits[r * c.vocab ..][0..c.vocab], 0..) |bits, id| {
+                            const v: f32 = @bitCast(@as(u32, bits) << 16);
+                            if (v > top) {
+                                top = v;
+                                p.* = @intCast(id);
+                            }
+                        }
+                    }
+                    wrote = wrote and std.c.fwrite(self.scratch.mh.contents(), c.draft_targets.len * c.hidden * 2, w, outs[0]) == w;
+                    wrote = wrote and std.c.fwrite(self.scratch.normed.contents(), c.hidden * 2, w, outs[1]) == w;
+                    wrote = wrote and std.c.fwrite(@ptrCast(greedy.ptr), 4, w, outs[2]) == w;
+                    at += w;
+                    if (!blocks) continue;
+                    for ([_]usize{ c.draft_block, c.draft_rows }) |each| {
+                        var block_ids: [c.draft_rows]u32 = @splat(0);
+                        var block_p: [c.draft_rows]f32 = @splat(0);
+                        try fwd.draftMany(self.model, &self.drafts.?, &.{.{ .cache = &one, .token = greedy[w - 1], .at = at - 1, .out = &block_ids, .probs = &block_p }}, each);
+                        wrote = wrote and std.c.fwrite(@ptrCast(&block_ids), 4, each, outs[3]) == each;
+                        wrote = wrote and std.c.fwrite(@ptrCast(&block_p), 4, each, outs[3]) == each;
+                    }
+                }
+                n_texts += 1;
+                n_rows += n;
+            }
+            if (!wrote) return error.DeepseekLogitsFile;
+            std.log.info("deepseek_v41: a draft head's rows of {d} texts, {d} positions, written in {d:.0} s", .{ n_texts, n_rows, (now() - began) / 1000 });
+        };
         if (std.c.getenv("TF_DS_TAIL_CHECK") != null) {
             // a prompt pass with the decoder layers over a tail (runEncoder, runTail) against every layer over every
             // row: the logits and the kept state (the windows' last 128 keys, the sources, the draft rings), byte for byte
