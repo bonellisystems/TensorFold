@@ -508,6 +508,25 @@ pub const Metal = struct {
             defer text.deinit();
             // TF_DS_LOGITS_ROWS: the rows a call (16 or more take the tensor units, as a prompt chunk does)
             const step: usize = if (std.c.getenv("TF_DS_LOGITS_ROWS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 8 else 8;
+            // TF_DS_CAPTURE=dir: the dense projections' inputs too, a file a layer there (fwd.Capture)
+            var cap: fwd.Capture = undefined;
+            var sections: [fwd.sections.len]f64 = @splat(0);
+            if (std.c.getenv("TF_DS_CAPTURE")) |dir| {
+                for (&cap.files, 0..) |*f, i| {
+                    var name: [1024]u8 = undefined;
+                    const path = try std.fmt.bufPrint(&name, "{s}/layer-{d:0>2}.bf16\x00", .{ std.mem.span(dir), i });
+                    f.* = std.c.fopen(@ptrCast(path.ptr), "wb") orelse return error.DeepseekLogitsFile;
+                }
+                cap.layer = 0;
+                cap.failed = false;
+                fwd.capture = &cap;
+                fwd.profile = &sections;
+            }
+            defer if (fwd.capture != null) {
+                for (cap.files) |f| _ = std.c.fclose(f);
+                fwd.capture = null;
+                fwd.profile = null;
+            };
             var at: usize = 0;
             while (at < len) {
                 const w = @min(@max(1, @min(step, self.scratch.rows)), len - at);
@@ -515,6 +534,7 @@ pub const Metal = struct {
                 if (std.c.fwrite(self.scratch.logits.contents(), c.vocab * 2, w, out) != w) return error.DeepseekLogitsFile;
                 at += w;
             }
+            if (fwd.capture != null and cap.failed) return error.DeepseekLogitsFile;
             std.log.info("deepseek_v41: the logits after each of {d} tokens written", .{len});
         };
         if (std.c.getenv("TF_DS_TAIL_CHECK") != null) {

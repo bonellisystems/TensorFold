@@ -12,6 +12,7 @@ const EngramArgs = extern struct { eps: f32 };
 /// One block: the engram lookup (layers 1 and 14), attention and the MoE, each between its boundaries.
 pub fn block(x: Enc, i: usize, l: *const wts.Layer) !void {
     const s = x.s;
+    if (@import("forward.zig").capture) |cap| cap.layer = i;
     if (l.engram) |eg| {
         x.flush();
         x.linear(eg.wkv, s.engram_rows[s.engram_set][c.engramIndex(i).?], 0, s.engram_kv, 0, x.rows);

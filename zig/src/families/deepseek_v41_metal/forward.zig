@@ -78,6 +78,40 @@ pub fn matrix(w: row.Weights) Matrix {
 pub var profile: ?*[sections.len]f64 = null;
 /// Seconds a call spends encoding (to its commit), on the GPU, and in all, summed over calls when set.
 pub var timing: ?*[3]f64 = null;
+/// TF_DS_CAPTURE (with TF_DS_LOGITS): what each block's dense projections read over the file's tokens, a file a
+/// layer, a call's rows of each in turn (bf16): the attention's normed input [hidden], wq_b's [q_rank], wo_a's
+/// [heads * head_dim], wo_b's [o_groups * o_rank], the MoE's normed input [hidden], the shared expert's w2's
+/// [moe_inter], then the rows' routed experts (u32 [topk]). What a quantizer weighs a weight's error by
+/// (gptq_pack.py). The sections run in their own waited command buffers, as a profile's do (`profile` is set too).
+pub const Capture = struct {
+    files: [c.layers]*std.c.FILE,
+    layer: usize = 0,
+    failed: bool = false,
+
+    fn put(cap: *Capture, b: Buffer, bytes: usize) void {
+        if (std.c.fwrite(b.contents(), 1, bytes, cap.files[cap.layer]) != bytes) cap.failed = true;
+    }
+
+    fn take(cap: *Capture, s: *st.Scratch, rows: usize, section: usize) void {
+        switch (section) {
+            1 => {
+                cap.put(s.normed, rows * c.hidden * 2);
+                cap.put(s.qr, rows * c.q_rank * 2);
+            },
+            4 => {
+                cap.put(s.o, rows * c.heads * c.head_dim * 2);
+                cap.put(s.oa, rows * c.o_groups * c.o_rank * 2);
+            },
+            5 => {
+                cap.put(s.normed, rows * c.hidden * 2);
+                cap.put(s.sh_act, rows * c.moe_inter * 2);
+                cap.put(s.route_pick, rows * c.topk * 4);
+            },
+            else => {},
+        }
+    }
+};
+pub var capture: ?*Capture = null;
 /// A check's ablation (DS_SKIP): dispatches of the pipeline of this name are left out, to time what each costs.
 pub var skip: ?[]const u8 = null;
 var skipping = false;
@@ -272,6 +306,7 @@ pub const Enc = struct {
         self.cbp.*.wait();
         if (self.cbp.*.status() != .completed) return error.DeepseekGpuFailed;
         p[section] += self.cbp.*.gpuSeconds();
+        if (capture) |cap| cap.take(self.s, self.rows, section);
         self.cbp.* = self.m.queue.commandBuffer();
         self.ep.* = self.cbp.*.compute(.concurrent);
     }
