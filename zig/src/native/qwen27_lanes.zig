@@ -64,6 +64,14 @@ pub const Metal = struct {
     gathered_taps: ?mtl.Buffer = null, // and their taps, in path order (with a drafter)
     costs: [max_rows]lanes.config.Cost = undefined, // a window's ms by rows, timed by measure()
     timed: usize = 0,
+    shared: [1]lanes.config.Cost = undefined, // a shared round's ms at batch_rows rows (TF_Q27_ROW_MS a row past a window's widest)
+    shared_set: usize = 0,
+    spent: [4]f64 = @splat(0), // TF_Q27_TIMES: seconds in verify, keep, draft, and draft's early absorbs, since the last line
+    spent_rounds: u32 = 0,
+    spent_rows: usize = 0,
+    spent_windows: usize = 0,
+    spent_since: f64 = 0,
+    spent_on: bool = false,
     from_tree: usize = 0, // the last window's drafts that were the held tree's first nodes
     advanced: bool = false, // the round's rows were kept by its verify (one undrafted row a window): no keep to run
     sampled: [max_rows]u32 = undefined, // the last lone window's draws
@@ -81,7 +89,7 @@ pub const Metal = struct {
         errdefer kept.deinit();
         const b = try gpa.create(Metal);
         errdefer gpa.destroy(b);
-        b.* = .{ .gpa = gpa, .runner = runner, .draft = draft, .ops = ops, .picks = picks, .kept = kept, .draft_slots = draftSlots() };
+        b.* = .{ .gpa = gpa, .runner = runner, .draft = draft, .ops = ops, .picks = picks, .kept = kept, .draft_slots = draftSlots(), .spent_on = std.c.getenv("TF_Q27_TIMES") != null, .spent_since = mtl.clock.seconds() };
         errdefer b.freeContexts();
         if (draft) |d| {
             const g = d.model.ring();
@@ -128,7 +136,7 @@ pub const Metal = struct {
         const shared = b.runner.slots > 1;
         // a lone stream drafts DFlash2 trees, as in 1.0.5: copies land less often there (TF_QWEN27_COPIES=1 opts in)
         const lone_copies = if (platform.c.getenv("TF_QWEN27_COPIES")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
-        return .{ .exact_width = if (drafting or shared) max_rows else 1, .mtp = drafting, .speculate = drafting, .speculate_early = false, .drafts = b.nodes, .draft_probabilities = true, .window_costs = b.costs[0..b.timed], .hidden_rows = shared, .streams_exact = true, .batch_rows = if (shared) batch_rows else max_rows, .max_streams = b.runner.slots, .lone_copies = lone_copies, .draft_streams = drafting and b.draft_slots > 1 };
+        return .{ .exact_width = if (drafting or shared) max_rows else 1, .mtp = drafting, .speculate = drafting, .speculate_early = false, .drafts = b.nodes, .draft_probabilities = true, .window_costs = b.costs[0..b.timed], .shared_costs = b.shared[0..b.shared_set], .hidden_rows = shared, .streams_exact = true, .batch_rows = if (shared) batch_rows else max_rows, .max_streams = b.runner.slots, .lone_copies = lone_copies, .draft_streams = drafting and b.draft_slots > 1 };
     }
 
     /// The slot holding `s`.
@@ -165,6 +173,7 @@ pub const Metal = struct {
         if (k) |key| if (lanes.cost_cache.load([max_rows]lanes.config.Cost, b.gpa, io, key)) |kept| {
             b.costs = kept;
             b.timed = max_rows;
+            b.priceShared();
             return;
         };
         if (r.capacity <= max_rows) return error.ContextFull;
@@ -186,8 +195,18 @@ pub const Metal = struct {
         if (lanes.cost_cache.load([max_rows]f64, b.gpa, io, ref)) |reference| if (lanes.cost_rule.drifted(&ms, &reference)) try lanes.cost_rule.again(timer, &ms);
         for (&b.costs, ms, 0..) |*cost, m, i| cost.* = .{ .width = @intCast(i + 1), .ms = m };
         b.timed = max_rows;
+        b.priceShared();
         if (k) |key| lanes.cost_cache.save([max_rows]lanes.config.Cost, b.gpa, io, key, b.costs);
         lanes.cost_cache.save([max_rows]f64, b.gpa, io, ref, ms);
+    }
+
+    /// A shared round's rows past a window's widest at TF_Q27_ROW_MS each, where the table would take the widest's ms a row.
+    fn priceShared(b: *Metal) void {
+        const v = std.c.getenv("TF_Q27_ROW_MS") orelse return;
+        const row_ms = std.fmt.parseFloat(f64, std.mem.span(v)) catch return;
+        b.shared[0] = .{ .width = batch_rows, .ms = b.costs[max_rows - 1].ms + row_ms * @as(f64, batch_rows - max_rows) };
+        b.shared_set = 1;
+        std.log.info("Qwen3.8-27B: a window of {d} rows {d:.1} ms, a shared round of {d} rows priced at {d:.1} ms", .{ max_rows, b.costs[max_rows - 1].ms, batch_rows, b.shared[0].ms });
     }
 
     /// Window entry `i` is `i + 1` rows, timed once; each keeps a row, so a full slot is refilled first.
@@ -460,8 +479,33 @@ pub const Metal = struct {
     }
 
     /// Every stream's window (pending token, then its drafts as a chain or tree) in one forward, every row drawn.
+    /// TF_Q27_TIMES=1: every 50 shared rounds, where their time went.
+    pub fn spend(b: *Metal, part: usize, t0: f64) void {
+        if (!b.spent_on) return;
+        b.spent[part] += mtl.clock.seconds() - t0;
+    }
+
     fn verifyFn(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
         const b = self(ptr);
+        const t_spend = mtl.clock.seconds();
+        defer {
+            b.spend(0, t_spend);
+            if (b.spent_on) {
+                b.spent_rounds += 1;
+                b.spent_rows += b.rows;
+                b.spent_windows += windows.len;
+                if (b.spent_rounds == 50) {
+                    const now = mtl.clock.seconds();
+                    const n: f64 = 50.0 / 1000.0;
+                    std.log.info("Qwen3.8-27B: 50 rounds, {d:.1} streams {d:.1} rows a round: {d:.1} ms a round (verify {d:.1}, keep {d:.1}, draft {d:.1} of it absorbs {d:.1}, outside {d:.1})", .{ @as(f64, @floatFromInt(b.spent_windows)) / 50.0, @as(f64, @floatFromInt(b.spent_rows)) / 50.0, (now - b.spent_since) / n, b.spent[0] / n, b.spent[1] / n, b.spent[2] / n, b.spent[3] / n, (now - b.spent_since - b.spent[0] - b.spent[1] - b.spent[2]) / n });
+                    b.spent = @splat(0);
+                    b.spent_rounds = 0;
+                    b.spent_rows = 0;
+                    b.spent_windows = 0;
+                    b.spent_since = now;
+                }
+            }
+        }
         if (windows.len == 0 or windows.len > b.runner.slots or windows.len != out.len) return error.BadWindows;
         try b.settle();
         const r = b.runner;
@@ -567,6 +611,8 @@ pub const Metal = struct {
 
     fn keepFn(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) anyerror!void {
         const b = self(ptr);
+        const t_spend = mtl.clock.seconds();
+        defer b.spend(1, t_spend);
         if (b.round == null or windows.len != b.count) return error.NothingToKeep;
         for (windows, paths, b.windows[0..b.count]) |w, path, slot| if (path.len == 0 or path[0] != 0 or b.slotOf(w.stream) != slot) return error.NothingToKeep;
         try b.keepPaths(paths);

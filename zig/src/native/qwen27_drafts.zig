@@ -13,6 +13,8 @@ const Proposal = q.dflash.runtime_model.Model.Proposal;
 /// Each drafting slot proposes its next tree, up to eight in one drafter pass; a shared round's kept taps first.
 pub fn draftFn(ptr: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
     const b = Metal.self(ptr);
+    const t_spend = mtl.clock.seconds();
+    defer b.spend(2, t_spend);
     var batch: [8]Proposal = undefined;
     var owners: [8]u32 = undefined;
     var n: usize = 0;
@@ -80,6 +82,8 @@ fn proposeAll(b: *Metal, batch: []const Proposal, owners: []const u32) !void {
 
 /// A slot's kept rows of a shared round's verify, gathered from its taps for its drafter before the keep.
 fn absorbEarly(b: *Metal, slot: u32, path: []const u32) !void {
+    const t_spend = mtl.clock.seconds();
+    defer b.spend(3, t_spend);
     if (b.early[slot] > 0) return error.AbsorbedTwice;
     const r = b.runner;
     const w = std.mem.indexOfScalar(u32, b.windows[0..b.count], slot) orelse return error.UnknownStream;
