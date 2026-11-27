@@ -14,6 +14,7 @@ const Ref = @import("weights.zig").Ref;
 const Fence = @import("../../core/fence.zig").Fence;
 const lanes = @import("lanes");
 const rp = @import("round_prof.zig");
+const wide_round = @import("wide_round.zig");
 
 /// Handles of tokens on the GPU: queued rounds' picks and the host tokens they read, a slot each.
 const ring_len = 64;
@@ -77,6 +78,8 @@ pub const Slots = struct {
     ring_cb: [ring_len]?mtl.CommandBuffer = @splat(null), // the queued round writing each slot (retained) until read
     fence: ?Fence = null, // orders queued rounds on the GPU
     pool: ?pool_mod.Pool = null, // one Mac: the streams share the engine's MLA caches (GLM_POOL=0: a window each)
+    wide: ?wide_round.Bufs = null, // m5: rounds of more than 16 streams, a row each, on the prompt chunk's kernels
+    wide_last: bool = false, // the last window was a wide one: its picks are in `wide.picks`
 
     const Open = struct { cb: mtl.CommandBuffer, enc: mtl.ComputeEncoder, pool: mtl.objc.Pool };
 
@@ -84,8 +87,15 @@ pub const Slots = struct {
     pub fn init(gpa: std.mem.Allocator, e: *Engine, n: u32) !Slots {
         const slots = try gpa.alloc(Slot, @max(n, 1));
         errdefer gpa.free(slots);
+        // m5: with wide rounds every slot's KDA state is carved from one buffer, so one launch steps them all
+        const each = st.kdaHomeBytes(&e.c);
+        const home: ?Ref = if (wideFits(e, slots.len)) e.arena.buffer(each * slots.len) catch null else null;
+        if (home) |h| {
+            st.rehomeKda(&e.s, &e.c, h);
+            @memset(h.addr()[0..each], 0);
+        }
         for (slots, 0..) |*slot, i| slot.* = .{
-            .s = if (i == 0) e.s else try st.initState(&e.arena, &e.c, if (pool_mod.on(e)) 0 else e.s.cap, &e.s),
+            .s = if (i == 0) e.s else try st.initStateAt(&e.arena, &e.c, if (pool_mod.on(e)) 0 else e.s.cap, &e.s, if (home) |h| h.at(each * i) else null),
             .held = try e.arena.buffer(st.max_rows * 4),
             .last = try e.arena.buffer(@as(usize, e.c.hidden) * 2),
         };
@@ -94,7 +104,26 @@ pub const Slots = struct {
         const plane = @as(usize, st.max_rows) * e.c.hidden * 2;
         var sl: Slots = .{ .gpa = gpa, .e = e, .slots = slots, .prof = prof, .log = platform.c.getenv("GLM_WINDOWS") != null, .rows = try e.arena.buffer(plane), .ids = try e.arena.buffer(st.max_rows * 4), .lasts = try e.arena.buffer(plane), .picks = try e.arena.buffer(st.max_rows * 4), .ring = try e.arena.buffer(ring_len * 4) };
         if (pool_mod.on(e)) pool_mod.setUp(&sl);
+        if (wideFits(e, slots.len)) sl.wide = try wide_round.init(&e.arena, &e.c, @intCast(slots.len));
+        if (sl.wide) |*w| if (home) |h| {
+            w.home = h;
+            w.kda_pipe = @import("kernels.zig").kdaStreams(e.k, gpa, e.device) catch |err| blk: {
+                std.log.warn("glm: the wide rounds' KDA launch did not build ({s}): a launch a stream", .{@errorName(err)});
+                break :blk null;
+            };
+        };
+        if (platform.c.getenv("TF_GLM_WIDE_TWICE")) |v| wide_round.twice = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0;
+        if (platform.c.getenv("TF_GLM_WIDE_SKIP")) |v| wide_round.skip = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0;
+        if (sl.wide != null) std.log.info("glm: rounds of 17 to {d} streams run a row each on the prompt chunk's kernels (TF_GLM_WIDE=0: off)", .{slots.len});
         return sl;
+    }
+
+    /// Whether `n` slots get wide rounds: one Mac with prompt chunks, the MTP head or none, a head the tiles take.
+    pub fn wideFits(e: *const Engine, n: usize) bool {
+        if (n <= st.max_rows or n > wide_round.max_rows) return false;
+        if (platform.c.getenv("TF_GLM_WIDE")) |v| if (v[0] == '0') return false;
+        const pr = if (e.pr) |*p| p else return false;
+        return e.ep == null and e.dflash == null and e.vision == null and e.c.tp == 1 and pr.rows >= n and e.c.vocab % 64 == 0;
     }
 
     pub fn deinit(sl: *Slots, gpa: std.mem.Allocator) void {
@@ -337,6 +366,45 @@ pub const Slots = struct {
         sl.windows += 1;
         for (wins) |w| sl.slots[w.slot].seen = sl.windows;
         sl.digest = std.hash.Wyhash.hash(sl.windows, std.mem.sliceAsBytes(Engine.u32s(e.sc.picks, total)));
+    }
+
+    /// A wide round: every window one row (its pending token), all of them through the prompt chunk's kernels.
+    pub fn windowWide(sl: *Slots, wins: []const Win, rules: []const fwd.Rule) !void {
+        const e = sl.e;
+        const b = if (sl.wide) |*w| w else return error.WindowOutOfStep;
+        const pr = &e.pr.?;
+        var segs: [wide_round.max_rows]fwd.Seg = undefined;
+        if (wins.len == 0 or wins.len > b.rows) return error.WindowOutOfStep;
+        const t_in = platform.c.mach_absolute_time();
+        sl.settleAll();
+        try sl.launch();
+        const ids = Engine.u32s(b.ids, b.rows);
+        for (wins, segs[0..wins.len], 0..) |w, *g, wi| {
+            const slot = try sl.slotAt(w.slot);
+            if (w.held != 0 or w.tokens.len != 0 or slot.s.pos + 2 > slot.s.cap) return error.WindowOutOfStep;
+            for (wins[0..wi]) |o| if (o.slot == w.slot) return error.WindowOutOfStep;
+            ids[wi] = w.pending;
+            g.* = .{ .s = &slot.s, .row0 = @intCast(wi), .rows = 1, .pos = slot.s.pos };
+            slot.row0 = @intCast(wi);
+            slot.rows = 1;
+            slot.width = 1;
+            slot.mtp = false; // its head stops following: a stream that ran wide drafts no more
+            slot.held_n = 0;
+        }
+        var x = e.ctx();
+        x.sc = &pr.streams;
+        x.s = segs[0].s;
+        const enc = sl.encoder();
+        wide_round.run(pr, &x, enc, b, segs[0..wins.len], rules);
+        sl.ahead = .{ 0, 0 };
+        try sl.flushBy(true);
+        const ret = platform.c.mach_absolute_time();
+        if (sl.log) std.log.info("glm wide window: streams {d} gpu {d:.2} ms host {d:.2} encode {d:.2} ms", .{ wins.len, (e.gpu[1] - e.gpu[0]) * 1e3, @as(f64, @floatFromInt(t_in -| sl.last_ret)) / 24e3, @as(f64, @floatFromInt(e.committed - t_in)) / 24e3 });
+        sl.last_ret = ret;
+        sl.last_end = e.gpu[1];
+        sl.windows += 1;
+        for (wins) |w| sl.slots[w.slot].seen = sl.windows;
+        sl.digest = std.hash.Wyhash.hash(sl.windows, std.mem.sliceAsBytes(Engine.u32s(b.picks, wins.len)));
     }
 
     /// A handle for host token `t`: its ring slot.

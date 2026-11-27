@@ -22,6 +22,16 @@ pub const one_mac_shared_costs = costTable(8.4 + 4.1, 4.1);
 /// The acceptance estimates' rate, below the core's 0.15: a stream takes about twice the misses in a row to go plain.
 pub const depth_rate = 0.08;
 
+/// m5: with wide rounds, 1 to 16 rows on the row kernels as before; past them a round is a row a stream on the prompt
+/// chunk's kernels (95 ms + 0.74 ms a row on an M5 Ultra). Drafts never take a round of 16 streams or fewer past 16
+/// rows, so those totals are priced out of reach for them (rounds of 17 streams and more draft none: plain_streams).
+const wide_costs = blk: {
+    @setEvalBranchQuota(10000);
+    var c: [@import("wide_round.zig").max_rows]lanes.config.Cost = undefined;
+    for (&c, 0..) |*x, i| x.* = .{ .width = i + 1, .ms = if (i < st.max_rows) 8.4 + 4.1 + 4.1 * @as(f64, @floatFromInt(i)) else 1.0e5 };
+    break :blk c;
+};
+
 fn costTable(comptime one: f64, comptime row: f64) [st.max_rows]lanes.config.Cost {
     var c: [st.max_rows]lanes.config.Cost = undefined;
     for (&c, 0..) |*x, i| x.* = .{ .width = i + 1, .ms = one + row * @as(f64, @floatFromInt(i)) };
@@ -51,7 +61,7 @@ pub const Backend = struct {
     }
 
     pub fn backend(b: *Backend) be.Backend {
-        return .{ .ptr = b, .vtable = &.{ .prefill = prefill, .prefill_step = prefillStep, .first = first, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .probabilities = chances, .tree = heldRows, .release = release, .reports_fill = true } };
+        return .{ .ptr = b, .vtable = &.{ .prefill = prefill, .prefill_step = prefillStep, .first = first, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .draft_capacity = draftCapacity, .probabilities = chances, .tree = heldRows, .release = release, .reports_fill = true } };
     }
 
     /// Windows of up to 16 rows (drafted == plain at every width), the MTP head's chains, every stream in one forward.
@@ -79,10 +89,11 @@ pub const Backend = struct {
             .depth_rate = depth_rate,
             .streams_exact = true,
             .hidden_rows = true,
-            .batch_rows = st.max_rows,
+            .batch_rows = if (b.sl.wide != null) @intCast(b.sl.slots.len) else st.max_rows,
             .max_streams = @intCast(b.sl.slots.len),
-            .shared_costs = if (b.sl.e.ep == null) &one_mac_shared_costs else &.{},
+            .shared_costs = if (b.sl.wide != null) wide_costs[0..b.sl.slots.len] else if (b.sl.e.ep == null) &one_mac_shared_costs else &.{},
             .draft_streams = true,
+            .plain_streams = if (b.sl.wide != null) st.max_rows + 1 else 0, // m5: a wide round is a row a stream
         };
     }
 
@@ -400,13 +411,26 @@ pub const Backend = struct {
             total += w.rows();
             try b.wins.append(b.gpa, .{ .slot = i, .pending = w.pending, .held = w.held, .tokens = w.tokens });
         }
-        if (total > st.max_rows) return error.WindowOutOfStep;
-        const draws = @import("draw_rule.zig").windowDraws(windows, b.sl.e.c.vocab);
-        try mirror.windowWords(&b.words, b.gpa, b.sl.digest, b.wins.items);
-        try mirror.send(b.sl.e, .window, b.words.items);
-        try b.sl.window(b.wins.items, &draws);
+        const wide_round = windows.len > st.max_rows; // m5: more streams than a window's rows, a row each
+        if (!wide_round and total > st.max_rows) return error.WindowOutOfStep;
+        if (wide_round) {
+            if (b.sl.wide == null or total != windows.len) return error.WindowOutOfStep;
+            var rules: [@import("wide_round.zig").max_rows]fwd.Rule = undefined;
+            var sampled = false;
+            for (windows, 0..) |w, r| {
+                const greedy = fwd.Rule.greedy(b.sl.e.c.vocab);
+                rules[r] = if (w.stream.sampling) |p| if (p.temperature > 0) fwd.ruleOf(p, @intCast(w.positions[0]), b.sl.e.c.vocab) else greedy else greedy;
+                sampled = sampled or !rules[r].isGreedy();
+            }
+            try b.sl.windowWide(b.wins.items, if (sampled) rules[0..windows.len] else &.{});
+        } else {
+            const draws = @import("draw_rule.zig").windowDraws(windows, b.sl.e.c.vocab);
+            try mirror.windowWords(&b.words, b.gpa, b.sl.digest, b.wins.items);
+            try mirror.send(b.sl.e, .window, b.words.items);
+            try b.sl.window(b.wins.items, &draws);
+        }
         const t_picks = rp.tick(b.sl.prof);
-        const picks = Engine.u32s(b.sl.e.sc.picks, total);
+        const picks = Engine.u32s(if (wide_round) b.sl.wide.?.picks else b.sl.e.sc.picks, total);
         var row: usize = 0;
         for (windows, out, b.wins.items) |w, o, win| {
             @memcpy(o.sampled, picks[row..][0..w.rows()]);
@@ -442,8 +466,9 @@ pub const Backend = struct {
         if (b.rounds) |r| return dflash.draft(b, r, requests);
         var ones: [st.max_rows]u32 = undefined; // a prompt's first token, the one its head absorbs with
         b.drafts.clearRetainingCapacity();
-        if (requests.len > ones.len) return error.DraftOutOfStep;
-        for (requests, 0..) |r, k| {
+        if (requests.len > ones.len and b.sl.wide == null) return error.DraftOutOfStep;
+        for (requests, 0..) |r, k_all| {
+            const k = k_all % ones.len;
             if (r.early or r.lanes != null or r.ranks) return error.TreeDraftsUnsupported;
             if (r.rows) |path| {
                 if (path.len != r.follow.len) return error.DraftOutOfStep;
@@ -456,13 +481,23 @@ pub const Backend = struct {
                 };
                 break :blk ones[k .. k + 1];
             } else r.follow;
-            try b.drafts.append(b.gpa, .{ .slot = try b.slotOf(r.stream), .prompt = r.rows == null, .follow = follow, .depth = r.depth });
+            const slot_i = try b.slotOf(r.stream);
+            if (b.sl.wide != null and !b.sl.slots[slot_i].mtp) continue; // m5: a stream that ran wide: its head follows no more
+            try b.drafts.append(b.gpa, .{ .slot = slot_i, .prompt = r.rows == null, .follow = follow, .depth = r.depth });
             if (b.sl.log) std.log.info("glm round: slot {d} source mtp gained {d} drafts {d}", .{ b.drafts.items[b.drafts.items.len - 1].slot, r.follow.len, r.depth });
         }
+        if (b.drafts.items.len == 0) return;
         try b.sl.checkDrafts(b.drafts.items); // before rank 1 hears of them: it must never fail where rank 0 did not
         try mirror.draftWords(&b.words, b.gpa, b.drafts.items);
         try mirror.send(b.sl.e, .draft, b.words.items);
         try b.sl.draftAll(b.drafts.items);
+    }
+
+    /// m5: the head drafts a stream may hold: none once it ran in a wide round (its head stopped following).
+    fn draftCapacity(ptr: *anyopaque, s: *Stream) u32 {
+        const b = self(ptr);
+        const i = b.by.get(s) orelse return 0;
+        return if (b.sl.wide != null and !b.sl.slots[i].mtp) 0 else st.max_rows - 1;
     }
 
     fn release(ptr: *anyopaque, s: *Stream) void {

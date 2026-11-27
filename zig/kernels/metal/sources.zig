@@ -206,6 +206,7 @@ pub const idol_dino = @embedFile("prefill/gemm_nax.metal") ++ vision_helpers ++ 
 pub const glm_kda_prompt = @embedFile("glm_kda_prompt.metal");
 /// A decode window's fused KDA step, appended to kda_rows' source too: its arithmetic, rows' independent parts at once.
 pub const glm_kda_window = @embedFile("glm_kda_window.metal");
+pub const glm_kda_streams = @embedFile("glm_kda_streams.metal");
 /// And on two threadgroups a head (their value columns), then each head's norm: kda_rows' values (Ultra-class GPUs).
 pub const glm_kda_parts = @embedFile("glm_kda_parts.metal");
 /// Prompt chunks' expert gathers walked in column groups, appended to core/affine_mm.metal at 4 bits, groups of 64.

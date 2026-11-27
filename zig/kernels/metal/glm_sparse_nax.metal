@@ -256,3 +256,71 @@ inline void sparse_clear(thread frag<float> (&acc)[4][2], thread float (&m)[2], 
   const float4 v = total == 0.0f ? float4(0.0f) : o / total;
   *(device bfloat4*)(out + (long(row) * HEADS + head) * RANK + 4 * t) = bfloat4(v);
 }
+
+// m5, a wide round: glm_sparse_nax where each row is another stream's. Row r reads its keys from key row meta[r].x of
+// `keys` on, has meta[r].y keys written and stands at position meta[r].z; grid (4 head groups, rows).
+[[kernel]] void glm_sparse_nax_streams(const device bfloat* ql [[buffer(0)]], const device bfloat* keys [[buffer(1)]],
+                                       const device int32_t* indices [[buffer(2)]], constant float& scale [[buffer(3)]],
+                                       constant int& width [[buffer(4)]], device bfloat* out [[buffer(5)]],
+                                       const device int4* meta [[buffer(6)]], uint s [[simdgroup_index_in_threadgroup]],
+                                       uint lane [[thread_index_in_simdgroup]], uint3 tg [[threadgroup_position_in_grid]]) {
+  threadgroup float partial[4][32][16];
+  threadgroup int keyrow[BLOCK];
+  const int row = int(tg.y), h0 = int(tg.x) * GROUP, d0 = int(s) * SLICE;
+  const int4 mr = meta[row];
+  const short2 home = frag_home(ushort(lane));
+  frag<bfloat> q[8];
+  sparse_queries(q, ql + (long(row) * HEADS + h0) * RANK + d0, home);
+  frag<float> acc[4][2];
+  float m[2], l[2];
+  sparse_clear(acc, m, l);
+  sparse_pass(acc, m, l, q, keys + long(mr.x) * RANK, indices + long(row) * width, 0, min(width, mr.z + 1), mr.y, scale, partial, keyrow, s, lane, home, d0);
+  device bfloat* obase = out + (long(row) * HEADS + h0) * RANK + d0;
+  TF_UNROLL
+  for (short c = 0; c < 4; c++) {
+    TF_UNROLL
+    for (short j = 0; j < 2; j++) {
+      frag<float> o = acc[c][j];
+      TF_UNROLL
+      for (short e = 0; e < 8; e++) o[e] = l[e >> 2] == 0.0f ? 0.0f : o[e] / l[e >> 2];
+      frag_put(o, obase, RANK, 0, 32 * c + 16 * j, home);
+    }
+  }
+}
+
+// m5, a wide round: glm_sparse_split where each row is another stream's (meta as glm_sparse_nax_streams reads it), so
+// a round of few rows still fills the GPU: a threadgroup a (head group, block of `span` keys, row); shape = (width,
+// span). Blocks past a row's keys leave a zero sum and no max, which glm_sparse_combine passes over.
+[[kernel]] void glm_sparse_split_streams(const device bfloat* ql [[buffer(0)]], const device bfloat* keys [[buffer(1)]],
+                                         const device int32_t* indices [[buffer(2)]], constant float& scale [[buffer(3)]],
+                                         constant int4& shape [[buffer(4)]], device float* po [[buffer(5)]], device float* pm [[buffer(6)]],
+                                         device float* pl [[buffer(7)]], const device int4* meta [[buffer(8)]],
+                                         uint s [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                                         uint3 tg [[threadgroup_position_in_grid]], uint3 grid [[threadgroups_per_grid]]) {
+  threadgroup float partial[4][32][16];
+  threadgroup int keyrow[BLOCK];
+  const int width = shape.x, span = shape.y;
+  const int row = int(tg.z), b = int(tg.y), blocks = int(grid.y), h0 = int(tg.x) * GROUP, d0 = int(s) * SLICE;
+  const int4 mr = meta[row];
+  const short2 home = frag_home(ushort(lane));
+  frag<bfloat> q[8];
+  sparse_queries(q, ql + (long(row) * HEADS + h0) * RANK + d0, home);
+  frag<float> acc[4][2];
+  float m[2], l[2];
+  sparse_clear(acc, m, l);
+  const int lo = b * span;
+  sparse_pass(acc, m, l, q, keys + long(mr.x) * RANK, indices + long(row) * width, lo, min(min(width, mr.z + 1), lo + span), mr.y, scale, partial, keyrow, s, lane, home, d0);
+  const long at = (long(row) * blocks + b) * HEADS + h0;
+  TF_UNROLL
+  for (short c = 0; c < 4; c++) {
+    TF_UNROLL
+    for (short j = 0; j < 2; j++) frag_put(acc[c][j], po + at * RANK + d0, RANK, 0, 32 * c + 16 * j, home);
+  }
+  if (s == 0 && home.x == 0) {
+    TF_UNROLL
+    for (short h = 0; h < 2; h++) {
+      pm[at + home.y + 8 * h] = m[h];
+      pl[at + home.y + 8 * h] = l[h];
+    }
+  }
+}

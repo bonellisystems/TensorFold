@@ -165,12 +165,36 @@ pub fn stateBytes(c: *const cfg.Config, cap: u32, shared: bool) usize {
 
 /// One sequence's caches for `cap` tokens; with `share`, its KDA projections are `share`'s (any stream's window rows).
 pub fn initState(arena: *Arena, c: *const cfg.Config, cap: u32, share: ?*const State) !State {
+    return initStateAt(arena, c, cap, share, null);
+}
+
+/// m5: the bytes one sequence's KDA states and conv windows take in a shared home (initStateAt's `home`).
+pub fn kdaHomeBytes(c: *const cfg.Config) usize {
+    const st_bytes: usize = @as(usize, c.kda_heads) * c.kda_dim * c.kda_dim * 4;
+    const cs_bytes: usize = @as(usize, c.conv - 1) * 3 * c.kdaWidth() * 2;
+    return @as(usize, c.countKind(.kda)) * (2 * st_bytes + 2 * cs_bytes + 5 * 256);
+}
+
+/// m5: the KDA states and conv windows of `s` moved into `home` (kdaHomeBytes of it), their old buffer left unused.
+pub fn rehomeKda(s: *State, c: *const cfg.Config, home: Ref) void {
+    const st_bytes: usize = @as(usize, c.kda_heads) * c.kda_dim * c.kda_dim * 4;
+    const cs_bytes: usize = @as(usize, c.conv - 1) * 3 * c.kdaWidth() * 2;
+    var kc: Carve = .{ .base = home };
+    for (0..c.countKind(.kda)) |i| {
+        s.kda[i].st = .{ kc.take(st_bytes), kc.take(st_bytes) };
+        s.kda[i].cs = .{ kc.take(cs_bytes), kc.take(cs_bytes) };
+    }
+}
+
+/// initState; `home`: the sequence's KDA states and conv windows carved from it (a share of one buffer, with `share`).
+pub fn initStateAt(arena: *Arena, c: *const cfg.Config, cap: u32, share: ?*const State, home: ?Ref) !State {
     var s: State = .{ .cap = cap };
     const n_kda = c.countKind(.kda);
     const st_bytes: usize = @as(usize, c.kda_heads) * c.kda_dim * c.kda_dim * 4;
     const cs_bytes: usize = @as(usize, c.conv - 1) * 3 * c.kdaWidth() * 2;
     const proj_bytes: usize = if (share == null) max_rows * c.kdaProj() * 2 else 0;
-    var kc: Carve = .{ .base = try arena.buffer(n_kda * (2 * st_bytes + 2 * cs_bytes + proj_bytes + 5 * 256)) };
+    std.debug.assert(home == null or share != null);
+    var kc: Carve = .{ .base = home orelse try arena.buffer(n_kda * (2 * st_bytes + 2 * cs_bytes + proj_bytes + 5 * 256)) };
     for (0..n_kda) |i| s.kda[i] = .{
         .st = .{ kc.take(st_bytes), kc.take(st_bytes) },
         .cs = .{ kc.take(cs_bytes), kc.take(cs_bytes) },

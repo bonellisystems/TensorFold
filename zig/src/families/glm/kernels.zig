@@ -111,6 +111,8 @@ pub const Kernels = struct {
     kda_prep_tp: mtl.Pipeline, // TP2: the three passes over one Mac's 32 heads
     kda_scan_tp: mtl.Pipeline,
     kda_post_tp: mtl.Pipeline,
+    sparse_split_streams: mtl.Pipeline, // m5: glm_sparse_split over a wide round's rows, a stream each
+    sparse_streams: mtl.Pipeline, // m5: glm_sparse_nax over a wide round's rows, a stream each
     sparse_nax: mtl.Pipeline, // a prompt chunk's sparse MLA attention on the tensor units (glm_sparse_nax.metal)
     sparse_split: mtl.Pipeline, // decode rows' sparse MLA over key blocks on the tensor units
     sparse_combine: mtl.Pipeline, // and the blocks combined in order
@@ -265,6 +267,16 @@ pub fn generatedFunction(comptime key: []const u8) [:0]const u8 {
     return kernelOf(key).functions[0];
 }
 
+/// m5: glm_kda_streams (a wide round's KDA step, every stream in one launch), built when a server has wide rounds.
+pub fn kdaStreams(k: *const Kernels, gpa: std.mem.Allocator, device: mtl.Device) !mtl.Pipeline {
+    const m3_def = if (k.m3_fast) "#define TF_GLM_M3_FAST 1\n" else "";
+    const src = try std.mem.concat(gpa, u8, &.{ comptime kernelOf("kda_rows").source, m3_def, sources.glm_kda_streams });
+    defer gpa.free(src);
+    const lib = try mtl.Library.fromSource(device, src, mtl.CompileOptions.mlx());
+    defer lib.deinit();
+    return mtl.Pipeline.init(device, lib, "glm_kda_streams", false);
+}
+
 fn kernelOf(comptime key: []const u8) sources.glm.Kernel {
     @setEvalBranchQuota(20000);
     for (sources.glm.all) |k| if (comptime std.mem.eql(u8, k.key, key)) return k;
@@ -370,8 +382,8 @@ fn assemble(gpa: std.mem.Allocator, device: mtl.Device, k: *Kernels, visitor: an
     jobs[generated.len + 9] = .{ .device = device, .source = kda_src, .names = &.{ "glm_kda_prep", "glm_kda_scan", "glm_kda_post", "glm_kda_prep_tp", "glm_kda_scan_tp", "glm_kda_post_tp", "glm_kda_window", "glm_kda_window_tp", "glm_kda_parts", "glm_kda_norm" }, .out = &kda_out };
     const sparse_src = try frags.source(device, gpa, sources.glm_sparse_nax);
     defer gpa.free(sparse_src);
-    var sparse_out: [3]mtl.Pipeline = undefined;
-    jobs[generated.len + 10] = .{ .device = device, .source = sparse_src, .names = &.{ "glm_sparse_nax", "glm_sparse_split", "glm_sparse_combine" }, .out = &sparse_out };
+    var sparse_out: [5]mtl.Pipeline = undefined;
+    jobs[generated.len + 10] = .{ .device = device, .source = sparse_src, .names = &.{ "glm_sparse_nax", "glm_sparse_split", "glm_sparse_combine", "glm_sparse_nax_streams", "glm_sparse_split_streams" }, .out = &sparse_out };
     const absorb_src = try frags.source(device, gpa, sources.glm_absorb_nax);
     defer gpa.free(absorb_src);
     jobs[generated.len + 11] = .{ .device = device, .source = absorb_src, .names = &.{"glm_absorb_nax"}, .out = @as(*[1]mtl.Pipeline, &k.absorb_nax) };
@@ -485,6 +497,8 @@ fn assemble(gpa: std.mem.Allocator, device: mtl.Device, k: *Kernels, visitor: an
     k.sparse_nax = sparse_out[0];
     k.sparse_split = sparse_out[1];
     k.sparse_combine = sparse_out[2];
+    k.sparse_streams = sparse_out[3];
+    k.sparse_split_streams = sparse_out[4];
     k.index_scores_nax = index_out[0];
     k.index_decode = index_out[1];
     k.select_mark = select_out[0];

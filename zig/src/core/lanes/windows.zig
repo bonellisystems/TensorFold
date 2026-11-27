@@ -249,7 +249,7 @@ pub fn who(s: *Stream) depth.Who {
 /// cfg.plain_streams: a shared round this wide drafts none, its copies included (each window its pending row).
 fn plainCopies(e: *const Engine, plans: []Plan) void {
     if (e.cfg.plain_streams == 0 or plans.len < e.cfg.plain_streams) return;
-    for (plans) |*p| if (p.kind == .copy) {
+    for (plans) |*p| if (p.kind == .copy or p.kind == .head) { // m5: held head drafts too (a wide round is a row a stream)
         p.* = .{ .stream = p.stream, .position = p.position, .kind = .none };
     };
 }
