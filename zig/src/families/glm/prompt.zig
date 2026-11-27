@@ -10,6 +10,7 @@ const pk = @import("../nemotron/prefill_kernels.zig");
 const ep_mod = @import("ep.zig");
 const affine_mm = @import("../../core/affine_mm.zig");
 const mm_groups = @import("mm_groups.zig");
+const m5am = @import("../deepseek_v41_metal/m5_affine_mm.zig"); // m5: the older base's tensor-unit products
 const hc = @import("../../core/hc.zig");
 const kernels = @import("kernels.zig");
 const wide = @import("wide.zig");
@@ -23,6 +24,18 @@ const size = fwd.size;
 /// Chunk heights a load picks from (tallest whose buffers fit this Mac's limit); expert parallel keeps one exchange's.
 pub const heights = [_]u32{ 16384, 8192, 6144, 4096, 2048 };
 pub const max_rows = heights[0];
+/// m5, TF_GLM_GROUPS: the column-group products (mm_groups.zig) in use: 1 the deep dense ones, 2 the expert gathers
+/// (3: both, as 1.3.6 has them; 0: core/affine_mm's own, as this branch's older base ran them).
+pub var groups_on: u32 = 3;
+/// m5: the dense 4-bit products on the older base's kernel too (TF_GLM_OLD_MM=1: only the routed experts' gathers).
+pub var old_dense: bool = false;
+/// m5, TF_GLM_PROMPT_TWICE: a chunk's stages run twice (the same outputs again), to time each: 1 the KDA projections,
+/// 2 the KDA blocks, 4 the MLA layers, 8 the dense MLPs, 16 the MoE blocks.
+pub var twice: u32 = 0;
+fn times(bit: u32) usize {
+    return if (twice & bit != 0) 2 else 1;
+}
+
 /// Sparse rows whose block scores one selection pass holds.
 const select_rows = 256;
 
@@ -66,6 +79,7 @@ pub const Prompt = struct {
     m_out: Ref,
     sums: Ref, // fp32 group sums of a matmul's rows (affine_mm's bias operand)
     sparse_nax: bool, // the sparse MLA attention on the tensor units (GLM_SPARSE_NAX=0: the row kernel)
+    old_mm: ?m5am.Pipes = null, // m5: 4-bit/64 products on the older base's kernels (1.7 times 1.3.6's on an M5 Ultra)
     tape: ?*tape.Tape, // a profile's routes and key lists, played back in place of computing them
     rows: u32, // a chunk's rows at most (the buffers' height)
     kda_rows: u32, // the rows a KDA block's planes hold (half a chunk)
@@ -82,6 +96,20 @@ pub fn init(gpa: std.mem.Allocator, arena: *st.Arena, device: mtl.Device, c: *co
     errdefer p.k.deinit();
     p.mm = engine_kernels;
     try buffers(&p, arena, c, decode, cap, rows);
+    p.old_mm = null;
+    // m5: on by default where the GPU has tensor units; TF_GLM_OLD_MM=0 keeps 1.3.6's kernels, =1 the gathers alone
+    const old_mode: u8 = if (platform.c.getenv("TF_GLM_OLD_MM")) |v| v[0] else '2';
+    old_dense = old_mode == '2';
+    if (old_mode != '0' and device.tensorUnits()) {
+        const src = try m5am.source(device, gpa, .{});
+        defer gpa.free(src);
+        const lib = try mtl.Library.fromSource(device, src, mtl.CompileOptions.mlx());
+        defer lib.deinit();
+        var pipes: m5am.Pipes = undefined;
+        for (&pipes, m5am.names) |*pp, name| pp.* = try mtl.Pipeline.init(device, lib, name, false);
+        p.old_mm = pipes;
+        std.log.info("glm: prompt chunks' 4-bit products on the m5-lanes base's tensor-unit kernels (TF_GLM_OLD_MM=0: 1.3.6's)", .{});
+    }
     return p;
 }
 
@@ -112,6 +140,8 @@ fn buffers(p: *Prompt, arena: *st.Arena, c: *const cfg.Config, decode: *const st
     p.tape = null;
     p.kda_rows = @max(rows / 2, 1);
     p.sparse_nax = sparseNax();
+    if (platform.c.getenv("TF_GLM_PROMPT_TWICE")) |v| twice = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0;
+    if (platform.c.getenv("TF_GLM_GROUPS")) |v| groups_on = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 3;
     p.streams = decode.*;
     const big = struct {
         fn of(a: *st.Arena, bytes: usize) !Ref {
@@ -200,7 +230,8 @@ pub fn qmm(p: *const Prompt, e: mtl.ComputeEncoder, x: Ref, q: wts.Affine, y: Re
 
 /// affine_mm's dense product at one batch: deep ones in column groups (mm_groups.zig, the same bits).
 fn denseOf(p: *const Prompt, e: mtl.ComputeEncoder, x: Ref, q: wts.Affine, y: Ref, M: u32, s: affine_mm.Strides) void {
-    if (q.k >= mm_groups.dense_from) return mm_groups.dense(e, p.mm.mm_groups, x, p.sums, q, y, M, s);
+    if (p.old_mm) |om| if (old_dense) return m5am.denseBatch(e, om, x, p.sums, q, y, M, 1, .{ .x_row = s.x_row, .y_row = s.y_row });
+    if (groups_on & 1 != 0 and q.k >= mm_groups.dense_from) return mm_groups.dense(e, p.mm.mm_groups, x, p.sums, q, y, M, s);
     affine_mm.denseBatchBm(e, p.mm.mm_bf16, x, p.sums, q, y, M, 1, s, if (p.mm.m3_fast) 32 else 64);
 }
 
@@ -294,8 +325,21 @@ pub fn moe(p: *const Prompt, x: *const fwd.Ctx, e: mtl.ComputeEncoder, w: *const
         g.encode(e, p.mm.wide.?.gather[0], w.gate, w.up, .{ .x = x_in, .offsets = p.offsets, .order = p.order, .out = p.act }, n, E, c.topk, c.moe_inter, c.swiglu_limit);
         g.encode(e, p.mm.wide.?.gather[1], w.down, null, .{ .x = p.act, .offsets = p.offsets, .order = p.order, .out = p.yp }, n, E, 1, D, 0);
     } else if (s & Class.routed == 0) { // down's rows put back in (row, slot) order for the combine
+        if (path == .mm4 and p.old_mm != null) {
+            const om = p.old_mm.?;
+            m5am.rowSums(e, om, 64, x_in, p.sums, M, w.gate.k);
+            m5am.gatherGlu(e, om, x_in, p.sums, w.gate, w.up, p.offsets, p.order, p.act, n, E, c.topk, c.swiglu_limit);
+            m5am.rowSums(e, om, 64, p.act, p.sums, n, w.down.k);
+            m5am.gatherTo(e, om, p.act, p.sums, w.down, p.offsets, p.yp, p.order, n, E);
+            e.setPipeline(k.moe_combine);
+            bind(e, 0, .{ p.ys, p.yp, p.wts });
+            fwd.shape(e, 3, .{ M, c.topk });
+            bind(e, 4, .{out});
+            e.dispatchThreads(size(M * D, 1, 1), size(256, 1, 1));
+            return;
+        }
         const mm = if (path == .mm4) p.mm.mm_bf16 else p.mm.wide.?.mm2;
-        const groups = path == .mm4 and mm_groups.fits(w.gate, w.down);
+        const groups = groups_on & 2 != 0 and path == .mm4 and mm_groups.fits(w.gate, w.down);
         if (fwd.on(x, "e_gateup")) gateUp(p, mm, groups, x, e, w, x_in, M, n);
         if (fwd.on(x, "e_down") and groups) {
             mm_groups.gatherTo(e, p.mm.mm_groups, p.act, p.sums, w.down, p.offsets, p.yp, p.order, n, E);
@@ -521,17 +565,17 @@ pub fn backbone(p: *const Prompt, x: *fwd.Ctx, e: mtl.ComputeEncoder, ids: Ref, 
         switch (L.attn) {
             .kda => |*a| {
                 if (s & Class.kda == 0) {
-                    if (fwd.on(x, "kda_in")) qmm(p, e, ss.normed, a.in_proj, p.proj, M);
-                    kdaChunk(p, x, e, ki, a, M);
+                    for (0..times(1)) |_| if (fwd.on(x, "kda_in")) qmm(p, e, ss.normed, a.in_proj, p.proj, M);
+                    for (0..times(2)) |_| kdaChunk(p, x, e, ki, a, M);
                     if (c.tp > 1) { // TP2: this Mac's heads' out-projection partial, summed with the peer's
                         qmmF32(p, e, p.y, a.o_proj, p.part, M);
                         x.ep.?.reduce(e, p.part, ss.branch, M);
-                    } else if (fwd.on(x, "kda_out")) qmm(p, e, p.y, a.o_proj, ss.branch, M);
+                    } else for (0..times(1)) |_| if (fwd.on(x, "kda_out")) qmm(p, e, p.y, a.o_proj, ss.branch, M);
                 }
                 ki += 1;
             },
             .mla => |*a| {
-                if (s & Class.mla == 0) mla(p, x, e, mi, a, ss.normed, M, pos);
+                for (0..times(4)) |_| if (s & Class.mla == 0) mla(p, x, e, mi, a, ss.normed, M, pos);
                 mi += 1;
             },
         }
@@ -539,7 +583,7 @@ pub fn backbone(p: *const Prompt, x: *fwd.Ctx, e: mtl.ComputeEncoder, ids: Ref, 
         if (s & Class.hc == 0) fwd.boundary(x, e, M, true, hcs[1], L.post_norm);
         fwd.snap(x, e, ss.normed, plane);
         switch (L.mlp) {
-            .dense => |*d| if (s & Class.dense == 0) {
+            .dense => |*d| for (0..times(8)) |_| if (s & Class.dense == 0) {
                 qmm(p, e, ss.normed, d.gate_up, p.gu, M);
                 swiglu(x, e, p.gu, p.actd, M, c.dense_inter);
                 if (c.tp > 1) { // TP2: this Mac's half, summed with the peer's
@@ -547,7 +591,7 @@ pub fn backbone(p: *const Prompt, x: *fwd.Ctx, e: mtl.ComputeEncoder, ids: Ref, 
                     x.ep.?.reduce(e, p.part, ss.branch, M);
                 } else qmm(p, e, p.actd, d.down, ss.branch, M);
             },
-            .moe => |*m| moe(p, x, e, m, ss.normed, M, if (c.byRows()) x.ep else null),
+            .moe => |*m| for (0..times(16)) |_| moe(p, x, e, m, ss.normed, M, if (c.byRows()) x.ep else null),
         }
         fwd.snap(x, e, ss.branch, plane);
         pending = true;

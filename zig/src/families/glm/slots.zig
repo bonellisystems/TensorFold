@@ -297,6 +297,7 @@ pub const Slots = struct {
         if (slot.mtp and absorb > 0) slot.s.mtp_pos = at + absorb;
         if (last) fwd.head(&x, b.enc, slot.last, e.sc.logits, e.sc.picks, 1);
         try e.finish(b.cb, b.enc);
+        if (sl.log) std.log.info("glm chunk: slot {d} rows {d} at {d} gpu {d:.1} ms", .{ i, n, at, (e.gpu[1] - e.gpu[0]) * 1e3 });
         slot.s.pos = at + n; // the pass stands here: a snapshot of it is this prefix's state
         if (last) {
             sl.gpa.free(slot.prompt_tokens);
