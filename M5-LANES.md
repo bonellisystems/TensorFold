@@ -40,6 +40,51 @@ TF_DS_WIDE=1 tensorfold-native serve ... --parallel 64 PACK      # wide shared r
 `TF_DS_ROUNDS=1` logs each shared round's parts and times; `TF_DS_PROFILE=1` prints a load-time profile of the
 kernels. Most other `TF_DS_*` switches turn one change off, so its worth can be measured again.
 
+## Repeating the 64-stream comparison
+
+Run on 27 Nov 2026, one after another on one machine, each server started fresh. The pack is the public
+`BobClawblaw/DeepSeek-V4.1-Flash-1017-TensorFold-e2e3-p4-h8`; the client is `tools/m5_stream_climb.py` in this
+branch (standard library only; the same requests as the table above).
+
+| build | 16 | 32 | 64 streams, tok/s |
+|---|---|---|---|
+| control, `deepseek-v41-main` at `72a552ed` (serves 4 at a time) | | | 113.1 (4 streams: 111.5) |
+| this branch at `8c255f8e`, exact (the default) | 217.3 | 229.9 | 239.6 |
+| this branch at `8c255f8e`, wide (`TF_DS_WIDE=1`) | 413.4 | 543.7 | 717.0 |
+
+So at 64 streams the exact decode changes are 2.1 times the control, and wide rounds are 3.0 times exact.
+
+The server, the same line for all three (`BIN` is the build's `zig-out/native/bin/tensorfold-native`; the wide run
+sets `TF_DS_WIDE=1` in front of it; `TENSORFOLD_LIBTURBOJPEG` pointed at a libturbojpeg dylib, as upstream needs):
+
+```
+$BIN serve --host 127.0.0.1 --port 8895 --name DeepSeek-V4.1-Flash --context 524288 --max-tokens 32768 \
+  --temperature 0 --parallel 64 --keep-warm 86400 --no-update-check --thinking --thinking-reserve 49152 \
+  --loop-guard --prompt-cache-gib 6 --prompt-cache-over-cap PACK
+```
+
+The client, once the server answers `/health`:
+
+```
+python3 tools/m5_stream_climb.py --levels 16,32,64        # the control: --levels 4,64
+```
+
+Both builds: `zig build native -Doptimize=ReleaseFast -Dcpu=native` (zig 0.17.0).
+
+**`ashhart/TensorFold` `main` could not be put in this table.** Tried the same day at `6345c5bb8`
+(v1.3.6 + 327 commits), built the same way:
+
+- `tensorfold-native serve ... --parallel 64 PACK` with `TF_EXPERIMENTAL=deepseek` stops with "no TensorFold
+  release serves deepseek_v41 checkpoints yet".
+- `tensorfold-dsv41` (`zig build dsv41-metal-serve`), same arguments and `TF_EXPERIMENTAL=deepseek`, stops with
+  "the DeepSeek-V4.1 Metal engine cannot load PACK (MissingField)": its Metal engine lists the format `fp8` (the
+  release checkpoint), not this pack.
+- Its Metal entry caps the slots at 16 (`metal/entry.zig`: `@min(o.lanes, 16)`), so `--parallel 64` would serve 16
+  at a time on any checkpoint.
+- On the release checkpoint (`deepseek-ai/DeepSeek-V4.1-Flash-1017`) it stopped at `MissingTensor`
+  (`layers.1.engram.q_weight`): this machine's copy lacks the two Engram shards (47 and 48, 203 GB), so that run
+  has not been made. It would be a different pack from the rows above.
+
 ## What the commits do, in order of what they bought
 
 **Streams sharing a forward (the 16, 32, then 64 stream caps).** Upstream shares a forward among up
