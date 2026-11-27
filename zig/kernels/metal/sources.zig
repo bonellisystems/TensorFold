@@ -353,3 +353,15 @@ pub const inkling2_runtime = @embedFile("inkling2/runtime.metal");
 
 /// Fused DFlash2 decode kernels: K-norm+RoPE+append, QKV prep, and dynamic-conv2+residual+RMSNorm.
 pub const glm_dflash_opt = @embedFile("glm_dflash_opt.metal");
+
+/// The m5-lanes DeepSeek-V4.1 family (families/deepseek_v41_metal): its kernels, and its own copies of the
+/// row-projection and affine_mm kernels as that branch changed them.
+pub const deepseek_v41 = @embedFile("deepseek/v41.metal") ++ @embedFile("deepseek/v41_index.metal") ++
+    @embedFile("deepseek/v41_attend.metal") ++ @embedFile("deepseek/v41_moe.metal");
+pub const deepseek_v41_attend_nax = @embedFile("deepseek/v41_attend_nax.metal");
+pub const deepseek_v41_index_nax = @embedFile("deepseek/v41_index_nax.metal");
+pub const m5_row_projection = @embedFile("deepseek/m5_row_projection.metal");
+pub const m5_affine_mm = @embedFile("deepseek/m5_affine_mm.metal");
+pub const m5_affine_mm_i8 = @embedFile("deepseek/m5_affine_mm_i8.h");
+pub const m5_simd_qmm = @embedFile("deepseek/m5_simd_qmm.metal");
+pub const m5_simd_qmm_bits = @embedFile("deepseek/m5_simd_qmm_bits.metal");

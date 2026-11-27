@@ -1,0 +1,346 @@
+//! A stream's caches (by position or group: dropping draft rows moves `len`) and a forward's scratch.
+const std = @import("std");
+const mtl = @import("metal");
+const c = @import("config.zig");
+const opts = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
+
+/// Window ring rows a layer: the 128-key window behind the longest call's rows.
+pub const ring = 4096;
+/// Rows a forward takes at most (a prompt chunk).
+pub const max_rows = ring - c.window;
+/// Compressed picks a row: the indexer's top-k.
+pub const picks = c.index_topk;
+/// Rows that take the split attention (decode, windows, drafts), and its 16-key chunks a row.
+pub const split_rows = 16;
+/// Rows whose split attention partials the scratch holds side by side (several streams' windows, encoded together).
+pub const split_cap = 512;
+pub const split_chunks = (c.window + picks + 15) / 16;
+/// Routed slots a threadgroup of the prompt chunk's expert sort takes (v41_moe.metal's SORT_BLOCK).
+pub const sort_block = 256;
+/// Scores a prompt call's indexer holds at once (bf16), in bytes: rows are taken in slices of this many keys' worth.
+pub const score_budget = 768 << 20;
+/// A wide round's projections in depth stretches: the stretches' fp32 sums, two projections' side by side (bytes).
+pub const parts_bytes = 256 << 20;
+
+/// The first decoder layer: the last KV source. Layers from here on hold only their window keys (the compressed keys
+/// they read are this layer's, made from its inputs), so a prompt pass needs them over a tail of its rows alone.
+pub const dec_first = c.kv_sources[c.kv_sources.len - 1];
+comptime {
+    for (c.engram_layers) |l| std.debug.assert(l < dec_first);
+    std.debug.assert(c.candidate_source >= dec_first);
+    std.debug.assert(tailRows(dec_first) <= max_rows);
+}
+
+/// The rows before a prompt pass's end that layer `layer` (a decoder layer) takes for the last row's logits and every
+/// later layer's last 128 window keys to be whole: a row's window reaches 127 rows back in its layer's inputs, so
+/// each layer needs 127 rows more than the one above it, the last layer the window itself.
+pub fn tailRows(layer: usize) usize {
+    return (c.window - 1) * (c.layers - layer) + 1;
+}
+
+/// A prompt pass's inputs to layer `dec_first` by position (rings, as the windows): the four streams (bf16
+/// [ring, 4, 5120]) and the collapse carried into the layer (f32 [ring, 4]). `runTail` takes its rows from here.
+pub const Carry = struct {
+    memory: Storage,
+    x: mtl.Buffer,
+    pre: mtl.Buffer,
+
+    pub fn init(gpa: std.mem.Allocator, device: mtl.Device) !Carry {
+        var out: Carry = .{ .memory = .{ .gpa = gpa, .device = device }, .x = undefined, .pre = undefined };
+        errdefer out.memory.deinit();
+        out.x = try out.memory.alloc(ring * c.hc * c.hidden * 2);
+        out.pre = try out.memory.alloc(ring * c.hc * 4);
+        return out;
+    }
+
+    pub fn deinit(self: *Carry) void {
+        self.memory.deinit();
+    }
+};
+
+pub const Storage = struct {
+    gpa: std.mem.Allocator,
+    device: mtl.Device,
+    buffers: std.ArrayList(mtl.Buffer) = .empty,
+
+    pub fn alloc(self: *Storage, bytes: usize) !mtl.Buffer {
+        const b = try self.device.buffer(@max(bytes, 16), opts);
+        errdefer b.deinit();
+        try self.buffers.append(self.gpa, b);
+        return b;
+    }
+
+    pub fn deinit(self: *Storage) void {
+        for (self.buffers.items) |b| b.deinit();
+        self.buffers.deinit(self.gpa);
+    }
+};
+
+/// A KV source's compressed latents (bf16 [groups, 512], RoPE'd and fp4-rounded) and index keys (bf16 [groups, 128]).
+pub const Source = struct { latents: mtl.Buffer, keys: mtl.Buffer, groups: usize };
+
+pub const Cache = struct {
+    gpa: std.mem.Allocator,
+    memory: Storage,
+    capacity: usize,
+    len: usize = 0,
+    /// Each layer's window keys (bf16 [ring, 512] by position).
+    windows: [c.layers]mtl.Buffer,
+    sources: [c.kv_sources.len]Source,
+    /// The ratio-2 sources' projections (f32 [ring, 512] by position), pooled once a pair completes.
+    proj_kv: [c.kv_sources.len]?mtl.Buffer,
+    proj_score: [c.kv_sources.len]?mtl.Buffer,
+    /// Compressed token ids by position, for the engram hashes.
+    engram_ids: std.ArrayList(i32) = .empty,
+    logits: mtl.Buffer,
+    /// With the DSpark head: each stage's window keys of the target's positions (bf16 [ring, 512] by position).
+    stage_rings: ?[c.stages]mtl.Buffer = null,
+    /// Where the last call started, its rows and its first scratch row (a window's keep takes back to a prefix).
+    last_start: usize = 0,
+    last_rows: usize = 0,
+    last_r0: usize = 0,
+    /// The drafts held for the next window (the head's greedy chain).
+    held: [c.draft_rows]u32 = @splat(0),
+    held_n: usize = 0,
+    /// The head's probability for each held draft (its softmax at the pick), and the last window's.
+    held_p: [c.draft_rows]f32 = @splat(0),
+    /// The held drafts the last pass really drafted (a five-row pass leaves the rest of a longer hold without a chance).
+    drafted: usize = 0,
+    win_p: [c.draft_rows]f32 = @splat(0),
+    win_n: usize = 0,
+
+    pub fn init(gpa: std.mem.Allocator, device: mtl.Device, capacity: usize) !Cache {
+        return initWith(gpa, device, capacity, false);
+    }
+
+    /// `drafts`: the DSpark head's rings.
+    pub fn initWith(gpa: std.mem.Allocator, device: mtl.Device, capacity: usize, drafts: bool) !Cache {
+        var out: Cache = .{ .gpa = gpa, .memory = .{ .gpa = gpa, .device = device }, .capacity = capacity, .windows = undefined, .sources = undefined, .proj_kv = @splat(null), .proj_score = @splat(null), .logits = undefined };
+        errdefer out.memory.deinit();
+        out.logits = try out.memory.alloc(c.vocab * 2);
+        for (&out.windows) |*w| w.* = try out.memory.alloc(ring * c.head_dim * 2);
+        for (&out.sources, c.kv_sources, 0..) |*s, layer, i| {
+            const groups = capacity / c.ratios[layer] + 1;
+            s.* = .{ .latents = try out.memory.alloc(groups * c.head_dim * 2), .keys = try out.memory.alloc(groups * c.index_dim * 2), .groups = groups };
+            if (c.ratios[layer] > 1) {
+                out.proj_kv[i] = try out.memory.alloc(ring * c.head_dim * 4);
+                out.proj_score[i] = try out.memory.alloc(ring * c.head_dim * 4);
+            }
+        }
+        try out.engram_ids.ensureTotalCapacity(gpa, capacity);
+        if (drafts) {
+            var rings: [c.stages]mtl.Buffer = undefined;
+            for (&rings) |*r| r.* = try out.memory.alloc(ring * c.head_dim * 2);
+            out.stage_rings = rings;
+        }
+        return out;
+    }
+
+    pub fn deinit(self: *Cache) void {
+        self.engram_ids.deinit(self.gpa);
+        self.memory.deinit();
+    }
+};
+
+/// A prompt chunk whose engram rows were gathered ahead: its cache and rows, its tokens' hash, the set holding them.
+pub const Prepared = struct { cache: *Cache, base: usize, n: usize, hash: u64, set: u8 };
+
+pub const Scratch = struct {
+    memory: Storage,
+    rows: usize,
+    /// The bytes of `scores`: score_budget, or 0 in the draft head's scratch (it runs no indexer).
+    score_bytes: usize,
+    ids: mtl.Buffer,
+    pos: mtl.Buffer,
+    x: mtl.Buffer, // the streams, bf16 [rows, 4, 5120]
+    x2: mtl.Buffer, // the other streams buffer: a fused expand writes it, then the two swap
+    normed: mtl.Buffer,
+    branch: mtl.Buffer,
+    pre: [2]mtl.Buffer, // f32 [rows, 4]: the carried collapse, and this boundary's
+    post: mtl.Buffer,
+    comb: mtl.Buffer,
+    hc_part: mtl.Buffer, // f32 [rows, 20 slices, 25]: a boundary's partial mix sums
+    qr: mtl.Buffer,
+    q: mtl.Buffer,
+    kv: mtl.Buffer,
+    o: mtl.Buffer,
+    oa: mtl.Buffer,
+    cproj: mtl.Buffer, // f32 [rows, 512]
+    cscore: mtl.Buffer,
+    latent: mtl.Buffer, // bf16 [rows, 512]
+    iq: mtl.Buffer,
+    iw: mtl.Buffer,
+    ik: mtl.Buffer,
+    scores: mtl.Buffer, // bf16, a slice of rows by the keys they score
+    /// Split attention's chunk partials for up to `split_rows` rows: outputs f32 [rows, 64, chunks, 512], (max, sum).
+    attn_po: mtl.Buffer,
+    attn_ml: mtl.Buffer,
+    blocks: mtl.Buffer, // f32: the slice's block maxima, a row's 8-key blocks together
+    keep: mtl.Buffer, // i32 [rows, 2048]: the candidate blocks, in order
+    picks: mtl.Buffer, // i32 [rows, 512]
+    router: mtl.Buffer,
+    route_pick: mtl.Buffer,
+    /// The shared expert's own gate, up and activation rows (bf16 [rows, 2304]) when it runs beside the routed ones.
+    sh_gate: mtl.Buffer,
+    sh_up: mtl.Buffer,
+    sh_act: mtl.Buffer,
+    /// u32 [rows * 8]: slot i's wo_a group (i % 8), the decode path's expert ids for the stacked wo_a.
+    wo_ids: mtl.Buffer,
+    route_weight: mtl.Buffer,
+    route_rank: mtl.Buffer, // a re-routed round: each row's first 16 experts by rank, and their scores
+    route_score: mtl.Buffer,
+    /// u32: a window's routed slots grouped by expert (v41_moe.metal's ds_group_units; core/row_projection's units).
+    units: mtl.Buffer,
+    gate: mtl.Buffer,
+    up: mtl.Buffer,
+    act: mtl.Buffer,
+    experts: mtl.Buffer,
+    shared: mtl.Buffer,
+    /// A chunk's slots sorted by expert: offsets, order, weights, each block's counts, the tensor units' group sums.
+    offs: mtl.Buffer,
+    order: mtl.Buffer,
+    wsort: mtl.Buffer,
+    counts: mtl.Buffer,
+    sums: mtl.Buffer,
+    /// The int8 experts' x (tokens by hidden or slots by moe_inter) and its fp32 scales a 32 columns; empty when off.
+    xq: mtl.Buffer,
+    xa: mtl.Buffer,
+    /// The int8 dense projections' x (two projections' side by side: [2][rows, 8 x 4096] at most) and its fp32
+    /// scales a 64 columns; empty when off (kernels.int8_dense).
+    dq: mtl.Buffer,
+    da: mtl.Buffer,
+    /// bf16 [rows, 24 x 256] a layer, filled on the host: two sets, so a chunk's gather overlaps the chunk before.
+    engram_rows: [2][c.engram_layers.len]mtl.Buffer,
+    /// The set this call's rows read.
+    engram_set: u8,
+    /// A chunk gathered ahead into the other set (forward.runChunk), or null.
+    prepared: ?Prepared,
+    /// Groups this call completes, a buffer a source (host-written as it encodes): positions and cache rows.
+    gpos: [c.kv_sources.len]mtl.Buffer,
+    gidx: [c.kv_sources.len]mtl.Buffer,
+    engram_kv: mtl.Buffer,
+    logits: mtl.Buffer,
+    /// DSpark: target layers' stream means and conditioning rows; a draft call's ids, own-key picks, argmax parts.
+    mh: mtl.Buffer,
+    /// Each row's image flag (i32: an image span's row) and code (forward.Vis).
+    img: mtl.Buffer,
+    img_code: mtl.Buffer,
+    mainx: mtl.Buffer,
+    draft_ids: mtl.Buffer,
+    draft_picks: mtl.Buffer,
+    draft_picks5: mtl.Buffer, // the same for a pass of the block's five rows
+    markov_part: mtl.Buffer,
+    markov_sum: mtl.Buffer,
+    draft_probs: mtl.Buffer,
+    /// Depth stretches' sums (forward.Enc.linear in a wide round), fp32.
+    parts: mtl.Buffer,
+    /// The expert gathers' threadgroup counts (ds_sort_scan writes them: two indirect dispatches' arguments).
+    tile_counts: mtl.Buffer,
+    argmax: mtl.Buffer, // each row's greatest logit's index after a forward with every row's head (~0: the host reads the row)
+
+    pub fn init(gpa: std.mem.Allocator, device: mtl.Device, rows: usize) !Scratch {
+        return initScored(gpa, device, rows, score_budget);
+    }
+
+    /// The draft head's scratch: its stage attention reads fixed picks, so no index scores.
+    pub fn initDraft(gpa: std.mem.Allocator, device: mtl.Device, rows: usize) !Scratch {
+        return initScored(gpa, device, rows, 0);
+    }
+
+    fn initScored(gpa: std.mem.Allocator, device: mtl.Device, rows: usize, score_bytes: usize) !Scratch {
+        var out: Scratch = undefined;
+        out.memory = .{ .gpa = gpa, .device = device };
+        errdefer out.memory.deinit();
+        out.rows = rows;
+        out.score_bytes = score_bytes;
+        const m = &out.memory;
+        const slots = rows * c.topk;
+        out.ids = try m.alloc(rows * 4);
+        out.pos = try m.alloc(rows * 4);
+        out.x = try m.alloc(rows * c.hc * c.hidden * 2);
+        out.x2 = try m.alloc(rows * c.hc * c.hidden * 2);
+        out.normed = try m.alloc(rows * c.hidden * 2);
+        out.branch = try m.alloc(rows * c.hidden * 2);
+        for (&out.pre) |*p| p.* = try m.alloc(rows * c.hc * 4);
+        out.post = try m.alloc(rows * c.hc * 4);
+        out.comb = try m.alloc(rows * c.hc * c.hc * 4);
+        out.hc_part = try m.alloc(rows * (c.hc * c.hidden / 1024) * (c.hc_mix + 1) * 4);
+        out.qr = try m.alloc(rows * c.q_rank * 2);
+        out.q = try m.alloc(rows * c.heads * c.head_dim * 2);
+        out.kv = try m.alloc(rows * c.head_dim * 2);
+        out.o = try m.alloc(rows * c.heads * c.head_dim * 2);
+        out.oa = try m.alloc(rows * c.o_groups * c.o_rank * 2);
+        out.cproj = try m.alloc(rows * c.head_dim * 4);
+        out.cscore = try m.alloc(rows * c.head_dim * 4);
+        out.latent = try m.alloc(rows * c.head_dim * 2);
+        out.iq = try m.alloc(rows * c.index_heads * c.index_dim * 2);
+        out.iw = try m.alloc(rows * c.index_heads * 2);
+        out.ik = try m.alloc(rows * c.index_dim * 2);
+        out.scores = try m.alloc(score_bytes);
+        out.attn_po = try m.alloc(@min(rows, split_cap) * @as(usize, c.heads) * split_chunks * c.head_dim * 4);
+        out.attn_ml = try m.alloc(@min(rows, split_cap) * @as(usize, c.heads) * split_chunks * 8);
+        out.blocks = try m.alloc(if (score_bytes == 0) 0 else score_bytes / 4 + rows * 4); // rows by keys / 8 + 1
+        out.keep = try m.alloc(rows * c.candidate_blocks * 4);
+        out.picks = try m.alloc(rows * picks * 4);
+        out.router = try m.alloc(rows * c.experts * 4);
+        out.route_pick = try m.alloc(slots * 4);
+        out.sh_gate = try m.alloc(rows * c.moe_inter * 2);
+        out.sh_up = try m.alloc(rows * c.moe_inter * 2);
+        out.sh_act = try m.alloc(rows * c.moe_inter * 2);
+        out.wo_ids = try m.alloc(rows * c.o_groups * 4);
+        for (out.wo_ids.slice(u32, rows * c.o_groups), 0..) |*v, i| v.* = @intCast(i % c.o_groups);
+        out.route_weight = try m.alloc(slots * 4);
+        out.route_rank = try m.alloc(rows * 16 * 4);
+        out.route_score = try m.alloc(rows * 16 * 4);
+        out.units = try m.alloc(@import("m5_row_projection.zig").unitsWords(slots) * 4);
+        out.gate = try m.alloc(slots * c.moe_inter * 2);
+        out.up = try m.alloc(slots * c.moe_inter * 2);
+        out.act = try m.alloc(slots * c.moe_inter * 2);
+        out.experts = try m.alloc(slots * c.hidden * 2);
+        out.shared = try m.alloc(rows * c.hidden * 2);
+        out.offs = try m.alloc((c.experts + 1) * 4);
+        out.order = try m.alloc(slots * 4);
+        out.wsort = try m.alloc(slots * 4);
+        out.counts = try m.alloc((slots + sort_block - 1) / sort_block * c.experts * 4);
+        out.sums = try m.alloc(@max(rows * (c.heads * c.head_dim) / 64, slots * c.hidden / 64) * 4);
+        const quantized: usize = if (@import("kernels.zig").int8_experts) @max(rows * c.hidden, slots * c.moe_inter) else 0;
+        out.xq = try m.alloc(quantized);
+        out.xa = try m.alloc(quantized / 32 * 4);
+        const dense_q: usize = if (@import("kernels.zig").int8_dense) 2 * rows * c.o_groups * c.group_in else 0;
+        out.dq = try m.alloc(dense_q);
+        out.da = try m.alloc(dense_q / 64 * 4);
+        for (&out.engram_rows) |*set| for (set) |*b| {
+            b.* = try m.alloc(rows * c.engram_cols * c.engram_dim * 2);
+        };
+        out.engram_set = 0;
+        out.prepared = null;
+        for (&out.gpos, &out.gidx) |*p, *g| {
+            p.* = try m.alloc(rows * 4);
+            g.* = try m.alloc(rows * 4);
+        }
+        out.engram_kv = try m.alloc(rows * (c.hc + 1) * c.hidden * 2);
+        out.logits = try m.alloc(rows * c.vocab * 2);
+        out.mh = try m.alloc(rows * c.draft_targets.len * c.hidden * 2);
+        out.img = try m.alloc(rows * 4);
+        out.img_code = try m.alloc(rows * 4);
+        out.mainx = try m.alloc(rows * c.hidden * 2);
+        // a draft round's streams, five rows each: their ids, own-key picks and argmax parts side by side
+        const dstreams = @max(1, rows / c.draft_rows);
+        out.draft_ids = try m.alloc(dstreams * (c.draft_rows + 1) * 4);
+        out.draft_picks = try m.alloc(@max(rows, c.draft_rows) * c.draft_rows * 4);
+        for (out.draft_picks.slice(i32, @max(rows, c.draft_rows) * c.draft_rows), 0..) |*v, i| v.* = @intCast(i % c.draft_rows);
+        out.draft_picks5 = try m.alloc(@max(rows, c.draft_block) * c.draft_block * 4);
+        for (out.draft_picks5.slice(i32, @max(rows, c.draft_block) * c.draft_block), 0..) |*v, i| v.* = @intCast(i % c.draft_block);
+        out.markov_part = try m.alloc(dstreams * ((c.vocab + 255) / 256) * 8);
+        out.markov_sum = try m.alloc(dstreams * ((c.vocab + 255) / 256) * 4);
+        out.draft_probs = try m.alloc(dstreams * 8 * 4);
+        out.parts = try m.alloc(parts_bytes);
+        out.tile_counts = try m.alloc(64);
+        out.argmax = try m.alloc(rows * 4);
+        return out;
+    }
+
+    pub fn deinit(self: *Scratch) void {
+        self.memory.deinit();
+    }
+};
