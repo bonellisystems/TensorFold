@@ -407,17 +407,23 @@ pub const Backend = struct {
             const i = try b.slotOf(w.stream);
             const at = b.sl.length(i);
             for (w.positions, 0..) |p, r| if (p != at + r + 1) return error.PositionMismatch;
-            if (w.held > b.sl.slots[i].held_n or at + w.rows() + 1 > b.sl.slots[i].s.cap) return error.WindowOutOfStep;
+            if (w.held > b.sl.slots[i].held_n or at + w.rows() + 1 > b.sl.slots[i].s.cap) {
+                std.log.warn("glm verify: slot {d} window held {d} of {d} held, rows {d}, at {d} of cap {d}, mtp {}, {d} windows", .{ i, w.held, b.sl.slots[i].held_n, w.rows(), at, b.sl.slots[i].s.cap, b.sl.slots[i].mtp, windows.len });
+                return error.WindowOutOfStep;
+            }
             total += w.rows();
             try b.wins.append(b.gpa, .{ .slot = i, .pending = w.pending, .held = w.held, .tokens = w.tokens });
         }
         const wide_round = windows.len > st.max_rows; // m5: more streams than a window's rows, a row each
-        if (!wide_round and total > st.max_rows) return error.WindowOutOfStep;
+        if ((!wide_round and total > st.max_rows) or (wide_round and (b.sl.wide == null or total != windows.len))) {
+            std.log.warn("glm verify: {d} windows of {d} rows in all fit neither a window (16 rows) nor a wide round (a row a stream)", .{ windows.len, total });
+            return error.WindowOutOfStep;
+        }
         if (wide_round) {
-            if (b.sl.wide == null or total != windows.len) return error.WindowOutOfStep;
             var rules: [@import("wide_round.zig").max_rows]fwd.Rule = undefined;
             var sampled = false;
             for (windows, 0..) |w, r| {
+                w.stream.drafts = false; // its head follows no more: the lane core asks it for no drafts from here on
                 const greedy = fwd.Rule.greedy(b.sl.e.c.vocab);
                 rules[r] = if (w.stream.sampling) |p| if (p.temperature > 0) fwd.ruleOf(p, @intCast(w.positions[0]), b.sl.e.c.vocab) else greedy else greedy;
                 sampled = sampled or !rules[r].isGreedy();

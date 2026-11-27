@@ -213,7 +213,9 @@ pub fn run(p: *const pm.Prompt, x: *fwd.Ctx, e: mtl.ComputeEncoder, b: *const Bu
         switch (L.attn) {
             .kda => |*a| {
                 for (0..times(256)) |_| pm.qmm(p, e, ss.normed, a.in_proj, p.proj, M);
-                for (0..times(1)) |_| if (kda_one) { // every stream's step in one launch
+                // glm_kda_streams is the generated step's arithmetic at 4 bits: other widths keep a launch a stream
+                const one = kda_one and wide.kdaGate(if (x.k.wide) |*pw| pw else null, a.f_b, a.g_b) == .generated and !wide.tfq3.q8Kda(a.in_proj, a.f_b, a.g_b);
+                for (0..times(1)) |_| if (one) { // every stream's step in one launch
                     const home = b.home.?;
                     e.setPipeline(b.kda_pipe.?);
                     bind(e, 0, .{p.proj});
