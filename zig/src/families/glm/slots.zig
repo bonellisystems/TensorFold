@@ -44,6 +44,7 @@ pub const Slot = struct {
     rows: u32 = 0, // the last window's rows until a keep settles them (0: settled)
     width: u32 = 0, // the last window's rows
     seen: u64 = 0, // the window that last ran this slot's rows
+    wide_rows: bool = false, // m5: its last window's rows ran in a wide round (their projections are the round's)
     region: ?pool_mod.Region = null, // pooled: this stream's share of the MLA pool (pool.zig)
 };
 
@@ -80,6 +81,7 @@ pub const Slots = struct {
     pool: ?pool_mod.Pool = null, // one Mac: the streams share the engine's MLA caches (GLM_POOL=0: a window each)
     wide: ?wide_round.Bufs = null, // m5: rounds of more than 16 streams, a row each, on the prompt chunk's kernels
     wide_last: bool = false, // the last window was a wide one: its picks are in `wide.picks`
+    replays: u32 = 0, // m5: streams whose wide-round drafts missed, noted and not yet replayed
 
     const Open = struct { cb: mtl.CommandBuffer, enc: mtl.ComputeEncoder, pool: mtl.objc.Pool };
 
@@ -104,7 +106,7 @@ pub const Slots = struct {
         const plane = @as(usize, st.max_rows) * e.c.hidden * 2;
         var sl: Slots = .{ .gpa = gpa, .e = e, .slots = slots, .prof = prof, .log = platform.c.getenv("GLM_WINDOWS") != null, .rows = try e.arena.buffer(plane), .ids = try e.arena.buffer(st.max_rows * 4), .lasts = try e.arena.buffer(plane), .picks = try e.arena.buffer(st.max_rows * 4), .ring = try e.arena.buffer(ring_len * 4) };
         if (pool_mod.on(e)) pool_mod.setUp(&sl);
-        if (wideFits(e, slots.len)) sl.wide = try wide_round.init(&e.arena, &e.c, @intCast(slots.len));
+        if (wideFits(e, slots.len)) sl.wide = try wide_round.init(&e.arena, &e.c, @intCast(slots.len), wide_round.rowsFor(slots.len));
         if (sl.wide) |*w| if (home) |h| {
             w.home = h;
             w.kda_pipe = @import("kernels.zig").kdaStreams(e.k, gpa, e.device) catch |err| blk: {
@@ -114,13 +116,21 @@ pub const Slots = struct {
         };
         if (platform.c.getenv("TF_GLM_WIDE_TWICE")) |v| wide_round.twice = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0;
         if (platform.c.getenv("TF_GLM_WIDE_SKIP")) |v| wide_round.skip = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0;
-        if (sl.wide != null) std.log.info("glm: rounds of 17 to {d} streams run a row each on the prompt chunk's kernels (TF_GLM_WIDE=0: off)", .{slots.len});
+        if (sl.wide) |*w| {
+            const off = if (platform.c.getenv("TF_GLM_WIDE_DRAFTS")) |v| v[0] == '0' else false;
+            if (platform.c.getenv("TF_GLM_WIDE_PLAIN")) |v| @import("backend.zig").wide_plain = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0;
+            if (platform.c.getenv("TF_GLM_WIDE_DEPTH")) |v| @import("backend.zig").wide_depth = std.math.clamp(std.fmt.parseInt(u32, std.mem.span(v), 10) catch 7, 1, st.max_rows - 1);
+            if (!off and wide_round.draftsFit(&e.ctx(), w)) try wide_round.initDrafts(w, &e.arena, &e.c);
+            if (w.drafts) {
+                std.log.info("glm: rounds past 16 rows run on the prompt chunk's kernels, up to {d} streams and {d} rows, drafts with them (TF_GLM_WIDE=0: off; TF_GLM_WIDE_DRAFTS=0: a row a stream)", .{ w.streams, w.rows });
+            } else std.log.info("glm: rounds of 17 to {d} streams run a row each on the prompt chunk's kernels (TF_GLM_WIDE=0: off)", .{slots.len});
+        }
         return sl;
     }
 
     /// Whether `n` slots get wide rounds: one Mac with prompt chunks, the MTP head or none, a head the tiles take.
     pub fn wideFits(e: *const Engine, n: usize) bool {
-        if (n <= st.max_rows or n > wide_round.max_rows) return false;
+        if (n <= st.max_rows or n > wide_round.max_streams) return false;
         if (platform.c.getenv("TF_GLM_WIDE")) |v| if (v[0] == '0') return false;
         const pr = if (e.pr) |*p| p else return false;
         return e.ep == null and e.dflash == null and e.vision == null and e.c.tp == 1 and pr.rows >= n and e.c.vocab % 64 == 0;
@@ -343,8 +353,10 @@ pub const Slots = struct {
             slot.row0 = total;
             slot.rows = rows;
             slot.width = rows;
+            slot.wide_rows = false;
             total += rows;
         }
+        sl.wide_last = false;
         x.s = segs[0].s;
         x.segs = segs[0..wins.len];
         fwd.backbone(&x, enc, e.sc.ids, total, segs[0].pos);
@@ -369,43 +381,57 @@ pub const Slots = struct {
         sl.digest = std.hash.Wyhash.hash(sl.windows, std.mem.sliceAsBytes(Engine.u32s(e.sc.picks, total)));
     }
 
-    /// A wide round: every window one row (its pending token), all of them through the prompt chunk's kernels.
+    /// A wide round: every window's rows (its pending token, the head's drafts it holds, host drafts) through the
+    /// prompt chunk's kernels; without wide drafts each is its pending row alone. `rules`: a rule a row, or none.
     pub fn windowWide(sl: *Slots, wins: []const Win, rules: []const fwd.Rule) !void {
         const e = sl.e;
         const b = if (sl.wide) |*w| w else return error.WindowOutOfStep;
         const pr = &e.pr.?;
-        var segs: [wide_round.max_rows]fwd.Seg = undefined;
-        if (wins.len == 0 or wins.len > b.rows) return error.WindowOutOfStep;
+        var segs: [wide_round.max_streams]fwd.Seg = undefined;
+        if (wins.len == 0 or wins.len > b.streams) return error.WindowOutOfStep;
         const t_in = platform.c.mach_absolute_time();
         sl.settleAll();
         try sl.launch();
         const ids = Engine.u32s(b.ids, b.rows);
-        for (wins, segs[0..wins.len], 0..) |w, *g, wi| {
-            const slot = try sl.slotAt(w.slot);
-            if (w.held != 0 or w.tokens.len != 0 or slot.s.pos + 2 > slot.s.cap) return error.WindowOutOfStep;
-            for (wins[0..wi]) |o| if (o.slot == w.slot) return error.WindowOutOfStep;
-            ids[wi] = w.pending;
-            g.* = .{ .s = &slot.s, .row0 = @intCast(wi), .rows = 1, .pos = slot.s.pos };
-            slot.row0 = @intCast(wi);
-            slot.rows = 1;
-            slot.width = 1;
-            slot.mtp = false; // its head stops following: a stream that ran wide drafts no more
-            slot.held_n = 0;
-        }
         var x = e.ctx();
         x.sc = &pr.streams;
-        x.s = segs[0].s;
         const enc = sl.encoder();
+        var total: u32 = 0;
+        for (wins, segs[0..wins.len], 0..) |w, *g, wi| {
+            const slot = try sl.slotAt(w.slot);
+            const rows: u32 = 1 + w.held + @as(u32, @intCast(w.tokens.len));
+            if (w.held > slot.held_n or total + rows > b.rows or slot.s.pos + rows + 1 > slot.s.cap) return error.WindowOutOfStep;
+            if (rows > st.max_rows or (rows > 1 and !b.drafts)) return error.WindowOutOfStep;
+            for (wins[0..wi]) |o| if (o.slot == w.slot) return error.WindowOutOfStep;
+            ids[total] = w.pending;
+            @memcpy(ids[total + 1 + w.held ..][0..w.tokens.len], w.tokens);
+            if (w.held > 0) copyWords(&x, enc, slot.held, b.ids.at(@as(usize, total + 1) * 4), w.held);
+            g.* = .{ .s = &slot.s, .row0 = total, .rows = rows, .pos = slot.s.pos };
+            slot.row0 = total;
+            slot.rows = rows;
+            slot.width = rows;
+            slot.wide_rows = true;
+            if (!b.drafts) { // its head stops following: a stream that ran wide drafts no more
+                slot.mtp = false;
+                slot.held_n = 0;
+            }
+            total += rows;
+        }
+        sl.wide_last = true;
+        x.s = segs[0].s;
         wide_round.run(pr, &x, enc, b, segs[0..wins.len], rules);
         sl.ahead = .{ 0, 0 };
         try sl.flushBy(true);
         const ret = platform.c.mach_absolute_time();
-        if (sl.log) std.log.info("glm wide window: streams {d} gpu {d:.2} ms host {d:.2} encode {d:.2} ms", .{ wins.len, (e.gpu[1] - e.gpu[0]) * 1e3, @as(f64, @floatFromInt(t_in -| sl.last_ret)) / 24e3, @as(f64, @floatFromInt(e.committed - t_in)) / 24e3 });
+        if (sl.log) {
+            const first = if (sl.ahead[1] > 0) sl.ahead[0] else e.gpu[0];
+            std.log.info("glm wide window: streams {d} rows {d} gpu {d:.2} ms gap {d:.2} ms ahead {d:.2} host {d:.2} encode {d:.2} ms", .{ wins.len, total, (e.gpu[1] - e.gpu[0]) * 1e3, (first - sl.last_end) * 1e3, (sl.ahead[1] - sl.ahead[0]) * 1e3, @as(f64, @floatFromInt(t_in -| sl.last_ret)) / 24e3, @as(f64, @floatFromInt(e.committed - t_in)) / 24e3 });
+        }
         sl.last_ret = ret;
         sl.last_end = e.gpu[1];
         sl.windows += 1;
         for (wins) |w| sl.slots[w.slot].seen = sl.windows;
-        sl.digest = std.hash.Wyhash.hash(sl.windows, std.mem.sliceAsBytes(Engine.u32s(b.picks, wins.len)));
+        sl.digest = std.hash.Wyhash.hash(sl.windows, std.mem.sliceAsBytes(Engine.u32s(b.picks, total)));
     }
 
     /// A handle for host token `t`: its ring slot.
@@ -475,6 +501,7 @@ pub const Slots = struct {
         slot.row0 = 0;
         slot.rows = 1;
         slot.width = 1;
+        slot.wide_rows = false;
         if (sl.prof) |p| p.queued += 1;
         sl.windows += 1;
         slot.seen = sl.windows;
@@ -492,7 +519,10 @@ pub const Slots = struct {
     /// A slot's last window settled at its first `kept` rows: rejected rows replayed out of its KDA states, flipped.
     fn settle(sl: *Slots, slot: *Slot, kept: u32) void {
         var x = sl.ctx(slot);
-        if (kept < slot.rows) fwd.keepKdaAt(&x, sl.encoder(), slot.row0, slot.rows, kept);
+        if (kept < slot.rows and slot.wide_rows) { // noted before the flip; `replayNoted` steps them, a launch a layer
+            wide_round.noteReplay(&sl.wide.?, sl.replays, &slot.s, slot.row0, kept, sl.e.c.countKind(.kda));
+            sl.replays += 1;
+        } else if (kept < slot.rows) fwd.keepKdaAt(&x, sl.encoder(), slot.row0, slot.rows, kept);
         fwd.flipKda(&x);
         slot.s.pos += kept;
         slot.rows = 0;
@@ -501,12 +531,26 @@ pub const Slots = struct {
     /// Every window no keep settled kept all its rows.
     fn settleAll(sl: *Slots) void {
         for (sl.slots) |*slot| if (slot.used and slot.rows > 0) sl.settle(slot, slot.rows);
+        sl.replayNoted();
+    }
+
+    /// m5: the wide round's streams whose drafts missed, their kept rows stepped again (once the keeps are in).
+    pub fn replayNoted(sl: *Slots) void {
+        if (sl.replays == 0) return;
+        const n = sl.replays;
+        sl.replays = 0;
+        var x = sl.e.ctx();
+        x.sc = &sl.e.pr.?.streams;
+        wide_round.replay(&sl.e.pr.?, &x, sl.encoder(), &sl.wide.?, n);
     }
 
     /// Drafts every slot can take now: distinct streams with the head, at most 16 rows to absorb, each its own.
     pub fn checkDrafts(sl: *Slots, reqs: []const Draft) !void {
         var total: usize = 0;
-        if (reqs.len == 0 or reqs.len > st.max_rows) return error.DraftOutOfStep;
+        const wd = if (sl.wide) |w| w.drafts else false; // m5: the head on the chunk's kernels takes a wide round's
+        const most_streams: usize = if (wd) sl.wide.?.streams else st.max_rows;
+        const most_rows: usize = if (wd) sl.wide.?.rows else st.max_rows;
+        if (reqs.len == 0 or reqs.len > most_streams) return error.DraftOutOfStep;
         for (reqs, 0..) |r, k| {
             const slot = try sl.slotAt(r.slot);
             const n = r.follow.len;
@@ -515,7 +559,7 @@ pub const Slots = struct {
             for (reqs[0..k]) |o| if (o.slot == r.slot) return error.DraftOutOfStep;
             total += n;
         }
-        if (total > st.max_rows) return error.DraftOutOfStep;
+        if (total > most_rows) return error.DraftOutOfStep;
     }
 
     /// Every stream's head at once: one absorb over all their rows, then a chained step a level for those drafting on.
@@ -523,6 +567,16 @@ pub const Slots = struct {
         const e = sl.e;
         const D: usize = e.c.hidden;
         try sl.checkDrafts(reqs);
+        sl.replayNoted();
+        if (sl.wide) |*b| if (b.drafts) { // m5: after a wide round, or more than the row kernels take
+            var total: usize = 0;
+            var windowed = false;
+            for (reqs) |r| {
+                total += r.follow.len;
+                windowed = windowed or !r.prompt;
+            }
+            if ((windowed and sl.wide_last) or reqs.len > st.max_rows or total > st.max_rows) return sl.draftWide(b, reqs);
+        };
         var order: [st.max_rows]u32 = undefined; // deepest first: each level's streams are a prefix
         for (reqs, 0..) |r, k| {
             var at = k;
@@ -580,6 +634,34 @@ pub const Slots = struct {
             mtp.layer(&x, enc, e.sc.m_x, sl.picks, n, 0); // the level before's outputs, a prefix
             mtp.drafts(&y, enc, e.sc.m_x, n, sl.picks);
             sl.hold(enc, order[0..n], reqs, level);
+        }
+    }
+
+    /// m5: draftAll on the chunk's kernels (wide_round.draft): any number of streams, their rows from the last round.
+    fn draftWide(sl: *Slots, b: *const wide_round.Bufs, reqs: []const Draft) !void {
+        const e = sl.e;
+        const pr = &e.pr.?;
+        const D: usize = e.c.hidden;
+        var order: [wide_round.max_streams]u32 = undefined; // deepest first: each level's streams are a prefix
+        for (reqs, 0..) |r, k| {
+            var at = k;
+            while (at > 0 and reqs[order[at - 1]].depth < r.depth) : (at -= 1) order[at] = order[at - 1];
+            order[at] = @intCast(k);
+        }
+        var items: [wide_round.max_streams]wide_round.Item = undefined;
+        for (order[0..reqs.len], items[0..reqs.len]) |k, *it| {
+            const r = reqs[k];
+            const slot = &sl.slots[r.slot];
+            const rows = if (slot.wide_rows) pr.streams.hidden else e.sc.hidden;
+            it.* = .{ .s = &slot.s, .h = if (r.prompt) slot.last else rows.at(@as(usize, slot.row0) * D * 2), .n = @intCast(r.follow.len), .follow = r.follow, .depth = @min(r.depth, wide_round.levels), .held = slot.held };
+        }
+        var x = e.ctx();
+        x.sc = &pr.streams;
+        wide_round.draft(pr, &x, sl.encoder(), b, items[0..reqs.len]);
+        for (items[0..reqs.len], order[0..reqs.len]) |it, k| {
+            const slot = &sl.slots[reqs[k].slot];
+            slot.s.mtp_pos += it.n;
+            slot.held_n = it.depth;
         }
     }
 

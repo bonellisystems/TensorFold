@@ -1,6 +1,7 @@
-// m5, a wide round: glm_kda_window's step for many streams in one launch, a row each. Row r of the stacked projections
-// is stream r's; its state and conv window come from and go to META[r] = (conv in, state in, state out, conv out),
-// offsets in 256-byte units into HOME, the one buffer every slot's KDA state is carved from. Grid (1, streams, heads).
+// m5, a wide round: glm_kda_window's step for many streams in one launch. Stream r's rows of the stacked projections
+// are META[2r+1] = (first row, rows); its state and conv window come from and go to META[2r] = (conv in, state in,
+// state out, conv out), offsets in 256-byte units into HOME, the one buffer every slot's KDA state is carved from.
+// Grid (1, streams, heads).
 template <int H, int D, int TAPS, int TY, int FB, int GB, int RB>
 [[max_total_threads_per_threadgroup(1024)]]
 [[kernel]] void glm_kda_streams(const device bfloat16_t* P_all [[buffer(0)]], const constant int* P_shape [[buffer(1)]],
@@ -31,10 +32,11 @@ template <int H, int D, int TAPS, int TY, int FB, int GB, int RB>
   const uint PS = (uint)P_shape[1];
   // this threadgroup's stream: its row of the projections and of the outputs, its state and conv window by offset
   const uint sidx = tgpos.y;
-  const uint4 mt = META[sidx];
-  const int R = 1;
-  device const bfloat* P = P_all + (size_t)sidx * PS;
-  device bfloat* Y = Y_all + (size_t)sidx * W;
+  const uint4 mt = META[2u * sidx];
+  const uint4 mr = META[2u * sidx + 1u]; // its first row among the projections and outputs, its rows
+  const int R = int(mr.y);
+  device const bfloat* P = P_all + (size_t)mr.x * PS;
+  device bfloat* Y = Y_all + (size_t)mr.x * W;
   device const bfloat* CS = (device const bfloat*)(HOME + (size_t)mt.x * 256);
   device const float* ST = (device const float*)(HOME + (size_t)mt.y * 256);
   device float* ST_OUT = (device float*)(HOME_W + (size_t)mt.z * 256);
