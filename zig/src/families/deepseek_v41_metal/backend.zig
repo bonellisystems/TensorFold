@@ -212,7 +212,7 @@ pub const Metal = struct {
             .window_costs = self.costs[0..self.costs_n],
             // the head drafts its five in one call: priced a step at a fifth of it
             .mtp_step_ms = self.draft_ms / c.draft_block,
-            .plain_guard = true,
+            .plain_guard = if (std.c.getenv("TF_DS_PLAIN_GUARD")) |v| v[0] != '0' else false,
             .hidden_rows = true,
             .batch_rows = max_streams * window_rows,
             .max_streams = max_streams,
