@@ -77,9 +77,14 @@ pub fn rowSumsAt(e: mtl.ComputeEncoder, p: Pipes, group: u32, x: anytype, sums: 
 
 /// An int8 format's `rowSums`: also x as int8 (`xq`, [rows, k]) and each group's scale (`xa`, fp32 [rows, k / group]).
 pub fn quantRows(e: mtl.ComputeEncoder, p: Pipes, group: u32, x: anytype, sums: anytype, xq: anytype, xa: anytype, rows: u32, k: u32) void {
+    quantRowsAt(e, p, group, x, sums, xq, xa, rows, k, k);
+}
+
+/// `quantRows` over rows `ld` elements apart (k of them each; `xq` is written packed with row pitch `k`).
+pub fn quantRowsAt(e: mtl.ComputeEncoder, p: Pipes, group: u32, x: anytype, sums: anytype, xq: anytype, xa: anytype, rows: u32, k: u32, ld: u32) void {
     bind(e, 7, xq);
     bind(e, 8, xa);
-    rowSumsAt(e, p, group, x, sums, rows, k, k);
+    rowSumsAt(e, p, group, x, sums, rows, k, ld);
 }
 
 /// An int8 format's matmuls read x's group scales (`quantRows`' `xa`) from slot 14: bound before the gathers.

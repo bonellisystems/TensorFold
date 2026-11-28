@@ -146,6 +146,7 @@ test {
 }
 
 pub const lane_projection = @import("core/lane_projection.zig");
+pub const m5_affine_mm = @import("families/deepseek_v41_metal/m5_affine_mm.zig");
 
 pub const recurrent_forks = @import("core/recurrent_forks.zig");
 
