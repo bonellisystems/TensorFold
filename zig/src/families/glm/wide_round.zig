@@ -321,6 +321,8 @@ fn kdaLaunch(x: *const fwd.Ctx, e: mtl.ComputeEncoder, b: *const Bufs, a: *const
 /// The backbone over the round's segments (a stream's rows together, their tokens in `b.ids`), then the LM head and
 /// each row's draw into `b.picks`. `rules`: a rule a row, or empty for greedy rows. One Mac, no tape, no taps.
 pub fn run(p: *const pm.Prompt, x: *fwd.Ctx, e: mtl.ComputeEncoder, b: *const Bufs, segs: []const fwd.Seg, rules: []const fwd.Rule) void {
+    pm.in_wide = true;
+    defer pm.in_wide = false;
     const c = x.c;
     const ss = &p.streams;
     const M = rowsOf(segs);
@@ -400,6 +402,8 @@ pub const Item = struct { s: *st.State, h: Ref, n: u32, follow: []const u32, dep
 /// then a chained draft a level for the streams drafting on. Each stream's `mtp_pos` is its head rows before these;
 /// the caller moves it on. `x.sc` is the chunk's scratch.
 pub fn draft(p: *const pm.Prompt, x: *const fwd.Ctx, e: mtl.ComputeEncoder, b: *const Bufs, items: []const Item) void {
+    pm.in_wide = true;
+    defer pm.in_wide = false;
     const c = x.c;
     const ss = &p.streams;
     const D: usize = c.hidden;

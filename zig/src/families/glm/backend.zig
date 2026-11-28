@@ -100,7 +100,7 @@ pub const Backend = struct {
             .speculate = true,
             .gpu_tokens = b.sl.e.ep == null, // one-token rounds queued ahead, each reading the one before's pick on the GPU
             .speculate_early = false,
-            .plain_guard = true, // a shared round's draft row costs about what a plain row does: draft where it wins
+            .plain_guard = if (@import("sys").c.getenv("TF_GLM_PLAIN_GUARD")) |v| v[0] != '0' else true, // a shared round's draft row costs about what a plain row does: draft where it wins
             .drafts = if (b.sl.wide) |w| (if (w.drafts) wide_depth else 4) else 4,
             .window_costs = if (b.costs) |*c| &c.window else if (b.sl.e.ep == null) &one_mac_window_costs else &.{},
             .mtp_step_ms = if (b.costs) |c| c.head_ms else 1.3,

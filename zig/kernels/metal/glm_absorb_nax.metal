@@ -16,7 +16,11 @@ constant constexpr int PAD = 64 + 8;
                                device bfloat* ql [[buffer(4)]], constant int2& a [[buffer(5)]],
                                uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
                                uint3 tg [[threadgroup_position_in_grid]]) {
+#ifdef TF_GLM_FAST_MLA
+  threadgroup bfloat parts[1][32 * PAD];
+#else
   threadgroup bfloat parts[3][32 * PAD]; // a step's 32 weight rows (k) by 64 outputs (n), three bf16 parts each
+#endif
   const int rows = a.x, q_stride = a.y;
   const int col = int(tg.x) * 64, row = int(tg.y) * 64, h = int(tg.z);
   const int t = int(sg) * 32 + int(lane);
@@ -45,12 +49,14 @@ constant constexpr int PAD = 64 + 8;
         for (short hi = 0; hi < 2; hi++) {
           const float v = s * float(hi == 0 ? (q & 0x0f) : (q >> 4)) + b;
           const bfloat p1 = bfloat(v);
-          const float r1 = v - float(p1);
-          const bfloat p2 = bfloat(r1);
           const int at = wk * PAD + wn + 2 * i + hi;
           parts[0][at] = p1;
+#ifndef TF_GLM_FAST_MLA
+          const float r1 = v - float(p1);
+          const bfloat p2 = bfloat(r1);
           parts[1][at] = p2;
           parts[2][at] = bfloat(r1 - float(p2));
+#endif
         }
       }
     }
@@ -68,7 +74,11 @@ constant constexpr int PAD = 64 + 8;
           }
         }
         TF_UNROLL
+#ifdef TF_GLM_FAST_MLA
+        for (short pp = 0; pp < 1; pp++) {
+#else
         for (short pp = 0; pp < 3; pp++) {
+#endif
           frag<bfloat> b0, b1;
           frag_get(b0, (const threadgroup bfloat*)parts[pp], PAD, kk, tn, home);
           frag_get(b1, (const threadgroup bfloat*)parts[pp], PAD, kk, tn + 16, home);

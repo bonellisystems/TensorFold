@@ -123,6 +123,8 @@ pub const Slots = struct {
             if (!off and wide_round.draftsFit(&e.ctx(), w)) try wide_round.initDrafts(w, &e.arena, &e.c);
             if (w.drafts) {
                 std.log.info("glm: rounds past 16 rows run on the prompt chunk's kernels, up to {d} streams and {d} rows, drafts with them (TF_GLM_WIDE=0: off; TF_GLM_WIDE_DRAFTS=0: a row a stream)", .{ w.streams, w.rows });
+            } else if (slots.len <= st.max_rows) {
+                sl.wide = null;
             } else std.log.info("glm: rounds of 17 to {d} streams run a row each on the prompt chunk's kernels (TF_GLM_WIDE=0: off)", .{slots.len});
         }
         return sl;
@@ -130,10 +132,14 @@ pub const Slots = struct {
 
     /// Whether `n` slots get wide rounds: one Mac with prompt chunks, the MTP head or none, a head the tiles take.
     pub fn wideFits(e: *const Engine, n: usize) bool {
-        if (n <= st.max_rows or n > wide_round.max_streams) return false;
+        if (n < 2 or n > wide_round.max_streams) return false;
         if (platform.c.getenv("TF_GLM_WIDE")) |v| if (v[0] == '0') return false;
+        if (n <= st.max_rows) {
+            if (!e.hasMtp()) return false;
+            if (platform.c.getenv("TF_GLM_WIDE_DRAFTS")) |v| if (v[0] == '0') return false;
+        }
         const pr = if (e.pr) |*p| p else return false;
-        return e.ep == null and e.dflash == null and e.vision == null and e.c.tp == 1 and pr.rows >= n and e.c.vocab % 64 == 0;
+        return e.ep == null and e.dflash == null and e.vision == null and e.c.tp == 1 and pr.rows >= wide_round.rowsFor(n) and e.c.vocab % 64 == 0;
     }
 
     pub fn deinit(sl: *Slots, gpa: std.mem.Allocator) void {

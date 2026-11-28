@@ -385,11 +385,16 @@ fn assemble(gpa: std.mem.Allocator, device: mtl.Device, k: *Kernels, visitor: an
     defer gpa.free(kda_src);
     var kda_out: [10]mtl.Pipeline = undefined;
     jobs[generated.len + 9] = .{ .device = device, .source = kda_src, .names = &.{ "glm_kda_prep", "glm_kda_scan", "glm_kda_post", "glm_kda_prep_tp", "glm_kda_scan_tp", "glm_kda_post_tp", "glm_kda_window", "glm_kda_window_tp", "glm_kda_parts", "glm_kda_norm" }, .out = &kda_out };
-    const sparse_src = try frags.source(device, gpa, sources.glm_sparse_nax);
+    const fast_mla_def = if (std.c.getenv("TF_GLM_FAST_MLA")) |v| if (v[0] != '0') "#define TF_GLM_FAST_MLA 1\n" else "" else "";
+    const sparse_raw = try std.mem.concat(gpa, u8, &.{ fast_mla_def, sources.glm_sparse_nax });
+    defer gpa.free(sparse_raw);
+    const sparse_src = try frags.source(device, gpa, sparse_raw);
     defer gpa.free(sparse_src);
     var sparse_out: [5]mtl.Pipeline = undefined;
     jobs[generated.len + 10] = .{ .device = device, .source = sparse_src, .names = &.{ "glm_sparse_nax", "glm_sparse_split", "glm_sparse_combine", "glm_sparse_nax_streams", "glm_sparse_split_streams" }, .out = &sparse_out };
-    const absorb_src = try frags.source(device, gpa, sources.glm_absorb_nax);
+    const absorb_raw = try std.mem.concat(gpa, u8, &.{ fast_mla_def, sources.glm_absorb_nax });
+    defer gpa.free(absorb_raw);
+    const absorb_src = try frags.source(device, gpa, absorb_raw);
     defer gpa.free(absorb_src);
     jobs[generated.len + 11] = .{ .device = device, .source = absorb_src, .names = &.{"glm_absorb_nax"}, .out = @as(*[1]mtl.Pipeline, &k.absorb_nax) };
     const hc_src = try hc.source(gpa, hc_shape);

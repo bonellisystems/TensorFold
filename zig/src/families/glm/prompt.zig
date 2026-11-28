@@ -29,6 +29,8 @@ pub const max_rows = heights[0];
 pub var groups_on: u32 = 3;
 /// m5: the dense 4-bit products on the older base's kernel too (TF_GLM_OLD_MM=1: only the routed experts' gathers).
 pub var old_dense: bool = false;
+/// m5: true while wide_round.run / wide_round.draft is encoding (lets TF_GLM_INT8=prompt keep bf16 on wide decode rounds).
+pub var in_wide: bool = false;
 /// m5, TF_GLM_PROMPT_TWICE: a chunk's stages run twice (the same outputs again), to time each: 1 the KDA projections,
 /// 2 the KDA blocks, 4 the MLA layers, 8 the dense MLPs, 16 the MoE blocks.
 pub var twice: u32 = 0;
@@ -78,16 +80,34 @@ pub const Prompt = struct {
     m_xn: Ref,
     m_out: Ref,
     sums: Ref, // fp32 group sums of a matmul's rows (affine_mm's bias operand)
+    xq: ?Ref = null, // m5, TF_GLM_INT8: int8-quantized inputs for 132 TMAC/s int8 tensor-unit tiles
+    xa: ?Ref = null, // m5, TF_GLM_INT8: fp32 per-group scales of xq
     sparse_nax: bool, // the sparse MLA attention on the tensor units (GLM_SPARSE_NAX=0: the row kernel)
     old_mm: ?m5am.Pipes = null, // m5: 4-bit/64 products on the older base's kernels (1.7 times 1.3.6's on an M5 Ultra)
+    int8_mm: ?m5am.Pipes = null, // m5, TF_GLM_INT8: 4-bit/64 products on int8 tensor-unit tiles
+    int8_prompt_only: bool = false, // TF_GLM_INT8=prompt: int8 on prompt chunks only, bf16 on wide decode rounds
     tape: ?*tape.Tape, // a profile's routes and key lists, played back in place of computing them
     rows: u32, // a chunk's rows at most (the buffers' height)
     kda_rows: u32, // the rows a KDA block's planes hold (half a chunk)
 
     pub fn deinit(p: *Prompt) void {
+        if (p.old_mm) |om| for (om) |pp| pp.deinit();
+        if (p.int8_mm) |im| for (im) |pp| pp.deinit();
         p.k.deinit();
     }
 };
+
+fn int8Mode() u8 {
+    const v = platform.c.getenv("TF_GLM_INT8") orelse return 0;
+    const s = std.mem.span(v);
+    if (s.len == 0 or s[0] == '0') return 0;
+    if (std.mem.eql(u8, s, "prompt")) return 2;
+    return 1;
+}
+
+fn useInt8(p: *const Prompt) bool {
+    return p.int8_mm != null and (!p.int8_prompt_only or !in_wide);
+}
 
 /// The chunk buffers of `rows`-row chunks for `cap`-token caches (selection passes read cap / 4 block scores a row).
 pub fn init(gpa: std.mem.Allocator, arena: *st.Arena, device: mtl.Device, c: *const cfg.Config, decode: *const st.Scratch, engine_kernels: *const Kernels, cap: u32, rows: u32) !Prompt {
@@ -95,8 +115,12 @@ pub fn init(gpa: std.mem.Allocator, arena: *st.Arena, device: mtl.Device, c: *co
     p.k = try pk.load(gpa, device);
     errdefer p.k.deinit();
     p.mm = engine_kernels;
-    try buffers(&p, arena, c, decode, cap, rows);
     p.old_mm = null;
+    p.int8_mm = null;
+    p.int8_prompt_only = false;
+    p.xq = null;
+    p.xa = null;
+    try buffers(&p, arena, c, decode, cap, rows);
     // m5: on by default where the GPU has tensor units; TF_GLM_OLD_MM=0 keeps 1.3.6's kernels, =1 the gathers alone
     const old_mode: u8 = if (platform.c.getenv("TF_GLM_OLD_MM")) |v| v[0] else '2';
     old_dense = old_mode == '2';
@@ -109,6 +133,18 @@ pub fn init(gpa: std.mem.Allocator, arena: *st.Arena, device: mtl.Device, c: *co
         for (&pipes, m5am.names) |*pp, name| pp.* = try mtl.Pipeline.init(device, lib, name, false);
         p.old_mm = pipes;
         std.log.info("glm: prompt chunks' 4-bit products on the m5-lanes base's tensor-unit kernels (TF_GLM_OLD_MM=0: 1.3.6's)", .{});
+    }
+    const i8m = int8Mode();
+    if (i8m != 0 and device.tensorUnits()) {
+        const src = try m5am.source(device, gpa, .{ .bits = 4, .group = 64, .int8 = true, .int8_cols = 64 });
+        defer gpa.free(src);
+        const lib = try mtl.Library.fromSource(device, src, mtl.CompileOptions.mlx());
+        defer lib.deinit();
+        var pipes: m5am.Pipes = undefined;
+        for (&pipes, m5am.names) |*pp, name| pp.* = try mtl.Pipeline.init(device, lib, name, false);
+        p.int8_mm = pipes;
+        p.int8_prompt_only = i8m == 2;
+        std.log.info("glm: 4-bit products on int8 tensor-unit tiles (TF_GLM_INT8={s})", .{if (i8m == 2) "prompt" else "1"});
     }
     return p;
 }
@@ -164,7 +200,15 @@ fn buffers(p: *Prompt, arena: *st.Arena, c: *const cfg.Config, decode: *const st
     p.offsets = try big.of(arena, c.experts * 4);
     p.order = try big.of(arena, n * 4);
     p.sorted = try big.of(arena, n * 4);
-    p.sums = try big.of(arena, @max(R * 16384, n * D) / 64 * 4); // the widest dense K (MLA's out-projection), or a gather's
+    const q_elems = @max(R * 16384, n * D);
+    p.sums = try big.of(arena, q_elems / 64 * 4); // the widest dense K (MLA's out-projection), or a gather's
+    if (int8Mode() != 0) {
+        p.xq = try big.of(arena, q_elems);
+        p.xa = try big.of(arena, q_elems / 64 * 4);
+    } else {
+        p.xq = null;
+        p.xa = null;
+    }
     // the rest share 3 regions by layer; proj: KDA's, MLA queries + key lists then values, expert planes, dense gate/up
     const pitch = std.mem.alignForward(usize, c.kdaProj(), 64); // the matmul's padded pitch
     const qp = up(R * c.qrProj() * 2);
@@ -224,8 +268,16 @@ fn run(e: mtl.ComputeEncoder, grid: [3]usize, group: [3]usize) void {
 /// y [M, N] = x [M, K] W^T for a 4-bit matrix (64x64 tiles; N rounded up to the weights' padded rows, y's row pitch).
 pub fn qmm(p: *const Prompt, e: mtl.ComputeEncoder, x: Ref, q: wts.Affine, y: Ref, M: u32) void {
     if (!wide.native(q)) return qmmAt(p, e, x, q.k, q, y, M);
+    const pitch = std.mem.alignForward(u32, q.n, 64);
+    if (useInt8(p)) {
+        const im = p.int8_mm.?;
+        m5am.quantRows(e, im, 64, x, p.sums, p.xq.?, p.xa.?, M, q.k);
+        m5am.bindScales(e, p.xa.?);
+        m5am.denseBatch(e, im, p.xq.?, p.sums, q, y, M, 1, .{ .x_row = @intCast(q.k), .y_row = @intCast(pitch) });
+        return;
+    }
     affine_mm.rowSums(e, p.mm.mm_bf16, 64, x, p.sums, M, q.k);
-    denseOf(p, e, x, q, y, M, .{ .x_row = @intCast(q.k), .y_row = @intCast(std.mem.alignForward(u32, q.n, 64)) });
+    denseOf(p, e, x, q, y, M, .{ .x_row = @intCast(q.k), .y_row = @intCast(pitch) });
 }
 
 /// affine_mm's dense product at one batch: deep ones in column groups (mm_groups.zig, the same bits).
@@ -245,6 +297,13 @@ fn qmmAt(p: *const Prompt, e: mtl.ComputeEncoder, x: Ref, ld: u32, q: wts.Affine
         .{ .in = x, .ldx = ld, .out = y, .ldo = pitch, .rows = M },
         p.sums,
     );
+    if (useInt8(p)) {
+        const im = p.int8_mm.?;
+        m5am.quantRowsAt(e, im, 64, x, p.sums, p.xq.?, p.xa.?, M, q.k, ld);
+        m5am.bindScales(e, p.xa.?);
+        m5am.denseBatch(e, im, p.xq.?, p.sums, q, y, M, 1, .{ .x_row = @intCast(q.k), .y_row = @intCast(pitch) });
+        return;
+    }
     affine_mm.rowSumsAt(e, p.mm.mm_bf16, 64, x, p.sums, M, q.k, ld);
     denseOf(p, e, x, q, y, M, .{ .x_row = @intCast(ld), .y_row = @intCast(pitch) });
 }
@@ -325,6 +384,21 @@ pub fn moe(p: *const Prompt, x: *const fwd.Ctx, e: mtl.ComputeEncoder, w: *const
         g.encode(e, p.mm.wide.?.gather[0], w.gate, w.up, .{ .x = x_in, .offsets = p.offsets, .order = p.order, .out = p.act }, n, E, c.topk, c.moe_inter, c.swiglu_limit);
         g.encode(e, p.mm.wide.?.gather[1], w.down, null, .{ .x = p.act, .offsets = p.offsets, .order = p.order, .out = p.yp }, n, E, 1, D, 0);
     } else if (s & Class.routed == 0) { // down's rows put back in (row, slot) order for the combine
+        if (path == .mm4 and useInt8(p)) {
+            const im = p.int8_mm.?;
+            m5am.quantRows(e, im, 64, x_in, p.sums, p.xq.?, p.xa.?, M, w.gate.k);
+            m5am.bindScales(e, p.xa.?);
+            m5am.gatherGlu(e, im, p.xq.?, p.sums, w.gate, w.up, p.offsets, p.order, p.act, n, E, c.topk, c.swiglu_limit);
+            m5am.quantRows(e, im, 64, p.act, p.sums, p.xq.?, p.xa.?, n, w.down.k);
+            m5am.bindScales(e, p.xa.?);
+            m5am.gatherTo(e, im, p.xq.?, p.sums, w.down, p.offsets, p.yp, p.order, n, E);
+            e.setPipeline(k.moe_combine);
+            bind(e, 0, .{ p.ys, p.yp, p.wts });
+            fwd.shape(e, 3, .{ M, c.topk });
+            bind(e, 4, .{out});
+            e.dispatchThreads(size(M * D, 1, 1), size(256, 1, 1));
+            return;
+        }
         if (path == .mm4 and p.old_mm != null) {
             const om = p.old_mm.?;
             m5am.rowSums(e, om, 64, x_in, p.sums, M, w.gate.k);
@@ -456,6 +530,18 @@ pub fn unabsorb(p: *const Prompt, x: *const fwd.Ctx, e: mtl.ComputeEncoder, w: *
     q.s = q.s.at(@as(usize, c.nope) * (K / 64) * 2);
     q.b = q.b.at(@as(usize, c.nope) * (K / 64) * 2);
     q.n = c.v_dim;
+    if (useInt8(p)) {
+        const im = p.int8_mm.?;
+        m5am.quantRows(e, im, 64, p.att, p.sums, p.xq.?, p.xa.?, M * H, K);
+        m5am.bindScales(e, p.xa.?);
+        m5am.denseBatch(e, im, p.xq.?, p.sums, q, p.vals, M, H, .{ .x_row = @intCast(H * K), .y_row = @intCast(H * c.v_dim), .sums_row = @intCast(H), .x_batch = @intCast(K), .y_batch = @intCast(c.v_dim), .sums_batch = 1, .w_batch = @intCast(per) });
+        return;
+    }
+    if (p.old_mm) |om| if (old_dense) {
+        m5am.rowSums(e, om, 64, p.att, p.sums, M * H, K);
+        m5am.denseBatch(e, om, p.att, p.sums, q, p.vals, M, H, .{ .x_row = @intCast(H * K), .y_row = @intCast(H * c.v_dim), .sums_row = @intCast(H), .x_batch = @intCast(K), .y_batch = @intCast(c.v_dim), .sums_batch = 1, .w_batch = @intCast(per) });
+        return;
+    };
     affine_mm.rowSums(e, p.mm.mm_bf16, 64, p.att, p.sums, M * H, K);
     affine_mm.denseBatchBm(e, p.mm.mm_bf16, p.att, p.sums, q, p.vals, M, H, .{ .x_row = @intCast(H * K), .y_row = @intCast(H * c.v_dim), .sums_row = @intCast(H), .x_batch = @intCast(K), .y_batch = @intCast(c.v_dim), .sums_batch = 1, .w_batch = @intCast(per) }, if (p.mm.m3_fast) 32 else 64);
 }

@@ -101,7 +101,11 @@ inline void sparse_pass(thread frag<float> (&acc)[4][2], thread float (&m)[2], t
       factor[h] = fast::exp(m[h] - new_max);
       m[h] = new_max;
     }
+#ifdef TF_GLM_FAST_MLA
+    frag<bfloat> p1[2];
+#else
     frag<bfloat> p1[2], p2[2], p3[2]; // keys 0-15 and 16-31: the probabilities' three bf16 parts
+#endif
     float bsum[2] = {0.0f, 0.0f};
     TF_UNROLL
     for (short i = 0; i < 16; i++) {
@@ -109,11 +113,13 @@ inline void sparse_pass(thread frag<float> (&acc)[4][2], thread float (&m)[2], t
       const float p = (sc[i] > NO_SCORE || isnan(sc[i])) ? fast::exp(sc[i] - m[h]) : 0.0f;
       bsum[h] += p;
       const bfloat a = bfloat(p);
+      p1[kb][e] = a;
+#ifndef TF_GLM_FAST_MLA
       const float r1 = p - float(a);
       const bfloat b = bfloat(r1);
-      p1[kb][e] = a;
       p2[kb][e] = b;
       p3[kb][e] = bfloat(r1 - float(b));
+#endif
     }
     TF_UNROLL
     for (short h = 0; h < 2; h++) l[h] = l[h] * factor[h] + row_sum(bsum[h]);
@@ -153,8 +159,10 @@ inline void sparse_pass(thread frag<float> (&acc)[4][2], thread float (&m)[2], t
           if (keyrow[16 * kb + p_row(e, home)] < 0) v0[e] = v1[e] = bfloat(0);
         }
         mma_16x32<false, false>(acc[c][0], acc[c][1], p1[kb], v0, v1);
+#ifndef TF_GLM_FAST_MLA
         mma_16x32<false, false>(acc[c][0], acc[c][1], p2[kb], v0, v1);
         mma_16x32<false, false>(acc[c][0], acc[c][1], p3[kb], v0, v1);
+#endif
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
