@@ -9,7 +9,8 @@ pub const Ref = struct { buffer: mtl.Buffer, offset: usize = 0 };
 /// A device matrix; `runs` non-empty means fused members of different widths. `gn`: the checkpoint's rows (0 = `n`).
 const SnLinear = if (@hasDecl(@import("core"), "sensenova_loop")) @import("loop.zig").SnLinear else void;
 
-pub const Linear = struct { words: Ref, pairs: Ref, n: u32, k: u32, tile: u32, slices: u32, raw: ?row.Weights = null, bits: u8 = 4, group: u32 = 64, runs: []const Run = &.{}, gn: usize = 0, sn: ?SnLinear = null };
+pub const MmWeights = struct { w: mtl.Buffer, s: mtl.Buffer, b: mtl.Buffer };
+pub const Linear = struct { words: Ref, pairs: Ref, n: u32, k: u32, tile: u32, slices: u32, raw: ?row.Weights = null, bits: u8 = 4, group: u32 = 64, runs: []const Run = &.{}, gn: usize = 0, sn: ?SnLinear = null, mm: ?MmWeights = null };
 /// One product inside a mixed fused matrix, writing output columns [first, first + linear.n).
 pub const Run = struct { linear: Linear, first: u32 };
 /// Staged tensors: `gn` the part's rows when `weight.shape[0]` is a slice, `whole` its tensor's rows as a block.
@@ -122,7 +123,25 @@ pub fn prepare(device: mtl.Device, allocator: std.mem.Allocator, owned: *std.Arr
         };
         base += rows;
     }
-    return .{ .words = .{ .buffer = w }, .pairs = .{ .buffer = sb }, .n = @intCast(n), .k = @intCast(k), .tile = tile, .slices = slices, .gn = gn };
+    var mm: ?MmWeights = null;
+    const want_mm = if (std.c.getenv("TF_Q27_MM")) |v| (v[0] != 0 and v[0] != '0') else false;
+    if (want_mm and n % 64 == 0 and k % 64 == 0) {
+        const opts = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
+        const mw = try own(device, allocator, owned, n * k / 2, opts);
+        const ms = try own(device, allocator, owned, n * groups * 2, opts);
+        const mb = try own(device, allocator, owned, n * groups * 2, opts);
+        var mbase: usize = 0;
+        const row_w = k / 8;
+        for (parts) |p| {
+            const rows = p.weight.shape[0];
+            @memcpy(mw.slice(u32, n * row_w)[mbase * row_w ..][0 .. rows * row_w], p.weight.host(u32)[0 .. rows * row_w]);
+            @memcpy(ms.slice(u16, n * groups)[mbase * groups ..][0 .. rows * groups], p.scales.host(u16)[0 .. rows * groups]);
+            @memcpy(mb.slice(u16, n * groups)[mbase * groups ..][0 .. rows * groups], p.biases.host(u16)[0 .. rows * groups]);
+            mbase += rows;
+        }
+        mm = .{ .w = mw, .s = ms, .b = mb };
+    }
+    return .{ .words = .{ .buffer = w }, .pairs = .{ .buffer = sb }, .n = @intCast(n), .k = @intCast(k), .tile = tile, .slices = slices, .gn = gn, .mm = mm };
 }
 
 test "stacked gate-up keeps the member K split rather than recomputing it from stacked width" {

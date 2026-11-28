@@ -73,6 +73,13 @@ pub const Kernels = struct {
     sn: ?(if (@hasDecl(@import("core"), "sensenova_loop")) @import("core").sensenova_loop.linear_gpu.LinearGpu else void) = null,
     sn_xs128_mode: bool = false,
     sn_xs128: ?(if (@hasDecl(@import("core"), "sensenova_loop")) struct { x: Ref, sums: @import("core").sensenova_loop.linear_gpu.Sums } else void) = null,
+    mm_init: bool = false,
+    mm_mode: u8 = 0, // 0: off, 1: bf16 64x64, 2: i8 64x64 (all >mm_min), 3: i8 64x64 (prompt only)
+    mm_min_rows: u32 = 17,
+    mm_pipes: ?(if (@hasDecl(@import("core"), "m5_affine_mm")) @import("core").m5_affine_mm.Pipes else void) = null,
+    mm_sums: ?mtl.Buffer = null,
+    mm_xq: ?mtl.Buffer = null,
+    mm_xa: ?mtl.Buffer = null,
 
     pub fn setResident(k: *Kernels, hook: ?mtl.ResidencySet.Follow) void {
         var it = k.lanes.valueIterator();
@@ -80,6 +87,10 @@ pub const Kernels = struct {
             if (k.residency) |f| mtl.resident.fields.apply(p, f, false);
             if (hook) |f| mtl.resident.fields.apply(p, f, true);
         }
+        inline for (.{ k.mm_sums, k.mm_xq, k.mm_xa }) |mb| if (mb) |b| {
+            if (k.residency) |f| mtl.resident.fields.one(b, f, false);
+            if (hook) |f| mtl.resident.fields.one(b, f, true);
+        };
         k.residency = hook;
     }
 
@@ -100,6 +111,12 @@ pub const Kernels = struct {
         if (k.fits_words) |b| b.deinit();
         if (k.prep_words) |b| b.deinit();
         if (k.sum_words) |b| b.deinit();
+        if (comptime @hasDecl(@import("core"), "m5_affine_mm")) {
+            if (k.mm_pipes) |pipes| for (pipes) |pp| pp.deinit();
+        }
+        if (k.mm_sums) |b| b.deinit();
+        if (k.mm_xq) |b| b.deinit();
+        if (k.mm_xa) |b| b.deinit();
         var lane_it = k.lanes.valueIterator();
         while (lane_it.next()) |p| p.deinit();
         k.lanes.deinit(k.allocator);
@@ -289,6 +306,79 @@ pub const Kernels = struct {
             e.dispatchGroups(.{ .width = call.groups }, .{ .width = call.threads });
             try span.end();
             return;
+        }
+        if (comptime @hasDecl(@import("core"), "m5_affine_mm")) {
+            if (p.mm) |mm| if (skip == 0 and cut[1] == 0 and p.n % 64 == 0 and p.k % 64 == 0) {
+                if (!k.mm_init) {
+                    k.mm_init = true;
+                    if (std.c.getenv("TF_Q27_MM")) |v| {
+                        const s = std.mem.span(v);
+                        if (std.mem.eql(u8, s, "bf16")) k.mm_mode = 1 else if (std.mem.eql(u8, s, "i8") or std.mem.eql(u8, s, "1")) k.mm_mode = 2 else if (std.mem.eql(u8, s, "pi8")) k.mm_mode = 3;
+                    }
+                    if (std.c.getenv("TF_Q27_MM_ROWS")) |v| k.mm_min_rows = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 17;
+                }
+                const use_mm = (k.mm_mode == 1 or k.mm_mode == 2 or (k.mm_mode == 3 and k.prompt)) and rows >= k.mm_min_rows;
+                if (use_mm and k.device.tensorUnits()) {
+                    const m5am = @import("core").m5_affine_mm;
+                    const is_i8 = k.mm_mode >= 2;
+                    if (k.mm_pipes == null) {
+                        const src = try m5am.source(k.device, k.allocator, .{ .bits = 4, .group = 64, .int8 = is_i8, .int8_cols = 64 });
+                        defer k.allocator.free(src);
+                        const lib = try mtl.Library.fromSource(k.device, src, mtl.CompileOptions.mlx());
+                        defer lib.deinit();
+                        var pipes: m5am.Pipes = undefined;
+                        for (&pipes, m5am.names) |*pp, name| pp.* = try mtl.Pipeline.init(k.device, lib, name, false);
+                        k.mm_pipes = pipes;
+                        std.log.info("qwen27: 64x64 m5_affine_mm enabled (mode={d}, min_rows={d}, int8={})", .{ k.mm_mode, k.mm_min_rows, is_i8 });
+                    }
+                    const need_elems = @as(usize, @import("gpu_frame.zig").max_rows) * @max(@as(usize, p.k), 17408);
+                    const need_sums = need_elems / 64 * 4;
+                    if (k.mm_sums == null or k.mm_sums.?.length() < need_sums) {
+                        if (k.mm_sums) |b| {
+                            if (k.residency) |f| mtl.resident.fields.one(b, f, false);
+                            b.deinit();
+                        }
+                        k.mm_sums = try k.device.buffer(need_sums, mtl.ResourceOptions.private);
+                        if (k.residency) |f| mtl.resident.fields.one(k.mm_sums.?, f, true);
+                    }
+                    if (is_i8 and (k.mm_xq == null or k.mm_xq.?.length() < need_elems)) {
+                        if (k.mm_xq) |b| {
+                            if (k.residency) |f| mtl.resident.fields.one(b, f, false);
+                            b.deinit();
+                        }
+                        if (k.mm_xa) |b| {
+                            if (k.residency) |f| mtl.resident.fields.one(b, f, false);
+                            b.deinit();
+                        }
+                        k.mm_xq = try k.device.buffer(need_elems, mtl.ResourceOptions.private);
+                        k.mm_xa = try k.device.buffer(need_sums, mtl.ResourceOptions.private);
+                        if (k.residency) |f| {
+                            mtl.resident.fields.one(k.mm_xq.?, f, true);
+                            mtl.resident.fields.one(k.mm_xa.?, f, true);
+                        }
+                    }
+                    const pipes = k.mm_pipes.?;
+                    const xr = .{ .buf = x.buffer, .off = x.offset };
+                    const yr = .{ .buf = y.buffer, .off = y.offset };
+                    const sr = .{ .buf = k.mm_sums.?, .off = @as(usize, 0) };
+                    const qr = .{ .w = .{ .buf = mm.w, .off = @as(usize, 0) }, .s = .{ .buf = mm.s, .off = @as(usize, 0) }, .b = .{ .buf = mm.b, .off = @as(usize, 0) }, .n = p.n, .k = p.k };
+                    e.barrier();
+                    if (is_i8) {
+                        const xqr = .{ .buf = k.mm_xq.?, .off = @as(usize, 0) };
+                        const xar = .{ .buf = k.mm_xa.?, .off = @as(usize, 0) };
+                        m5am.quantRows(e, pipes, 64, xr, sr, xqr, xar, rows, p.k);
+                        e.barrier();
+                        m5am.bindScales(e, xar);
+                        m5am.dense(e, pipes, xqr, sr, qr, yr, rows);
+                    } else {
+                        m5am.rowSums(e, pipes, 64, xr, sr, rows, p.k);
+                        e.barrier();
+                        m5am.dense(e, pipes, xr, sr, qr, yr, rows);
+                    }
+                    try span.end();
+                    return;
+                }
+            };
         }
         const reg = (p.bits == 4 or p.bits == 5 or p.bits == 6) and p.group == 64;
         if (!reg and (skip > 0 or cut[1] > 0)) return error.BadCoreProjectionRows;

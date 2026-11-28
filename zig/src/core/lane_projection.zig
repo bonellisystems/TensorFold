@@ -329,6 +329,11 @@ pub const Ref = struct { buf: mtl.Buffer, off: usize = 0 };
 
 pub const Projection = struct {
     pipe: mtl.Pipeline,
+    pipe32: ?mtl.Pipeline = null,
+    pipe64: ?mtl.Pipeline = null,
+    pipe64m2: ?mtl.Pipeline = null,
+    pipe64m4: ?mtl.Pipeline = null,
+    pipe128m2: ?mtl.Pipeline = null,
     external_sums: bool = false,
     n: usize,
     k: usize,
@@ -348,6 +353,7 @@ pub const Projection = struct {
     inline_sums: bool = false,
     /// Capacity is the reg or opted-in row count on tensor units, otherwise 16.
     max_rows: u32 = reg_rows,
+    wide_mode: u16 = 644,
 
     pub fn init(a: std.mem.Allocator, device: mtl.Device, l: Layout) !Projection {
         try l.validate();
@@ -365,6 +371,26 @@ pub const Projection = struct {
         const p = try mtl.Pipeline.init(device, lib, if (l.reg) "tf_lane_reg" else if (l.cooperative) "tf_lane_pair" else "tf_lane", false);
         errdefer p.deinit();
         if (p.simdWidth() != 32 or p.maxThreads() < l.sk * (if (l.cooperative) @as(usize, 64) else 32)) return error.UnsupportedPipelineShape;
+        var pipe32: ?mtl.Pipeline = null;
+        var pipe64: ?mtl.Pipeline = null;
+        var pipe64m2: ?mtl.Pipeline = null;
+        var pipe64m4: ?mtl.Pipeline = null;
+        var pipe128m2: ?mtl.Pipeline = null;
+        errdefer {
+            if (pipe32) |pp| pp.deinit();
+            if (pipe64) |pp| pp.deinit();
+            if (pipe64m2) |pp| pp.deinit();
+            if (pipe64m4) |pp| pp.deinit();
+            if (pipe128m2) |pp| pp.deinit();
+        }
+        const wide_mode: u16 = if (std.c.getenv("TF_LANE_REG_BM")) |v| (std.fmt.parseInt(u16, std.mem.span(v), 10) catch 644) else 644;
+        if (l.reg and !l.inline_sums and wide_mode > 16) {
+            if (wide_mode == 32 or wide_mode == 64 or wide_mode == 642 or wide_mode == 128) pipe32 = mtl.Pipeline.init(device, lib, "tf_lane_reg_32", false) catch null;
+            if (wide_mode == 64 or wide_mode == 128) pipe64 = mtl.Pipeline.init(device, lib, "tf_lane_reg_64", false) catch null;
+            if (l.sk <= 8 and wide_mode == 642) pipe64m2 = mtl.Pipeline.init(device, lib, "tf_lane_reg_64m2", false) catch null;
+            if (l.sk <= 4 and wide_mode == 644) pipe64m4 = mtl.Pipeline.init(device, lib, "tf_lane_reg_64m4", false) catch null;
+            if (l.sk <= 4 and wide_mode == 128) pipe128m2 = mtl.Pipeline.init(device, lib, "tf_lane_reg_128m2", false) catch null;
+        }
         var sums_pipe: ?mtl.Pipeline = null;
         var sums_buffer: ?mtl.Buffer = null;
         if (l.precompute_sums) {
@@ -372,11 +398,16 @@ pub const Projection = struct {
             errdefer sums_pipe.?.deinit();
             sums_buffer = try device.buffer(capacity * (l.k / l.format.group) * 4, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
         }
-        return .{ .pipe = p, .external_sums = l.precompute_sums and l.format.bits == 8 and l.format.group == 64 and !l.cooperative, .n = l.n, .k = l.k, .group_count = l.k / l.format.group, .weight_bytes = l.weightWords() * 4, .metadata_bytes = l.metadataElements() * 2, .output_bytes = if (l.output == .f32) 4 else 2, .y_stride = l.y_stride orelse l.n, .tile_count = l.tiles(), .sk = l.sk, .sums_pipe = sums_pipe, .sums_buffer = sums_buffer, .threads_per_slice = if (l.cooperative) 64 else 32, .reg = l.reg, .cooperative = l.cooperative, .inline_sums = l.reg and l.inline_sums, .max_rows = @intCast(capacity) };
+        return .{ .pipe = p, .pipe32 = pipe32, .pipe64 = pipe64, .pipe64m2 = pipe64m2, .pipe64m4 = pipe64m4, .pipe128m2 = pipe128m2, .external_sums = l.precompute_sums and l.format.bits == 8 and l.format.group == 64 and !l.cooperative, .n = l.n, .k = l.k, .group_count = l.k / l.format.group, .weight_bytes = l.weightWords() * 4, .metadata_bytes = l.metadataElements() * 2, .output_bytes = if (l.output == .f32) 4 else 2, .y_stride = l.y_stride orelse l.n, .tile_count = l.tiles(), .sk = l.sk, .sums_pipe = sums_pipe, .sums_buffer = sums_buffer, .threads_per_slice = if (l.cooperative) 64 else 32, .reg = l.reg, .cooperative = l.cooperative, .inline_sums = l.reg and l.inline_sums, .max_rows = @intCast(capacity), .wide_mode = wide_mode };
     }
 
     pub fn deinit(p: Projection) void {
         p.pipe.deinit();
+        if (p.pipe32) |pp| pp.deinit();
+        if (p.pipe64) |pp| pp.deinit();
+        if (p.pipe64m2) |pp| pp.deinit();
+        if (p.pipe64m4) |pp| pp.deinit();
+        if (p.pipe128m2) |pp| pp.deinit();
         if (p.sums_pipe) |pipe| pipe.deinit();
         if (p.sums_buffer) |buffer| buffer.deinit();
     }
@@ -411,14 +442,38 @@ pub const Projection = struct {
             e.dispatchThreads(.{ .width = stride * p.group_count }, .{ .width = 256 });
             e.barrier();
         };
-        e.setPipeline(p.pipe);
+        var active = p.pipe;
+        var y_groups: usize = if (p.cooperative) 1 else blocks;
+        var tg_threads: usize = p.threads_per_slice * p.sk;
+        if (p.reg and rows > 16) {
+            if (rows > 64 and p.pipe128m2 != null and p.pipe128m2.?.maxThreads() >= tg_threads * 2) {
+                active = p.pipe128m2.?;
+                y_groups = (rows + 127) / 128;
+                tg_threads *= 2;
+            } else if (rows > 32 and rows <= 256 and p.pipe64m4 != null and p.pipe64m4.?.maxThreads() >= tg_threads * 4) {
+                active = p.pipe64m4.?;
+                y_groups = (rows + 63) / 64;
+                tg_threads *= 4;
+            } else if (rows > 32 and p.pipe64m2 != null and p.pipe64m2.?.maxThreads() >= tg_threads * 2) {
+                active = p.pipe64m2.?;
+                y_groups = (rows + 63) / 64;
+                tg_threads *= 2;
+            } else if (rows > 32 and p.pipe64 != null) {
+                active = p.pipe64.?;
+                y_groups = (rows + 63) / 64;
+            } else if (p.pipe32 != null) {
+                active = p.pipe32.?;
+                y_groups = (rows + 31) / 32;
+            }
+        }
+        e.setPipeline(active);
         e.setBuffer(x.buf, x.off, 0);
         e.setBuffer(w.buf, w.off, 1);
         e.setBuffer(sb.buf, sb.off, 2);
         e.setValue([2]i32{ @intCast(rows), @intCast(stride) }, 3);
         e.setBuffer(y.buf, y.off, 4);
         if (given) |g| e.setBuffer(g.ref.buf, g.ref.off, 5) else if (p.sums_buffer) |buffer| e.setBuffer(buffer, 0, 5);
-        e.dispatchGroups(mtl.Size.of(p.tile_count, if (p.cooperative) 1 else blocks, 1), mtl.Size.of(p.threads_per_slice * p.sk, 1, 1));
+        e.dispatchGroups(mtl.Size.of(p.tile_count, y_groups, 1), mtl.Size.of(tg_threads, 1, 1));
         if (given == null and p.sums_buffer != null and !p.inline_sums) e.barrier();
     }
 };

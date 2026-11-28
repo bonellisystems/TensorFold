@@ -41,20 +41,25 @@ pub fn capacityFn(ptr: *anyopaque, s: *lanes.Stream) u32 {
     return if (b.draftsOwn(slot)) @import("qwen27_window.zig").proposal(b.window, b.copies, b.nodes, b.window + 1, live(b) == 1) else 0;
 }
 
-/// Each drafting slot proposes its next tree, up to eight in one drafter pass; a shared round's kept taps first.
+/// Each drafting slot proposes its next tree, up to 16 in one drafter pass; a shared round's kept taps gathered once.
 pub fn draftFn(ptr: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
     const b = Metal.self(ptr);
     errdefer mtl.pass_metrics.end();
     @import("qwen27_slots.zig").promoteDue(b); // a stream moves into a freed slot 0 before it drafts
-    var batch: [8]Proposal = undefined;
-    var owners: [8]u32 = undefined;
-    var draws: [8]Draw = undefined;
+    var batch: [16]Proposal = undefined;
+    var owners: [16]u32 = undefined;
+    var draws: [16]Draw = undefined;
     var n: usize = 0;
     const lone = live(b) == 1;
     var costs: [lb.max_rows]f64 = undefined;
     if (lone) {
         if (b.timed < b.window) return error.UntimedDraftWindow;
         for (costs[0..b.window], b.costs[0..b.window]) |*ms, cost| ms.* = cost.ms;
+    }
+    if (b.count > 1) {
+        const pool = mtl.objc.Pool.push();
+        defer pool.pop();
+        try absorbEarlyBatch(b, requests);
     }
     for (requests) |r| {
         const slot = try b.slotFor(r.stream);
@@ -66,7 +71,7 @@ pub fn draftFn(ptr: *anyopaque, requests: []const be.DraftRequest) anyerror!void
         const g = &b.draft.?.generation;
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
-        if (b.count > 1) try absorbEarly(b, slot, r.rows orelse return error.NoKeptRows) else try b.settleRound();
+        if (b.count <= 1) try b.settleRound();
         if (requests.len == 1) mtl.pass_metrics.begin(b.pass_profile, "lanes", b.window, mtl.clock.seconds);
         b.dropTreeOf(slot);
         const stands = b.runner.offsets[slot] + b.early[slot];
@@ -126,28 +131,45 @@ fn proposeAll(b: *Metal, batch: []const Proposal, owners: []const u32) !void {
         b.trees[owners[0]] = try tree;
         return;
     }
-    var trees: [8]Tree = undefined;
+    var trees: [16]Tree = undefined;
     try m.proposeBatch(batch, trees[0..batch.len]);
     for (owners, trees[0..batch.len]) |slot, t| b.trees[slot] = t;
 }
 
-/// A slot's kept rows of a shared round's verify, gathered from its taps for its drafter before the keep.
-fn absorbEarly(b: *Metal, slot: u32, path: []const u32) !void {
-    if (b.early[slot] > 0) return error.AbsorbedTwice;
+/// All drafting slots' kept rows of a shared round's verify, gathered in one GPU commit before the keep.
+fn absorbEarlyBatch(b: *Metal, requests: []const be.DraftRequest) !void {
+    const Span = struct { slot: u32, first: usize, count: usize };
+    var spans: [lb.max_streams]Span = undefined;
+    var n_spans: usize = 0;
+    var total: usize = 0;
+    const kept = b.kept.slice(u32, lb.batch_rows);
+    for (requests) |r| {
+        const slot = try b.slotFor(r.stream);
+        if (!b.draftsOwn(slot) or r.depth == 0) continue;
+        if (b.early[slot] > 0) return error.AbsorbedTwice;
+        const path = r.rows orelse return error.NoKeptRows;
+        const w = std.mem.indexOfScalar(u32, b.windows[0..b.count], slot) orelse return error.UnknownStream;
+        const first = b.round.?.firsts[w];
+        if (total + path.len > lb.batch_rows) return error.BadTapGather;
+        for (kept[total..][0..path.len], path) |*x, row| x.* = first + row;
+        spans[n_spans] = .{ .slot = slot, .first = total, .count = path.len };
+        n_spans += 1;
+        total += path.len;
+    }
+    if (total == 0) return;
     const r = b.runner;
-    const w = std.mem.indexOfScalar(u32, b.windows[0..b.count], slot) orelse return error.UnknownStream;
-    const first = b.round.?.firsts[w];
-    const rows = b.kept.slice(u32, path.len);
-    for (rows, path) |*x, row| x.* = first + row;
     const cb = r.model.queue.commandBuffer();
     const e = cb.compute(.serial);
-    try r.taps.accepted(r.model.glue, e, rows, .{ .buffer = b.kept }, .{ .buffer = b.gathered_taps.? });
+    try r.taps.accepted(r.model.glue, e, kept[0..total], .{ .buffer = b.kept }, .{ .buffer = b.gathered_taps.? });
     e.end();
     cb.commit();
     cb.wait();
     if (q.decode_round.gpuFailed(cb, "a taps gather")) return error.DraftTapGpuFailure;
-    try b.ringOf(slot).?.absorb(b.gathered_taps.?, 0, @intCast(path.len));
-    b.early[slot] = path.len;
+    const stride = b.draft.?.model.ring().stride;
+    for (spans[0..n_spans]) |sp| {
+        if (sp.count > 0) try b.ringOf(sp.slot).?.absorb(b.gathered_taps.?, sp.first * stride, @intCast(sp.count));
+        b.early[sp.slot] = sp.count;
+    }
 }
 
 /// Each held node's chance of landing: its own given its parent (e^own as the prior) times its parent's.
@@ -174,5 +196,5 @@ pub fn treeFn(ptr: *anyopaque, s: *lanes.Stream, gpa: std.mem.Allocator) anyerro
 
 /// Streams that draft their own trees in shared rounds, while no more are live (TF_Q27_DRAFT_SLOTS; 1: slot 0 alone).
 pub fn draftSlots() !u32 {
-    return std.math.clamp(try @import("sys").environment.read(u32, "TF_Q27_DRAFT_SLOTS", 8), 1, q.attention_plan.max_streams);
+    return std.math.clamp(try @import("sys").environment.read(u32, "TF_Q27_DRAFT_SLOTS", 16), 1, q.attention_plan.max_streams);
 }

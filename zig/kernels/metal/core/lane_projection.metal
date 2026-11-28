@@ -457,4 +457,160 @@ inline tf_reg_load tf_reg_fetch_tg(const device uint4* wt, const device uint4* s
       if (m < M && n < TF_N) Y[(size_t)m * TF_YS + n] = static_cast<TF_OUT>(C[i]);
     }
 }
+
+#if !TF_INLINE_SUMS
+struct tf_reg_w {
+#if TF_BITS == 8
+  uint4 w[4];
+#else
+  uint4 w0, w1;
+#if TF_BITS == 5
+  uint2 h;
+#elif TF_BITS == 6
+  uint4 h;
+#endif
+#endif
+  uint4 q0, q1;
+};
+
+inline tf_reg_w tf_reg_fetch_w(const device uint4* wt, const device uint4* sbv, int g, int n, int lane) {
+  const device uint4* wg = wt + (size_t)g * TF_REG_STRIDE;
+  return {TF_REG_CODES(wg, lane), sbv[((size_t)g * TF_N + n) / 4], sbv[((size_t)g * TF_N + n + 16) / 4]};
+}
+
+// Multi-16-row-block tf_lane_reg: MSG simdgroups along M x RB 16-row blocks each, sharing each weight read and unpack.
+// Exact bit-for-bit match to tf_lane_reg for every row and TF_SK reduction order.
+template <int RB, int MSG>
+inline void tf_lane_reg_wide(const device bfloat* X, const device uint4* W, const device bfloat* SB,
+    const device int* mdims, device TF_OUT* Y, const device float* XS, threadgroup float* part,
+    uint sgi, uint lanei, uint2 tg) {
+  const int r0_tg = int(tg.y) * (16 * RB * MSG);
+  if (mdims[0] <= r0_tg) return;
+  const int ks = MSG == 1 ? int(sgi) : int(sgi) % TF_SK;
+  const int ms = MSG == 1 ? 0 : int(sgi) / TF_SK;
+  const int r0 = r0_tg + ms * (16 * RB);
+  const int M = clamp(mdims[0] - r0, 0, 16 * RB);
+  const device bfloat* Xm = M > 0 ? (X + (size_t)r0 * TF_K) : X;
+  device TF_OUT* Ym = Y + (size_t)r0 * TF_YS;
+  const device float* XSm = XS + r0;
+  const int lane = int(lanei), stride = mdims[1], tile = tf_tile(int(tg.x)), n0 = tile * NT;
+  const int nb = 4 * (lane & 1) + 8 * ((lane >> 3) & 1), mb = ((lane >> 1) & 3) + 4 * ((lane >> 4) & 1);
+  const int first = TF_G0 + (ks * TF_GN) / TF_SK, last = TF_G0 + ((ks + 1) * TF_GN) / TF_SK;
+  constexpr auto desc = matmul2d_descriptor(16, NT, GS, false, true, false, matmul2d_descriptor::mode::multiply);
+  matmul2d<desc, execution_simdgroup> op;
+  tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> a((device bfloat*)Xm, dextents<int32_t, 2>(TF_K, max(M, 1)));
+  auto a0 = a.slice(0, 0);
+  auto cb = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
+  auto P = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(a0)>, metal::remove_addrspace_t<decltype(cb)>, float>();
+  thread half2* b2 = (thread half2*)&cb[0];
+  const device uint4* wt = W + (size_t)tile * KG * TF_REG_STRIDE;
+  const device uint4* sbv = (const device uint4*)SB;
+  const half2 bias = half2(1024.0h);
+  float C[RB][16];
+  for (int rb = 0; rb < RB; rb++) for (int i = 0; i < 16; i++) C[rb][i] = 0.0f;
+  if (M > 0 && first < last) {
+    tf_reg_w next = tf_reg_fetch_w(wt, sbv, first, n0 + nb, lane);
+    for (int g = first; g < last; g++) {
+      const tf_reg_w cur = next;
+      for (int w = 0; w < 8; w++) {
+        const int e = 16 * (w & 1) + 2 * (w >> 1);
+#if TF_BITS == 8
+        const uint wa = cur.w[w >> 1][2 * (w & 1)], wc = cur.w[w >> 1][2 * (w & 1) + 1];
+        b2[e] = as_type<half2>((wa & 0xFFu) | ((wa << 8) & 0x00FF0000u) | 0x64006400u) - bias;
+        b2[e + 1] = as_type<half2>(((wa >> 16) & 0xFFu) | ((wa >> 8) & 0x00FF0000u) | 0x64006400u) - bias;
+        b2[e + 8] = as_type<half2>((wc & 0xFFu) | ((wc << 8) & 0x00FF0000u) | 0x64006400u) - bias;
+        b2[e + 9] = as_type<half2>(((wc >> 16) & 0xFFu) | ((wc >> 8) & 0x00FF0000u) | 0x64006400u) - bias;
+#else
+        const uint word = w < 4 ? cur.w0[w] : cur.w1[w - 4], lo = word & 0x0F0F0F0Fu, hi = (word >> 4) & 0x0F0F0F0Fu;
+#if TF_BITS == 5
+        const uint hh = cur.h[w >> 2] >> (4 * (w & 3));
+        b2[e]     = as_type<half2>((lo & 0x00FF00FFu)        | ((hh & 0x00010001u) << 4) | 0x64006400u) - bias;
+        b2[e + 1] = as_type<half2>((hi & 0x00FF00FFu)        | ((hh & 0x00020002u) << 3) | 0x64006400u) - bias;
+        b2[e + 8] = as_type<half2>(((lo >> 8) & 0x00FF00FFu) | ((hh & 0x00040004u) << 2) | 0x64006400u) - bias;
+        b2[e + 9] = as_type<half2>(((hi >> 8) & 0x00FF00FFu) | ((hh & 0x00080008u) << 1) | 0x64006400u) - bias;
+#elif TF_BITS == 6
+        const uint hh = cur.h[w >> 1] >> (8 * (w & 1));
+        b2[e]     = as_type<half2>((lo & 0x00FF00FFu)        | ((hh & 0x00030003u) << 4) | 0x64006400u) - bias;
+        b2[e + 1] = as_type<half2>((hi & 0x00FF00FFu)        | ((hh & 0x000C000Cu) << 2) | 0x64006400u) - bias;
+        b2[e + 8] = as_type<half2>(((lo >> 8) & 0x00FF00FFu) | (hh & 0x00300030u)        | 0x64006400u) - bias;
+        b2[e + 9] = as_type<half2>(((hi >> 8) & 0x00FF00FFu) | ((hh & 0x00C000C0u) >> 2) | 0x64006400u) - bias;
+#else
+        b2[e] = as_type<half2>((lo & 0x00FF00FFu) | 0x64006400u) - bias;
+        b2[e + 1] = as_type<half2>((hi & 0x00FF00FFu) | 0x64006400u) - bias;
+        b2[e + 8] = as_type<half2>(((lo >> 8) & 0x00FF00FFu) | 0x64006400u) - bias;
+        b2[e + 9] = as_type<half2>(((hi >> 8) & 0x00FF00FFu) | 0x64006400u) - bias;
+#endif
+#endif
+      }
+      if (g + 1 < last) next = tf_reg_fetch_w(wt, sbv, g + 1, n0 + nb, lane);
+      for (int rb = 0; rb < RB; rb++) {
+        if (16 * rb >= M) break;
+        auto x = a.slice(g * GS, 16 * rb);
+        op.run(x, cb, P);
+        const float x0 = XSm[g * stride + 16 * rb + mb];
+        const float x1 = XSm[g * stride + 16 * rb + mb + 8];
+        for (int j = 0; j < 4; j++) {
+          const float s0 = as_type<float>(cur.q0[j] << 16), b0 = as_type<float>(cur.q0[j] & 0xFFFF0000u);
+          const float s1 = as_type<float>(cur.q1[j] << 16), b1 = as_type<float>(cur.q1[j] & 0xFFFF0000u);
+          C[rb][j]      = fma(s0, P[j],      fma(b0, x0, C[rb][j]));
+          C[rb][4 + j]  = fma(s0, P[4 + j],  fma(b0, x1, C[rb][4 + j]));
+          C[rb][8 + j]  = fma(s1, P[8 + j],  fma(b1, x0, C[rb][8 + j]));
+          C[rb][12 + j] = fma(s1, P[12 + j], fma(b1, x1, C[rb][12 + j]));
+        }
+      }
+    }
+  }
+  for (int rb = 0; rb < RB; rb++) {
+    if (TF_SK > 1) {
+      if (ks > 0) for (int i = 0; i < 16; i++) part[((ms * (TF_SK - 1) + ks - 1) * 16 + i) * 32 + lane] = C[rb][i];
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (ks == 0) for (int s2 = 1; s2 < TF_SK; s2++) for (int i = 0; i < 16; i++) C[rb][i] += part[((ms * (TF_SK - 1) + s2 - 1) * 16 + i) * 32 + lane];
+      if (rb + 1 < RB) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (ks == 0 && 16 * rb < M)
+      for (int i = 0; i < 16; i++) {
+        const int m = 16 * rb + mb + 8 * ((i >> 2) & 1), n = n0 + nb + 16 * (i >> 3) + (i & 3);
+        if (m < M && n < TF_N) Ym[(size_t)m * TF_YS + n] = static_cast<TF_OUT>(C[rb][i]);
+      }
+  }
+}
+
+[[kernel]] void tf_lane_reg_32(const device bfloat* X [[buffer(0)]], const device uint4* W [[buffer(1)]], const device bfloat* SB [[buffer(2)]],
+    const device int* mdims [[buffer(3)]], device TF_OUT* Y [[buffer(4)]], const device float* XS [[buffer(5)]],
+    uint sgi [[simdgroup_index_in_threadgroup]], uint lanei [[thread_index_in_simdgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
+  threadgroup float part[(TF_SK > 1 ? TF_SK - 1 : 1) * 16 * 32];
+  tf_lane_reg_wide<2, 1>(X, W, SB, mdims, Y, XS, part, sgi, lanei, tg);
+}
+
+[[kernel]] void tf_lane_reg_64(const device bfloat* X [[buffer(0)]], const device uint4* W [[buffer(1)]], const device bfloat* SB [[buffer(2)]],
+    const device int* mdims [[buffer(3)]], device TF_OUT* Y [[buffer(4)]], const device float* XS [[buffer(5)]],
+    uint sgi [[simdgroup_index_in_threadgroup]], uint lanei [[thread_index_in_simdgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
+  threadgroup float part[(TF_SK > 1 ? TF_SK - 1 : 1) * 16 * 32];
+  tf_lane_reg_wide<4, 1>(X, W, SB, mdims, Y, XS, part, sgi, lanei, tg);
+}
+
+#if TF_SK <= 8
+[[kernel]] void tf_lane_reg_64m2(const device bfloat* X [[buffer(0)]], const device uint4* W [[buffer(1)]], const device bfloat* SB [[buffer(2)]],
+    const device int* mdims [[buffer(3)]], device TF_OUT* Y [[buffer(4)]], const device float* XS [[buffer(5)]],
+    uint sgi [[simdgroup_index_in_threadgroup]], uint lanei [[thread_index_in_simdgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
+  threadgroup float part[2 * (TF_SK > 1 ? TF_SK - 1 : 1) * 16 * 32];
+  tf_lane_reg_wide<2, 2>(X, W, SB, mdims, Y, XS, part, sgi, lanei, tg);
+}
+#endif
+#if TF_SK <= 4
+[[kernel]] void tf_lane_reg_64m4(const device bfloat* X [[buffer(0)]], const device uint4* W [[buffer(1)]], const device bfloat* SB [[buffer(2)]],
+    const device int* mdims [[buffer(3)]], device TF_OUT* Y [[buffer(4)]], const device float* XS [[buffer(5)]],
+    uint sgi [[simdgroup_index_in_threadgroup]], uint lanei [[thread_index_in_simdgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
+  threadgroup float part[4 * (TF_SK > 1 ? TF_SK - 1 : 1) * 16 * 32];
+  tf_lane_reg_wide<1, 4>(X, W, SB, mdims, Y, XS, part, sgi, lanei, tg);
+}
+
+[[kernel]] void tf_lane_reg_128m2(const device bfloat* X [[buffer(0)]], const device uint4* W [[buffer(1)]], const device bfloat* SB [[buffer(2)]],
+    const device int* mdims [[buffer(3)]], device TF_OUT* Y [[buffer(4)]], const device float* XS [[buffer(5)]],
+    uint sgi [[simdgroup_index_in_threadgroup]], uint lanei [[thread_index_in_simdgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
+  threadgroup float part[2 * (TF_SK > 1 ? TF_SK - 1 : 1) * 16 * 32];
+  tf_lane_reg_wide<4, 2>(X, W, SB, mdims, Y, XS, part, sgi, lanei, tg);
+}
+#endif
+#endif
 #endif

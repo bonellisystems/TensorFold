@@ -121,10 +121,10 @@ pub fn encodeStreams(ops: op.Ops, g: *const w.Graph, preparation: op.Preparation
     const c = g.config;
     const n: u32 = @intCast(streams.len);
     const rows = n * block;
-    if (n == 0 or rows > 128 or (n > 1 and given.len > 0)) return error.BadRuntimeBlock;
-    var ids: [128]u32 = @splat(c.mask);
-    var positions: [128]u64 = undefined;
-    var contexts: [8]op.Context = undefined;
+    if (n == 0 or rows > 256 or (n > 1 and given.len > 0)) return error.BadRuntimeBlock;
+    var ids: [256]u32 = @splat(c.mask);
+    var positions: [256]u64 = undefined;
+    var contexts: [16]op.Context = undefined;
     if (n > contexts.len) return error.BadRuntimeBlock;
     for (streams, 0..) |s, k| {
         contexts[k] = s.context;
@@ -232,7 +232,7 @@ pub fn encodeAbsorbs(ops: op.Ops, g: *const w.Graph, preparation: op.Preparation
 pub fn absorbBlocks(ops: op.Ops, g: *const w.Graph, preparation: op.Preparation, frame: u64, absorbs: []const ?Absorb, stacked: ?Stacked, streams: []const Stream, block: u32, out: []op.Lattice) !void {
     try preparation.check();
     try g.config.check();
-    if (block < 2 or block > 16 or streams.len < 2 or streams.len * block > 128 or out.len != streams.len or absorbs.len != streams.len) return error.BadRuntimeBlock;
+    if (block < 2 or block > 16 or streams.len < 2 or streams.len * block > 256 or out.len != streams.len or absorbs.len != streams.len) return error.BadRuntimeBlock;
     for (streams) |s| if (s.anchor >= g.config.vocab or s.context.cache == 0 or s.context.begin > s.context.end or s.context.end - s.context.begin > g.config.span() - 1) return error.BadDraftContext;
     if (stacked) |s| try encodeStacked(ops, g, preparation, frame, s) else try encodeAbsorbs(ops, g, preparation, frame, absorbs);
     const output = try encodeStreams(ops, g, preparation, streams, frame, block, &.{});

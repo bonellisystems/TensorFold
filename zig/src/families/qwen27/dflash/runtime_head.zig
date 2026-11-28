@@ -30,6 +30,7 @@ pub const Head = struct {
         }
         head.linear.n = width;
         head.linear.words = .{ .buffer = words };
+        head.linear.mm = null;
         if (source.raw) |raw| {
             const scales = try head.allocate(device, width * groups * 2);
             const biases = try head.allocate(device, width * groups * 2);

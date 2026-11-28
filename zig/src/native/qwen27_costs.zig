@@ -67,7 +67,11 @@ fn shared(b: anytype, io: std.Io, comptime width: usize, seed: ?lanes.cost_cache
         b.costs = costs;
         b.timed = timed;
     }
-    try sized(b, io, width, "qwen27-shared-rows", .{ .from = window, .floor = sharedFloor(costs[0..window]), .seed = seed, .phase = phase });
+    const bm_tag: []const u8 = if (std.c.getenv("TF_LANE_REG_BM")) |v| std.mem.span(v) else "644";
+    const mm_tag: []const u8 = if (std.c.getenv("TF_Q27_MM")) |v| std.mem.span(v) else "0";
+    var kind_buf: [64]u8 = undefined;
+    const shared_kind = if (std.mem.eql(u8, bm_tag, "16") and std.mem.eql(u8, mm_tag, "0")) "qwen27-shared-rows" else std.fmt.bufPrint(&kind_buf, "qwen27-shared-rows-bm{s}-mm{s}", .{ bm_tag, mm_tag }) catch "qwen27-shared-rows-bm644";
+    try sized(b, io, width, shared_kind, .{ .from = window, .floor = sharedFloor(costs[0..window]), .seed = seed, .phase = phase });
 }
 
 fn sharedFloor(costs: []const lanes.config.Cost) f64 {
