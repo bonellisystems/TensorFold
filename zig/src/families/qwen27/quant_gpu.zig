@@ -80,6 +80,11 @@ pub const Kernels = struct {
     mm_sums: ?mtl.Buffer = null,
     mm_xq: ?mtl.Buffer = null,
     mm_xa: ?mtl.Buffer = null,
+    mm_cache: ?struct { enc: mtl.ComputeEncoder, x: Ref, rows: u32, k: u32 } = null,
+
+    pub fn clearMmCache(k: *Kernels) void {
+        k.mm_cache = null;
+    }
 
     pub fn setResident(k: *Kernels, hook: ?mtl.ResidencySet.Follow) void {
         var it = k.lanes.valueIterator();
@@ -308,7 +313,7 @@ pub const Kernels = struct {
             return;
         }
         if (comptime @hasDecl(@import("core"), "m5_affine_mm")) {
-            if (p.mm) |mm| if (skip == 0 and cut[1] == 0 and p.n % 64 == 0 and p.k % 64 == 0) {
+            if (p.mm) |mm| if (skip == 0 and cut[1] == 0 and p.n % 32 == 0 and p.k % 64 == 0) {
                 if (!k.mm_init) {
                     k.mm_init = true;
                     if (std.c.getenv("TF_Q27_MM")) |v| {
@@ -362,19 +367,29 @@ pub const Kernels = struct {
                     const yr = .{ .buf = y.buffer, .off = y.offset };
                     const sr = .{ .buf = k.mm_sums.?, .off = @as(usize, 0) };
                     const qr = .{ .w = .{ .buf = mm.w, .off = @as(usize, 0) }, .s = .{ .buf = mm.s, .off = @as(usize, 0) }, .b = .{ .buf = mm.b, .off = @as(usize, 0) }, .n = p.n, .k = p.k };
-                    e.barrier();
+                    const cached = if (k.mm_cache) |c| std.meta.eql(c.enc, e) and std.meta.eql(c.x.buffer, x.buffer) and c.x.offset == x.offset and c.rows == rows and c.k == p.k else false;
+                    const strides = m5am.Strides{ .x_row = @intCast(p.k), .y_row = @intCast(p.n) };
                     if (is_i8) {
                         const xqr = .{ .buf = k.mm_xq.?, .off = @as(usize, 0) };
                         const xar = .{ .buf = k.mm_xa.?, .off = @as(usize, 0) };
-                        m5am.quantRows(e, pipes, 64, xr, sr, xqr, xar, rows, p.k);
-                        e.barrier();
+                        if (!cached) {
+                            e.barrier();
+                            m5am.quantRows(e, pipes, 64, xr, sr, xqr, xar, rows, p.k);
+                            e.barrier();
+                            k.mm_cache = .{ .enc = e, .x = x, .rows = rows, .k = p.k };
+                        }
                         m5am.bindScales(e, xar);
-                        m5am.dense(e, pipes, xqr, sr, qr, yr, rows);
+                        m5am.denseBatch(e, pipes, xqr, sr, qr, yr, rows, 1, strides);
                     } else {
-                        m5am.rowSums(e, pipes, 64, xr, sr, rows, p.k);
-                        e.barrier();
-                        m5am.dense(e, pipes, xr, sr, qr, yr, rows);
+                        if (!cached) {
+                            e.barrier();
+                            m5am.rowSums(e, pipes, 64, xr, sr, rows, p.k);
+                            e.barrier();
+                            k.mm_cache = .{ .enc = e, .x = x, .rows = rows, .k = p.k };
+                        }
+                        m5am.denseBatch(e, pipes, xr, sr, qr, yr, rows, 1, strides);
                     }
+                    if (std.meta.eql(y.buffer, x.buffer)) k.mm_cache = null;
                     try span.end();
                     return;
                 }
@@ -537,6 +552,7 @@ pub const Kernels = struct {
         if (comptime @hasDecl(@import("core"), "sensenova_loop")) {
             k.sn_xs128 = if (xs_group == 128) .{ .x = out, .sums = .{ .ref = .{ .buf = xs.buffer, .off = xs.offset }, .stride = padded(rows) } } else null;
         }
+        k.mm_cache = null;
         k.fits = null;
         // tf_sq_fits's words and tf_sq_prep_h's sums and halves for this output: its prompt rows may take half operands
         if (k.raw_tiles and rows >= half_rows) {
@@ -589,6 +605,7 @@ pub const Kernels = struct {
 
     /// `mlp` over 64-column groups from `first`; gate/up below `columns` come from the Neural Engine's planes.
     pub fn mlpAne(k: *Kernels, input_encoder: mtl.ComputeEncoder, gate: Ref, up: Ref, dims: Ref, out: Ref, xs: Ref, planes: Ref, hidden: u32, width: u32, columns: u32, rows: u32, first: u32, groups: u32) !void {
+        k.mm_cache = null;
         var span = profile.begin(k.profiler, input_encoder, .activation);
         errdefer span.cancel();
         const e = span.encoder;
@@ -612,6 +629,7 @@ pub const Kernels = struct {
     }
 
     pub fn mlp(k: *Kernels, input_encoder: mtl.ComputeEncoder, gate: Ref, up: Ref, dims: Ref, out: Ref, xs: Ref, width: u32, rows: u32) !void {
+        k.mm_cache = null;
         var span = profile.begin(k.profiler, input_encoder, .activation);
         errdefer span.cancel();
         const e = span.encoder;

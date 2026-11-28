@@ -125,19 +125,28 @@ pub fn prepare(device: mtl.Device, allocator: std.mem.Allocator, owned: *std.Arr
     }
     var mm: ?MmWeights = null;
     const want_mm = if (std.c.getenv("TF_Q27_MM")) |v| (v[0] != 0 and v[0] != '0') else false;
-    if (want_mm and n % 64 == 0 and k % 64 == 0) {
+    if (want_mm and n % 32 == 0 and k % 64 == 0) {
+        const n_pad = std.mem.alignForward(usize, n, 64);
         const opts = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
-        const mw = try own(device, allocator, owned, n * k / 2, opts);
-        const ms = try own(device, allocator, owned, n * groups * 2, opts);
-        const mb = try own(device, allocator, owned, n * groups * 2, opts);
+        const mw = try own(device, allocator, owned, n_pad * k / 2, opts);
+        const ms = try own(device, allocator, owned, n_pad * groups * 2, opts);
+        const mb = try own(device, allocator, owned, n_pad * groups * 2, opts);
         var mbase: usize = 0;
         const row_w = k / 8;
+        const mw_s = mw.slice(u32, n_pad * row_w);
+        const ms_s = ms.slice(u16, n_pad * groups);
+        const mb_s = mb.slice(u16, n_pad * groups);
         for (parts) |p| {
             const rows = p.weight.shape[0];
-            @memcpy(mw.slice(u32, n * row_w)[mbase * row_w ..][0 .. rows * row_w], p.weight.host(u32)[0 .. rows * row_w]);
-            @memcpy(ms.slice(u16, n * groups)[mbase * groups ..][0 .. rows * groups], p.scales.host(u16)[0 .. rows * groups]);
-            @memcpy(mb.slice(u16, n * groups)[mbase * groups ..][0 .. rows * groups], p.biases.host(u16)[0 .. rows * groups]);
+            @memcpy(mw_s[mbase * row_w ..][0 .. rows * row_w], p.weight.host(u32)[0 .. rows * row_w]);
+            @memcpy(ms_s[mbase * groups ..][0 .. rows * groups], p.scales.host(u16)[0 .. rows * groups]);
+            @memcpy(mb_s[mbase * groups ..][0 .. rows * groups], p.biases.host(u16)[0 .. rows * groups]);
             mbase += rows;
+        }
+        if (n_pad > n) {
+            @memset(mw_s[n * row_w ..], 0);
+            @memset(ms_s[n * groups ..], 0);
+            @memset(mb_s[n * groups ..], 0);
         }
         mm = .{ .w = mw, .s = ms, .b = mb };
     }

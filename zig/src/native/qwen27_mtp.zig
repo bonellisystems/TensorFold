@@ -304,6 +304,7 @@ pub const Mtp = struct {
                 .none => 0,
                 .last => 1,
                 .all => @intCast(total),
+                .lasts => unreachable,
             };
             _ = try q.mtp.passAround(r, &rd, &x.scratch, .{ .buffer = x.stage }, head, Fused{ .x = x, .items = items, .firsts = rd.firsts, .lasts = lasts[0..items.len], .ctxs = ctxs[0..items.len], .total = total, .picks = logits });
         } else {

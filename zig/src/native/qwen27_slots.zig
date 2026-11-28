@@ -192,6 +192,8 @@ pub fn prefillStep(ptr: *anyopaque, s: *lanes.Stream, _: u32) anyerror!bool {
     if (!b.fills.contains(s)) {
         const slot = try bind(b, s);
         errdefer drop(b, slot);
+        b.first_picks[slot] = null;
+        b.first_logit_row[slot] = null;
         const f = try opening(b, s, slot);
         errdefer closing(b, s);
         try b.fills.put(b.gpa, s, f);
@@ -453,6 +455,8 @@ pub fn unbind(b: *Metal, s: *lanes.Stream) void {
     if (slot == 0) leave(b, s);
     b.runner.release(slot, slot == 0 and b.standing.tokens.len > 0); // a standing slot 0 keeps its rows for a resume
     b.owners[slot] = null;
+    b.first_picks[slot] = null;
+    b.first_logit_row[slot] = null;
     b.runner.rope[slot] = .{};
     if (slot == 0) b.promote_due = b.draft != null; // the next backend call moves a stream in, after this reply is out
     var live: usize = 0;

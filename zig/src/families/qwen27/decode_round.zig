@@ -68,6 +68,9 @@ pub const Runner = struct {
     /// The last tapped pass's rows by slot: their cache start, first frame row and count (0: none held).
     tapped: [attn.planning.max_streams]Tapped = @splat(.{}),
     tail: ?forward.Tail = null,
+    /// Indices of per-stream last rows for `Head.lasts` multi-stream prefill (u32[last_count]).
+    last_rows: ?Ref = null,
+    last_count: u32 = 0,
     accepted_chain: bool = false,
     /// The running pass's prompt tail start (prompt_tail.zig): its last layer's q, o and MLP run from this row on.
     tail_from: ?u32 = null,
@@ -286,7 +289,7 @@ pub const Runner = struct {
         try r.settleKeep();
         if (r.failed or r.active != null or round.ids.len > r.model.frame.capacity) return error.RoundNotReady;
         mtl.pass_metrics.rows(round.ids.len);
-        if (r.tail != null and (if (r.model.config.looped) head == .none else (accepted or head != .all))) return error.BadVerifyTail;
+        if (r.tail != null and (if (r.model.config.looped or head == .lasts) head == .none else (accepted or head != .all))) return error.BadVerifyTail;
         // A rank's head writes only this rank's vocabulary columns; the tail's matcher reads the whole vocabulary.
         if (r.tail != null and r.reduce != null) return error.TailOnRank;
         for (round.slots, round.windows) |slot, window| if (slot >= r.ready or r.offsets[slot] != window.start) return error.CachePositionDiffers;
@@ -341,7 +344,7 @@ pub const Runner = struct {
         defer r.tail_from = null;
         if (r.tail_from) |t0| r.model.frame.setTail(t0, @intCast(round.ids.len));
         const keys = @import("prompt_tail.zig").keysOnly(tail_facts);
-        var stages = forward.Stages{ .model = r.model, .rows = @intCast(round.ids.len), .hooks = .{ .ptr = r, .gdn = gdnForward, .attention = attentionForward, .tap = if (r.capture_taps) tap else null, .keys = if (keys) prompt_tail.keysForward else null }, .head = head, .tail = r.tail, .images = placed.images, .reduce = r.reduce, .picks = r.picks, .tail_from = r.tail_from };
+        var stages = forward.Stages{ .model = r.model, .rows = @intCast(round.ids.len), .hooks = .{ .ptr = r, .gdn = gdnForward, .attention = attentionForward, .tap = if (r.capture_taps) tap else null, .keys = if (keys) prompt_tail.keysForward else null }, .head = head, .last_rows = r.last_rows, .last_count = r.last_count, .tail = r.tail, .images = placed.images, .reduce = r.reduce, .picks = r.picks, .tail_from = r.tail_from };
         r.last_gpu_seconds = @import("core").segments.runCommitting(r.model.device, &.{r.model.queue}, r.model.config.layers, .concurrent, &stages, commit_every) catch |err| {
             r.failed = true;
             return err;
@@ -400,13 +403,10 @@ pub const Runner = struct {
         e.end();
         ended = true;
         cb.commit();
-        if (r.model.config.looped) r.pending_keep = cb.retain() else {
-            cb.wait();
-            if (gpuFailed(cb, "a round's keep")) return r.fail(error.RoundGpuFailure);
-        }
+        r.pending_keep = cb.retain();
         for (round.slots, round.windows, paths) |slot, window, path| {
             r.offsets[slot] = (try window.keep(path)).length;
-            if (r.model.config.looped) r.pending_trim_slots[slot] = true else r.trimSlot(slot);
+            r.pending_trim_slots[slot] = true;
         }
         r.active = null;
     }

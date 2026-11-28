@@ -13,7 +13,7 @@ pub const max_rows = 2048;
 fn routerRows(config: Config) usize {
     return if (config.moe()) @import("widths.zig").routerRows(config.experts) else 0;
 }
-pub const logit_rows = 128;
+pub const logit_rows = 256;
 
 pub fn allocationSizes(config: Config, capacity: u32) [std.enums.values(Field).len]usize {
     const mp = 16 * ((capacity + 15) / 16);

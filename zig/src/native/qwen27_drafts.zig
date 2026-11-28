@@ -194,7 +194,7 @@ pub fn treeFn(ptr: *anyopaque, s: *lanes.Stream, gpa: std.mem.Allocator) anyerro
     return .{ .count = @intCast(t.tokens.len), .tokens = tokens, .parents = try gpa.dupe(i32, t.parents) };
 }
 
-/// Streams that draft their own trees in shared rounds, while no more are live (TF_Q27_DRAFT_SLOTS; 1: slot 0 alone).
+/// Streams that draft their own trees in shared rounds, while no more are live (TF_Q27_DRAFT_SLOTS; default 32).
 pub fn draftSlots() !u32 {
-    return std.math.clamp(try @import("sys").environment.read(u32, "TF_Q27_DRAFT_SLOTS", 16), 1, q.attention_plan.max_streams);
+    return std.math.clamp(try @import("sys").environment.read(u32, "TF_Q27_DRAFT_SLOTS", 32), 1, q.attention_plan.max_streams);
 }

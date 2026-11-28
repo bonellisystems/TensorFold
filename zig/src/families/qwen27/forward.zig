@@ -62,7 +62,7 @@ pub const Reduce = struct {
 };
 
 /// Serial decode and prompt segments own separate frames and order shared caches at the mixer.
-pub const Head = enum { all, last, none };
+pub const Head = enum { all, last, lasts, none };
 /// A verified head's dependent readback work stays in its final command buffer.
 pub const Tail = struct { ptr: *anyopaque, encode: *const fn (*anyopaque, mtl.ComputeEncoder) anyerror!void };
 pub const Stages = struct {
@@ -73,6 +73,9 @@ pub const Stages = struct {
     hidden: Ref = undefined,
     residual: Ref = undefined,
     head: Head = .all,
+    /// Indices of rows to project when `head == .lasts` (u32[last_count]).
+    last_rows: ?Ref = null,
+    last_count: u32 = 0,
     tail: ?Tail = null,
     /// An image prompt's rows: the frame's `takes` rows take theirs over their placeholders' embeddings.
     images: ?Ref = null,
@@ -94,6 +97,7 @@ pub const Stages = struct {
     }
     pub fn begin(s: *Stages, lane: *@import("core").segments.Lane) !void {
         const m = s.model;
+        m.kernels.clearMmCache();
         if (s.rows == 0 or s.rows > m.frame.capacity or lane.k != 0) return error.BadFrameRows;
         s.hidden = m.frame.get(.hidden);
         s.residual = m.frame.get(.residual);
@@ -295,7 +299,16 @@ pub const Stages = struct {
             try stage_planes.record(m.glue, e, .final, f.get(.input), s.rows);
         }
         if (s.head == .all and s.rows > @import("gpu_frame.zig").logit_rows) return error.BadFrameRows;
-        if (s.head != .none) {
+        if (s.head == .lasts and (s.last_rows == null or s.last_count == 0 or s.last_count > @import("gpu_frame.zig").logit_rows)) return error.BadFrameRows;
+        if (s.head == .lasts) {
+            try m.glue.tapRows(e, f.get(.input), s.last_rows.?, f.get(.output), .{ .rows = s.last_count, .width = h, .capacity = s.rows, .planes = 1 });
+            e.barrier();
+            try m.kernels.quant(e, m.weights.head, f.get(.output), null, f.get(.dims), s.logits orelse f.get(.logits), s.last_count);
+            if (stage_planes.on) if (stage_planes.active != null) {
+                e.barrier();
+                try stage_planes.record(m.glue, e, .logits, f.get(.logits), s.last_count);
+            };
+        } else if (s.head != .none) {
             var input = f.get(.input);
             var head_sums = sums(f, .sums, s.rows);
             if (s.head == .last) {
@@ -314,7 +327,11 @@ pub const Stages = struct {
                 const picks = s.picks orelse return error.HeadSeamMissing;
                 const seam = r.argmax orelse return error.HeadSeamMissing;
                 const span = m.shard.vocabRows();
-                const local_rows: u32 = if (s.head == .last) 1 else s.rows;
+                const local_rows: u32 = switch (s.head) {
+                    .last => 1,
+                    .lasts => s.last_count,
+                    else => s.rows,
+                };
                 seam(r.ptr, &e, r.nextX(), f.get(.logits), @intCast(m.config.vocab), @intCast(span.from), @intCast(span.len), local_rows, picks);
                 lane.enc = e; // the head seam reopened the encoder; the caller commits this one
                 if (r.broken()) return error.PairFailed;

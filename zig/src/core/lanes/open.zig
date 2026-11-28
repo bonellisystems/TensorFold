@@ -38,7 +38,7 @@ fn addNoted(e: *Engine, s: *Stream, hook: ?be.Committed, done: ?*bool) !void {
 pub const Reach = enum { rule, head };
 
 /// Streams a backend prefills in one pass at most.
-pub const max_together = 32;
+pub const max_together = 64;
 
 /// `add` for several streams, in one pass when the backend takes them; `errs[i]`: its error; `done[i]`: its prompt ran.
 pub fn addStreams(e: *Engine, ss: []const *Stream, errs: []?anyerror, done: []bool) void {
@@ -54,9 +54,97 @@ pub fn addStreams(e: *Engine, ss: []const *Stream, errs: []?anyerror, done: []bo
     };
     if (!together) return addEach(e, ss, errs, done);
     for (done) |*d| d.* = true;
+    if (e.cfg.family_mtp and e.log == null and !e.cfg.pipelined) {
+        openManyMtp(e, ss, errs);
+        return;
+    }
     for (ss, errs) |s, *x| opened(e, s) catch |err| { // a stream cancelled in the pass gets no first token
         x.* = err;
     };
+}
+
+/// Commit every prefilled stream's first token, then run one batched initial `draftIn` across all drafting streams.
+fn openManyMtp(e: *Engine, ss: []const *Stream, errs: []?anyerror) void {
+    var draft_streams: [max_together]*Stream = undefined;
+    var draft_reqs: [max_together]be.DraftRequest = undefined;
+    var draft_n: usize = 0;
+    for (ss, errs) |s, *x| {
+        if (s.promptOnly()) {
+            if (s.isCancelled()) {
+                e.backend.release(s);
+                x.* = error.Cancelled;
+                continue;
+            }
+            s.cache_len = s.prompt_len;
+            s.pending = null;
+            continue;
+        }
+        if (s.isCancelled()) {
+            e.backend.release(s);
+            x.* = error.Cancelled;
+            continue;
+        }
+        e.live.ensureUnusedCapacity(e.gpa, 1) catch |err| {
+            x.* = err;
+            continue;
+        };
+        s.context.shrinkRetainingCapacity(s.prompt_len);
+        s.rows.clearRetainingCapacity();
+        s.pending = null;
+        s.cache_len = s.prompt_len;
+        const position: u64 = s.prompt_len;
+        const drawn = e.drawFirst(s, position) catch |err| {
+            x.* = err;
+            continue;
+        };
+        var feed: Feed = .{ .handle = drawn };
+        if (e.forcedNext(s) catch |err| blk: {
+            x.* = err;
+            break :blk null;
+        }) |t| feed = .{ .value = t };
+        if (x.* != null) continue;
+        const value = e.readFeed(feed) catch |err| {
+            x.* = err;
+            continue;
+        };
+        var first_row: [1]LogRow = undefined;
+        if (s.logprobs != null) {
+            first_row[0] = (e.backend.firstRow(s) catch |err| {
+                x.* = err;
+                continue;
+            }).forToken(value);
+        }
+        _ = s.commit(e.gpa, &.{value}, if (s.logprobs != null) &first_row else &.{}) catch |err| {
+            x.* = err;
+            continue;
+        };
+        s.pending = value;
+        if (s.finished) {
+            e.release(s);
+            continue;
+        }
+        e.live.appendAssumeCapacity(s);
+        if (s.drafts) {
+            const wanted = firstDepth(e, s, .rule) catch |err| {
+                x.* = err;
+                continue;
+            };
+            draft_streams[draft_n] = s;
+            draft_reqs[draft_n] = .{ .stream = s, .follow = &.{}, .first = .{ .value = value }, .rows = null, .start = s.prompt_len, .position = position + 1, .depth = wanted };
+            draft_n += 1;
+        }
+    }
+    if (draft_n == 0) return;
+    const prepared = @import("root_copy.zig").prepare(e, draft_reqs[0..draft_n]) catch return;
+    e.backend.draftIn(e.arena.allocator(), prepared) catch return;
+    for (draft_streams[0..draft_n], prepared) |s, req| {
+        const d = if (e.backend.proposals()) req.heldDepth(e.backend) else req.depth;
+        s.dropHeld(e.gpa);
+        s.next = .{ .count = d };
+        if (d > 0) if (e.backend.vtable.tree) |tree| if (tree(e.backend.ptr, s, e.gpa) catch null) |held| {
+            s.next = held;
+        };
+    }
 }
 
 /// Whether `s` may join a batched prompt pass beside chunked fills: short, text only, no substantial prefix kept to resume from.

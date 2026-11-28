@@ -101,13 +101,14 @@ pub fn dense(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, q: anyt
 /// `batch` dense products at once, each over its own rows of the weights (`s`; q.n a multiple of 64), e.g. a per-head projection.
 pub fn denseBatch(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, q: anytype, y: anytype, rows: u32, batch: u32, s: Strides) void {
     const n = std.mem.alignForward(u32, q.n, 64);
+    const eff_n: u32 = if (s.y_row > 0 and s.y_row < @as(i32, @intCast(n))) q.n else n;
     e.setPipeline(p[1]);
     bind(e, 0, x);
     bind(e, 1, q.w);
     bind(e, 2, q.s);
     bind(e, 3, q.b);
     bind(e, 4, sums);
-    e.setValue(Args{ .rows = @intCast(rows), .n = @intCast(n), .k = @intCast(q.k), .experts = 0 }, 5);
+    e.setValue(Args{ .rows = @intCast(rows), .n = @intCast(eff_n), .k = @intCast(q.k), .experts = 0 }, 5);
     bind(e, 6, y);
     e.setValue(s, 7);
     e.dispatchGroups(mtl.Size.of(n / 64, (rows + 63) / 64, batch), mtl.Size.of(32, 2, 2));

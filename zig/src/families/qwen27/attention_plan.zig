@@ -93,7 +93,7 @@ pub const Plan = struct {
         };
         const fused = geometry.shared_prefix and geometry.fuse_chain and chain;
         const solo = (geometry.solo_prompt or (geometry.wide_prompt and geometry.fuse_chain)) and windows.len == 1 and chain;
-        const row_limit: usize = if (fused or solo) chain_rows else max_rows;
+        const row_limit: usize = if (fused or solo or geometry.shared_prefix) chain_rows else max_rows;
         for (windows, 0..) |w, st| {
             if (w.parents.len == 0 or w.parents.len > row_limit or w.start > w.capacity or @as(u64, w.start) + w.parents.len > w.capacity or w.capacity > std.math.maxInt(i32) / geometry.dim) return error.AttentionCapacity;
             if (w.parents[0] != -1) return error.AttentionParents;

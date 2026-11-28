@@ -23,8 +23,8 @@ pub const max_rows = @import("qwen27_window.zig").capacity;
 pub fn windowRows(units: bool) !u32 {
     return @import("qwen27_window.zig").requested(units, if (platform.c.getenv("TF_QWEN27_WINDOW")) |v| std.mem.span(v) else null);
 }
-/// A shared round's rows at most: the frame's.
-pub const batch_rows = @import("qwen27_prompt_floor.zig").minimum;
+/// A shared round's rows at most: the frame's logit bank capacity.
+pub const batch_rows = q.gpu_frame.logit_rows;
 /// Streams a runner holds at most (the attention plan's).
 pub const max_streams = q.attention_plan.max_streams;
 const ring = 64;
@@ -56,6 +56,8 @@ pub const Metal = struct {
     copies: bool = false, // lone context copies leave room past a 15-node tree
     nodes: u32 = 15, // a tree's drafts at most
     owners: [max_streams]?*lanes.Stream = @splat(null), // the stream each runner slot holds
+    first_picks: [max_streams]?u32 = @splat(null), // batched prefill's greedy first token per slot
+    first_logit_row: [max_streams]?usize = @splat(null), // batched prefill's logit row index per slot
     contexts: [max_streams]?*Context = @splat(null), // slots past 0: their taps (a kept state carries them) and drafter state
     draft_slots: u32 = 1, // slots below this draft their own trees while no more streams are live (TF_Q27_DRAFT_SLOTS)
     serial_copy_match: i64 = 5, // the lone callback's suffix rule, chosen once with its serving policy
@@ -100,6 +102,8 @@ pub const Metal = struct {
     held_taps: ?mtl.Buffer = null,
     features_state: @import("sensenova_features.zig").State = .{},
     sn_features: bool = false, // SenseNova-Loop's MTP head in front: its tap slots are sensenova_features.zig's
+    relax_tgap: f32 = 0, // opt-in TF_Q27_RELAX=tgap[,norep]: relaxed greedy speculative verify (0: exact)
+    relax_norep: usize = 0,
 
     pub fn init(gpa: std.mem.Allocator, runner: *q.decode_round.Runner, draft: ?*Draft) !*Metal {
         if (runner.slots == 0 or runner.slots > max_streams) return error.TargetBinding;
@@ -124,6 +128,13 @@ pub const Metal = struct {
         errdefer gpa.destroy(b);
         b.* = .{ .gpa = gpa, .runner = runner, .draft = draft, .tensor_units = tensor_units, .window = window, .copies = copies, .nodes = @import("qwen27_window.zig").nodes(window, copies), .ops = ops, .picks = picks, .kept = kept, .draft_slots = try draftSlots(), .slot_resume = try slots.slotResumeEnv(), .draft_block = .{ .enabled = try slots.adaptiveBlockEnv() } };
         b.pass_profile = platform.c.getenv("TF_Q27_PASS_PROFILE") != null;
+        if (platform.c.getenv("TF_Q27_RELAX")) |v| {
+            const s = std.mem.span(v);
+            var it = std.mem.splitScalar(u8, s, ',');
+            if (it.next()) |a| b.relax_tgap = std.fmt.parseFloat(f32, a) catch 0;
+            if (it.next()) |nr| b.relax_norep = std.fmt.parseInt(usize, nr, 10) catch 0;
+            if (b.relax_tgap > 0) std.log.info("qwen27: opt-in relaxed speculative verify enabled (tgap={d:.3}, norep={d})", .{ b.relax_tgap, b.relax_norep });
+        }
         errdefer b.freeContexts();
         if (draft) |d| {
             const g = d.model.ring();
@@ -173,7 +184,7 @@ pub const Metal = struct {
     pub fn backend(b: *Metal) be.Backend {
         const feat = @import("sensenova_features.zig"); // SenseNova-Loop's head keeps its own taps; else the 27B's
         if (b.sn_features) return .{ .ptr = b, .defer_lone_draft = b.runner.slots == 1, .first_before_draft = b.tensor_units, .penalties = true, .vtable = &.{ .prefill = prefillFn, .prefill_step = slots.prefillStep, .cancel_prefill = slots.cancelPrefill, .prefill_features = feat.prefillFeaturesFn, .first = firstFn, .first_masked = firstMaskedFn, .queue = queueFn, .read = readFn, .verify = verifyFn, .keep = keepFn, .draft = draft_fns.draftFn, .prepare_features = feat.prepareFeaturesFn, .features = feat.featuresFn, .draft_capacity = draft_fns.capacityFn, .probabilities = draft_fns.probabilitiesFn, .tree = draft_fns.treeFn, .release = releaseFn, .reports_fill = true } };
-        return .{ .ptr = b, .defer_lone_draft = b.runner.slots == 1, .first_before_draft = b.tensor_units, .penalties = true, .vtable = &.{ .prefill = prefillFn, .prefill_step = slots.prefillStep, .cancel_prefill = slots.cancelPrefill, .first = firstFn, .first_masked = firstMaskedFn, .queue = queueFn, .read = readFn, .verify = verifyFn, .keep = keepFn, .draft = draft_fns.draftFn, .prepare_features = features.prepare, .features = features.rows, .draft_capacity = draft_fns.capacityFn, .probabilities = draft_fns.probabilitiesFn, .tree = draft_fns.treeFn, .release = releaseFn, .reports_fill = true } };
+        return .{ .ptr = b, .defer_lone_draft = b.runner.slots == 1, .first_before_draft = b.tensor_units, .penalties = true, .vtable = &.{ .prefill = prefillFn, .prefill_many = prefillManyFn, .many_rows = 512, .prefill_step = slots.prefillStep, .cancel_prefill = slots.cancelPrefill, .first = firstFn, .first_masked = firstMaskedFn, .queue = queueFn, .read = readFn, .verify = verifyFn, .keep = keepFn, .draft = draft_fns.draftFn, .prepare_features = features.prepare, .features = features.rows, .draft_capacity = draft_fns.capacityFn, .probabilities = draft_fns.probabilitiesFn, .tree = draft_fns.treeFn, .release = releaseFn, .reports_fill = true } };
     }
 
     /// What the round loop reads at setup: up to TF_Q27_DRAFT_SLOTS streams draft trees; every stream verifies copies.
@@ -185,7 +196,7 @@ pub const Metal = struct {
         const narrow: usize = @min(b.window, b.timed);
         // routed experts make a drafted window read most expert weights: plain rounds compete with drafted depths
         const routed = b.runner.model.config.moe();
-        return .{ .exact_width = if (drafting or shared or lone_copies) b.window else 1, .mtp = drafting, .speculate = drafting, .speculate_early = false, .drafts = b.nodes, .draft_probabilities = true, .plain_guard = routed, .window_costs = b.costs[0..narrow], .shared_costs = b.costs[narrow..b.timed], .hidden_rows = shared, .streams_exact = true, .batch_rows = if (shared) batch_rows else b.window, .max_streams = b.runner.slots, .lone_copies = lone_copies, .context_copies = lone_copies, .allocate_shared_drafts = drafting, .draft_streams = drafting and b.draft_slots > 1 };
+        return .{ .exact_width = if (drafting or shared or lone_copies) b.window else 1, .mtp = drafting, .speculate = drafting, .speculate_early = false, .drafts = b.nodes, .draft_probabilities = true, .plain_guard = routed, .window_costs = b.costs[0..narrow], .shared_costs = b.costs[narrow..b.timed], .hidden_rows = shared, .streams_exact = true, .batch_rows = if (shared) @min(batch_rows, b.runner.model.frame.capacity) else b.window, .max_streams = b.runner.slots, .lone_copies = lone_copies, .context_copies = lone_copies, .allocate_shared_drafts = drafting, .draft_streams = drafting and b.draft_slots > 1 };
     }
 
     /// The slot holding `s`.
@@ -389,6 +400,7 @@ pub const Metal = struct {
     /// A verify whose rows all stayed keeps them before anything else (keep is called only to drop rows).
     pub fn settle(b: *Metal) !void {
         try b.settleRound();
+        try b.runner.settleKeep();
         if (b.draft) |d| try d.generation.settle();
     }
 
@@ -411,24 +423,198 @@ pub const Metal = struct {
         slots.promoteDue(b);
         const slot = try slots.bind(b, s);
         errdefer b.owners[slot] = null;
+        b.first_picks[slot] = null;
+        b.first_logit_row[slot] = null;
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
         try b.prefillSlot(s, slot);
     }
 
+    /// Prefill several short fresh prompts in one or more batched GPU passes (`Head.lasts`), bit-exact to serial prefill.
+    fn prefillManyFn(ptr: *anyopaque, ss: []const *lanes.Stream) anyerror!bool {
+        const b = self(ptr);
+        const r = b.runner;
+        if (ss.len < 2 or ss.len > r.slots or b.sn_features or b.external or b.vision != null or r.reduce != null) return false;
+        if (r.failed or (b.draft != null and b.draft.?.model.backend.failed)) return false;
+        if (b.owners[0] == null and b.standing.tokens.len >= 32) {
+            switch (b.standing.plan(ss[0].prompt(), ss[0].decode_spans, 0)) {
+                .none => {},
+                .here => |n| if (n >= 32) return false,
+                .back => |n| if (n >= 32) return false,
+            }
+        }
+        const cap: usize = r.model.frame.capacity;
+        var all_greedy = true;
+        var total_all: usize = 0;
+        for (ss) |s| {
+            const ids = s.prompt();
+            if (ids.len == 0 or ids.len > cap or ids.len + s.max_new + b.window > r.capacity) return false;
+            if (s.images.len > 0 or s.decode_spans.len > 0 or s.chunks.len > 0 or s.reuse.marks.len > 0) return false;
+            if (s.prompt_logprobs != null or s.yields() or s.isCancelled() or b.fills.contains(s)) return false;
+            if (s.reuse.saved != null and s.reuse.at >= 32) return false;
+            if (s.sampling != null or s.grammar != null) all_greedy = false;
+            total_all += ids.len;
+        }
+        // Non-greedy streams read their logits row later in firstFn/firstMaskedFn, so they must fit in one pass.
+        if (!all_greedy and (total_all > cap or ss.len > q.gpu_frame.logit_rows)) return false;
+        b.settle() catch return false;
+        b.dropRound();
+        slots.promoteDue(b);
+        var free_count: usize = 0;
+        for (b.owners[0..r.slots]) |o| free_count += @intFromBool(o == null);
+        if (free_count < ss.len) return false;
+
+        var bound_slots: [max_streams]u32 = undefined;
+        var bound_n: usize = 0;
+        errdefer for (bound_slots[0..bound_n]) |sl| {
+            b.first_picks[sl] = null;
+            b.first_logit_row[sl] = null;
+            r.release(sl, false);
+            b.owners[sl] = null;
+        };
+        for (ss) |s| {
+            const sl = slots.bind(b, s) catch return false;
+            bound_slots[bound_n] = sl;
+            bound_n += 1;
+            b.first_picks[sl] = null;
+            b.first_logit_row[sl] = null;
+        }
+        const pool = mtl.objc.Pool.push();
+        defer pool.pop();
+        for (ss, bound_slots[0..bound_n]) |s, sl| {
+            r.rope[sl] = .{};
+            if (sl == 0) {
+                b.standing.deinit(b.gpa);
+                if (b.draft) |d| try d.reset() else try r.reset(0);
+            } else {
+                try r.reset(sl);
+                if (b.draft) |d| if (b.contexts[sl]) |x| try x.reset(d.model.graph.config);
+            }
+            try r.admit(sl, @intCast(s.prompt().len));
+            s.cached = 0;
+            s.fill_at.store(0, .monotonic);
+        }
+
+        const paused = tf.gpu_profile.pause(r.trace);
+        defer paused.end();
+        const max_chunk_streams = @min(ss.len, q.gpu_frame.logit_rows);
+        var parents = try b.gpa.alloc(i32, cap);
+        defer b.gpa.free(parents);
+        var gather_idx = try b.gpa.alloc(u32, batch_rows);
+        defer b.gpa.free(gather_idx);
+
+        var start: usize = 0;
+        while (start < ss.len) {
+            var end = start;
+            var chunk_rows: usize = 0;
+            while (end < ss.len and end - start < max_chunk_streams) {
+                const plen = ss[end].prompt().len;
+                if (end > start and chunk_rows + plen > cap) break;
+                chunk_rows += plen;
+                end += 1;
+            }
+            const chunk_n = end - start;
+            var inputs: [max_streams]q.round_plan.Input = undefined;
+            var row_at: usize = 0;
+            for (0..chunk_n) |ci| {
+                const s = ss[start + ci];
+                const sl = bound_slots[start + ci];
+                const ids = s.prompt();
+                const ps = parents[row_at..][0..ids.len];
+                for (ps, 0..) |*p, ri| p.* = @as(i32, @intCast(ri)) - 1;
+                inputs[ci] = .{ .slot = sl, .start = 0, .capacity = r.capacity, .ids = ids, .parents = ps };
+                row_at += ids.len;
+            }
+            var round = try Round.init(b.gpa, inputs[0..chunk_n], @intCast(r.model.config.conv_kernel), r.slots, @intCast(r.model.config.vocab));
+            defer round.deinit();
+
+            const last_idx = b.kept.slice(u32, chunk_n);
+            for (0..chunk_n) |ci| last_idx[ci] = round.firsts[ci] + @as(u32, @intCast(ss[start + ci].prompt().len - 1));
+
+            r.model.kernels.prompt = true;
+            defer r.model.kernels.prompt = false;
+            r.last_rows = .{ .buffer = b.kept };
+            r.last_count = @intCast(chunk_n);
+            defer {
+                r.last_rows = null;
+                r.last_count = 0;
+            }
+            b.rows = chunk_n;
+            var chunk_greedy = true;
+            for (ss[start..end]) |s| if (s.sampling != null or s.grammar != null) {
+                chunk_greedy = false;
+            };
+            std.debug.assert(r.tail == null);
+            if (chunk_greedy) r.tail = .{ .ptr = b, .encode = encodeArgmaxTail };
+            defer r.tail = null;
+
+            const before = r.gpu_seconds;
+            try r.advance(&round, .lasts);
+            if (chunk_greedy) {
+                var toks: [max_streams]u32 = undefined;
+                try b.picked(0, chunk_n, toks[0..chunk_n]);
+                for (0..chunk_n) |ci| b.first_picks[bound_slots[start + ci]] = toks[ci];
+            } else {
+                for (0..chunk_n) |ci| b.first_logit_row[bound_slots[start + ci]] = ci;
+            }
+            if (b.draft != null) {
+                try r.taps.complete();
+                const src = r.taps.source();
+                const out = b.gathered_taps.?;
+                for (0..chunk_n) |ci| {
+                    const sl = bound_slots[start + ci];
+                    const g = b.ringOf(sl).?;
+                    if (g.stride != @as(usize, src.width) * src.planes * 2) return error.BadTapGather;
+                    const plen = ss[start + ci].prompt().len;
+                    const first = round.firsts[ci];
+                    var done: usize = 0;
+                    while (done < plen) {
+                        const take = @min(plen - done, batch_rows);
+                        for (gather_idx[0..take], 0..) |*gi, j| gi.* = @intCast(first + done + j);
+                        try q.tap_gather.gather(src.buffer.contents()[0..src.buffer.length()], r.taps.capacity, r.taps.rows, src.width, src.planes, gather_idx[0..take], out.contents()[0..out.length()]);
+                        try g.absorb(out, 0, @intCast(take));
+                        done += take;
+                    }
+                    if (g.end.* != r.offsets[sl]) return error.BadDraftPosition;
+                }
+            }
+            for (0..chunk_n) |ci| {
+                const s = ss[start + ci];
+                const sl = bound_slots[start + ci];
+                const plen = s.prompt().len;
+                slots.charge(b, s, before);
+                lanes.prefill_widths.completed(b.gpa, s, plen);
+                s.fill_at.store(@intCast(plen), .monotonic);
+                r.settleSlot(sl);
+            }
+            start = end;
+        }
+        return true;
+    }
+
     fn firstFn(ptr: *anyopaque, s: *lanes.Stream, position: u64) anyerror!u64 {
         const b = self(ptr);
-        _ = try b.slotFor(s);
+        const slot = try b.slotFor(s);
+        if (b.first_picks[slot]) |tok| {
+            b.first_picks[slot] = null;
+            b.first_logit_row[slot] = null;
+            if (s.sampling == null) return b.push(tok);
+        }
+        const row = b.first_logit_row[slot] orelse 0;
+        b.first_logit_row[slot] = null;
         var token: [1]u32 = undefined;
-        try b.draw(s, 0, 1, &.{position}, &token, &.{}, false); // a reply's first token: no count yet
+        try b.draw(s, row, 1, &.{position}, &token, &.{}, false); // a reply's first token: no count yet
         return b.push(token[0]);
     }
 
     fn firstMaskedFn(ptr: *anyopaque, s: *lanes.Stream, position: u64, mask: []const u32) anyerror!u64 {
         const b = self(ptr);
-        _ = try b.slotFor(s);
+        const slot = try b.slotFor(s);
+        b.first_picks[slot] = null;
+        const row = b.first_logit_row[slot] orelse 0;
+        b.first_logit_row[slot] = null;
         var token: [1]u32 = undefined;
-        try b.draw(s, 0, 1, &.{position}, &token, mask, false);
+        try b.draw(s, row, 1, &.{position}, &token, mask, false);
         return b.push(token[0]);
     }
 
@@ -474,7 +660,7 @@ pub const Metal = struct {
             const rows = w.rows();
             const words = (r.model.config.vocab + 31) / 32;
             if (w.masks.len != 0 and w.masks.len != rows * words) return error.InvalidQwenMasks;
-            if (rows > b.window or total + rows > batch_rows) return error.WindowTooWide;
+            if (rows > b.window or total + rows > @min(batch_rows, r.model.frame.capacity)) return error.WindowTooWide;
             const ids = b.ids[total..][0..rows];
             ids[0] = w.pending;
             if (w.held > 0) b.heldChain(slot, ids[1..], w.pending) else @memcpy(ids[1..], w.tokens);
@@ -499,11 +685,11 @@ pub const Metal = struct {
         if (b.pass_profile and windows.len == 1) std.log.info("q27_offer width={d} rows={d} tree_nodes={d} copy_rows={d}", .{ b.window, total, b.from_tree, total - 1 - b.from_tree });
         b.pens.clear(); // each penalized window's rows: the reply, its pending token, then the row's own path
         for (windows, b.round.?.firsts) |w, first| try b.pens.stageWindow(b.gpa, w, b.ids[first + 1 ..][0 .. w.rows() - 1], first);
-        const fused = windows.len == 1 and b.windows[0] == 0 and b.draft != null and total > 1 and windows[0].stream.sampling == null and windows[0].masks.len == 0 and b.pens.len() == 0;
+        const fused = b.relax_tgap == 0 and windows.len == 1 and b.windows[0] == 0 and b.draft != null and total > 1 and windows[0].stream.sampling == null and windows[0].masks.len == 0 and b.pens.len() == 0;
         // every greedy window's rows from one argmax over the round; a sampled window draws on the host
         var greedy = false;
         for (windows) |w| greedy = greedy or (w.stream.sampling == null and w.masks.len == 0 and !w.stream.penalties.active());
-        const tail_argmax = r.model.config.looped and !fused and greedy and r.reduce == null;
+        const tail_argmax = !fused and greedy and r.reduce == null and (r.model.config.looped or !plain);
         std.debug.assert(r.tail == null);
         if (fused) r.tail = .{ .ptr = b, .encode = @import("qwen27_keep.zig").encodeTail } else if (tail_argmax) r.tail = .{ .ptr = b, .encode = encodeArgmaxTail };
         defer r.tail = null;
@@ -517,10 +703,98 @@ pub const Metal = struct {
         for (windows, out, b.round.?.firsts) |w, o, first| {
             const rows = w.rows();
             const pens = w.stream.penalties.active();
-            if (w.stream.sampling != null or w.masks.len > 0 or pens) try b.draw(w.stream, first, rows, w.positions, o.sampled, w.masks, pens) else try b.picked(first, rows, o.sampled);
+            if (w.stream.sampling != null or w.masks.len > 0 or pens) try b.draw(w.stream, first, rows, w.positions, o.sampled, w.masks, pens) else {
+                try b.picked(first, rows, o.sampled);
+                if (b.relax_tgap > 0 and rows > 1) b.relaxWindow(w, first, rows, o.sampled);
+            }
             @memcpy(o.drafts, b.ids[first + 1 ..][0 .. rows - 1]);
         }
         if (windows.len == 1) @memcpy(b.sampled[0..b.rows], out[0].sampled);
+    }
+
+    fn bf16f32(bits: u16) f32 {
+        return @bitCast(@as(u32, bits) << 16);
+    }
+
+    /// Opt-in relaxed greedy speculative verify: accept a tree child within `relax_tgap` logits of argmax.
+    fn relaxWindow(b: *const Metal, w: be.Window, first: usize, rows: usize, sampled: []u32) void {
+        const logits = b.runner.model.frame.get(.logits);
+        const vocab: usize = b.runner.model.config.vocab;
+        const words: [*]const u16 = @ptrCast(@alignCast(logits.buffer.contents() + logits.offset));
+        const parents = b.parents[first..][0..rows];
+        const ctx = w.stream.context.items;
+        // Track the accepted path prefix so anti-repetition checks include tokens accepted earlier in this tree.
+        var path_toks: [max_rows]u32 = undefined;
+        var path_len: [max_rows]usize = undefined;
+        path_toks[0] = b.ids[first];
+        path_len[0] = 1;
+        for (0..rows) |p| {
+            const best_tok = sampled[p];
+            if (best_tok >= vocab) continue;
+            const row_w = words + (first + p) * vocab;
+            const best_val = bf16f32(row_w[best_tok]);
+            var exact_match = false;
+            var best_cand: ?u32 = null;
+            var best_cand_val: f32 = -std.math.inf(f32);
+            for (p + 1..rows) |j| {
+                if (parents[j] != @as(i32, @intCast(p))) continue;
+                const cand = b.ids[first + j];
+                if (cand == best_tok) {
+                    exact_match = true;
+                    break;
+                }
+                if (cand >= vocab) continue;
+                const v = bf16f32(row_w[cand]);
+                if (v >= best_val - b.relax_tgap and v > best_cand_val) {
+                    best_cand_val = v;
+                    best_cand = cand;
+                }
+            }
+            if (exact_match) continue;
+            const cand = best_cand orelse continue;
+            if (b.relax_norep > 0 and ctx.len >= 3) {
+                // Reconstruct the 3 tokens immediately preceding `cand` (context + path up to `p`).
+                var hist: [max_rows + 3]u32 = undefined;
+                var hlen: usize = 0;
+                const keep_ctx = @min(ctx.len, 3);
+                for (ctx[ctx.len - keep_ctx ..]) |t| {
+                    hist[hlen] = t;
+                    hlen += 1;
+                }
+                // Walk ancestors of p (skipping root if ctx already ends with pending)
+                var rev: [max_rows]u32 = undefined;
+                var rlen: usize = 0;
+                var cur: i32 = @intCast(p);
+                while (cur > 0) {
+                    rev[rlen] = b.ids[first + @as(usize, @intCast(cur))];
+                    rlen += 1;
+                    cur = parents[@intCast(cur)];
+                }
+                while (rlen > 0) {
+                    rlen -= 1;
+                    hist[hlen] = rev[rlen];
+                    hlen += 1;
+                }
+                if (hlen >= 3) {
+                    const a0 = hist[hlen - 3];
+                    const a1 = hist[hlen - 2];
+                    const a2 = hist[hlen - 1];
+                    const start_i = ctx.len -| b.relax_norep;
+                    var rep = false;
+                    var k = start_i;
+                    while (k + 3 < ctx.len) : (k += 1) {
+                        if (ctx[k] == a0 and ctx[k + 1] == a1 and ctx[k + 2] == a2 and ctx[k + 3] == cand) {
+                            rep = true;
+                            break;
+                        }
+                    }
+                    if (rep) continue;
+                }
+            }
+            sampled[p] = cand;
+        }
+        _ = &path_toks;
+        _ = &path_len;
     }
 
     /// How many drafts are the held tree's first nodes with their own parents (0: copies, fills or a chain).

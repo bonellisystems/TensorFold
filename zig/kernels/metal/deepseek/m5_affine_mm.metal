@@ -501,15 +501,16 @@ inline void am_scatter(thread const frag<float> (&acc)[TM][2], device TF_OUT_T* 
 }
 
 template <int TM>
-inline void am_store(thread const frag<float> (&acc)[TM][2], device TF_OUT_T* out, int N, int live, short2 home) {
+inline void am_store(thread const frag<float> (&acc)[TM][2], device TF_OUT_T* out, int N, int live, int live_cols, short2 home) {
+  if (live_cols <= 0) return;
   TF_UNROLL
   for (short i = 0; i < TM; i++) {
     TF_UNROLL
     for (short j = 0; j < 2; j++) {
-      if (live == 16 * TM) {
+      if (live == 16 * TM && live_cols >= 32) {
         frag_put(acc[i][j], out, N, 16 * i, 16 * j, home);
       } else {
-        frag_put_in(acc[i][j], out, N, 16 * i, 16 * j, home, live, 32);
+        frag_put_in(acc[i][j], out, N, 16 * i, 16 * j, home, live, live_cols);
       }
     }
   }
@@ -567,12 +568,14 @@ inline void am_block(const device AM_T* x, int ldx, const device float* xs, int 
                      int ldy, int col, long wrow0, const device uint32_t* w, const device AM_S_T* scales,
                      const device bfloat* biases, device TF_OUT_T* y, threadgroup AM_T* tile, threadgroup float* sb,
                      uint sg, uint lane, const device float* xa, const device int32_t* dst = nullptr,
-                     const device int32_t* order = nullptr, int topk = 1, int kw = 0, int k0 = 0, bool wide = false) {
+                     const device int32_t* order = nullptr, int topk = 1, int kw = 0, int k0 = 0, bool wide = false,
+                     int col_limit = 64) {
   const int KW = kw > 0 ? kw : K; // the weight rows' whole depth, of which this call takes K from k0 (a stretch)
   constexpr int SM = BM / 2;
   constexpr int TM = SM / 16;
   const int t = int(sg) * 32 + int(lane);
   const int tm = SM * int(sg / 2), tn = 32 * int(sg % 2), live = clamp(rows - tm, 0, SM);
+  const int live_cols = clamp(col_limit - tn, 0, 32);
   const long wrow = wrow0 + t / 2;
   const short2 home = frag_home(ushort(lane));
   const AmRows<TM> starts = am_rows<TM>(x, ldx, xs, ldxs, row, rows, tm, home, order, topk, xa);
@@ -584,11 +587,11 @@ inline void am_block(const device AM_T* x, int ldx, const device float* xs, int 
   if (dst != nullptr) {
     if (live > 0) am_scatter<TM>(acc, y, dst + row + tm, ldy, col + tn, live, home);
   } else {
-    am_store<TM>(acc, y + long(row + tm) * ldy + col + tn, ldy, live, home);
+    am_store<TM>(acc, y + long(row + tm) * ldy + col + tn, ldy, live, live_cols, home);
   }
 }
 
-// y [rows, n] = x [rows, k] W^T, n a multiple of 64: 64x64 tiles, a batch along tg.z (MmStrides).
+// y [rows, n] = x [rows, k] W^T: 64x64 tiles (clamped at a.n when unaligned), a batch along tg.z (MmStrides).
 [[kernel]] void tf_affine_mm(const device AM_T* X [[buffer(0)]], const device uint32_t* W [[buffer(1)]],
                              const device AM_S_T* S [[buffer(2)]], const device bfloat* B [[buffer(3)]],
                              const device float* XS [[buffer(4)]], constant MmArgs& a [[buffer(5)]],
@@ -606,7 +609,7 @@ inline void am_block(const device AM_T* x, int ldx, const device float* xs, int 
 #else
                nullptr,
 #endif
-               nullptr, nullptr, 1, st.depth, st.depth > 0 ? b * a.k : 0);
+               nullptr, nullptr, 1, st.depth, st.depth > 0 ? b * a.k : 0, false, min(64, a.n - col));
 }
 
 #define TF_GATHER(BM)                                                                                                   \
