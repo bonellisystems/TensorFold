@@ -178,15 +178,28 @@ pub var counted_tiles = true;
 /// A wide round's tensor-unit projections go in depth stretches (TF_DS_NO_SPLIT: whole, a tile's 80 to 128 steps in a row).
 pub var split_depth = true;
 /// What a tile's 64-deep step costs in a row (us, measured: wo_b's 128 steps 195 us), and the bytes a us the GPU
-/// reads or writes (945 GB/s, measured): what `Enc.stretches` balances (TF_DS_SPLIT_STEP_US).
+/// reads or writes (1,070 GB/s cold DRAM, measured on M5 Ultra): what `Enc.stretches` balances (TF_DS_SPLIT_STEP_US).
 pub var step_us: f64 = 1.6;
-const memory_bytes_us: f64 = 945e3;
+const memory_bytes_us: f64 = 1070e3;
 /// Lossy, off unless TF_DS_REROUTE=keep,among,rows (pico-dgx-ds4's DSGB10_OEA): in a round of two streams or more and
 /// at least `reroute_rows` rows, a row keeps its first `reroute_keep` experts and its other picks prefer experts some
 /// row of the round keeps, among its first `reroute_among` by rank: fewer distinct experts a layer, another output.
 pub var reroute_keep: u32 = 0;
 pub var reroute_among: u32 = 12;
 pub var reroute_rows: usize = 9;
+/// Lossy opt-in (TF_DS_MOE_PRUNE=tau,mink,sing_tau,sing_mink,row0): singleton-aware solo MoE tail pruning.
+pub var prune_on = false;
+pub var prune_tau: f32 = 0.0;
+pub var prune_mink: u32 = 6;
+pub var prune_sing_tau: f32 = 0.0;
+pub var prune_sing_mink: u32 = 6;
+pub var prune_row0: u32 = 0;
+/// Lossy opt-in (TF_DS_MOE_PRUNE_WIDE=tau,mink,sing_tau,sing_mink): wide shared-round MoE tail pruning.
+pub var prune_wide_on = false;
+pub var prune_wide_tau: f32 = 0.0;
+pub var prune_wide_mink: u32 = 6;
+pub var prune_wide_sing_tau: f32 = 0.0;
+pub var prune_wide_sing_mink: u32 = 6;
 /// A forward goes to the GPU in parts, the first after layer 0: the GPU runs while the host gathers the engram rows
 /// and encodes the later layers (16 streams: 1.9 ms of lookups and 1.4 ms of encoding a forward; TF_DS_ONE_COMMIT).
 pub var commit_early = true;
@@ -234,7 +247,7 @@ pub var router_rows: usize = 64;
 /// a chunk past a row's window and visible picks adds zeros to the merge's sums, so the outputs are the same bits.
 pub var live_chunks = true;
 /// Draft rows (five a stream) from which a wide engine's draft round takes the tensor units.
-pub var wide_draft_rows: usize = 40;
+pub var wide_draft_rows: usize = 16;
 
 /// A prompt pass's decoder layers (`st.dec_first` on) run once over a tail of rows, where the pass ends or keeps a state
 /// (`runEncoder`, `runTail`), not over every row of every chunk: they hold only their window keys, so the result is
@@ -284,13 +297,19 @@ pub const Enc = struct {
         return self.m.kernels.naxPipes(.{ .bits = w.bits, .group = @intCast(w.group) });
     }
 
-    /// The int8 tensor-unit pipelines for a dense `w` (8-bit codes, groups of 64; not the head) when the kernels
-    /// loaded them and `rows` of x fit a half of the scratch: x goes there as int8 with a scale a 64 columns.
+    /// The int8 tensor-unit pipelines for a dense `w` (8-bit or opt-in 4-bit codes, groups of 64; not the head) when
+    /// the kernels loaded them and `rows` of x fit a half of the scratch: x goes there as int8 with a scale a 64 columns.
     fn nax8(self: Enc, w: row.Weights, rows: usize, fp32: bool) ?am.Pipes {
-        if (!self.units or w.fp4 or w.bits != 8 or w.group != 64 or w.n >= c.vocab) return null;
+        if (!self.units or w.fp4 or w.group != 64 or w.n >= c.vocab) return null;
         if (rows * w.k > self.s.dq.length() / 2) return null;
-        if (w.sym) return if (fp32) self.m.kernels.nax_s8_f32 else self.m.kernels.nax_s8;
-        return if (fp32) self.m.kernels.nax_d8_f32 else self.m.kernels.nax_d8;
+        if (w.bits == 8) {
+            if (w.sym) return if (fp32) self.m.kernels.nax_s8_f32 else self.m.kernels.nax_s8;
+            return if (fp32) self.m.kernels.nax_d8_f32 else self.m.kernels.nax_d8;
+        }
+        if (w.bits == 4) {
+            return if (fp32) self.m.kernels.nax_d4_f32 else self.m.kernels.nax_d4;
+        }
+        return null;
     }
 
     /// The columns a scale of x for `nax8`'s form of `w`: the weights' own group, or the symmetric form's 256.
@@ -611,6 +630,21 @@ pub const Enc = struct {
                     am.denseBatch(self.ep.*, p8 orelse p, if (p8 != null) xq else xr, sums, matrix(x.one), Ref{ .buf = s.oa }, @intCast(rows), c.o_groups, .{ .x_row = g * c.group_in, .y_row = g * c.o_rank, .sums_row = g, .x_batch = c.group_in, .y_batch = c.o_rank, .sums_batch = 1, .w_batch = c.o_rank });
                     return;
                 };
+                if (!x.one.fp4 and x.one.sum == .f32 and (x.one.bits == 4 or x.one.bits == 8) and x.one.n % 4 == 0) {
+                    skipping = skips("indexed");
+                    if (skipped()) return;
+                    const pipe_woa = if (x.one.bits == 8) self.m.kernels.rows.woa_q8 else self.m.kernels.rows.woa_q4;
+                    const dims = [6]i32{ @intCast(x.one.k), @intCast(x.one.n), @intCast(x.one.group), @intCast(rows), c.o_groups, 1 };
+                    self.ep.*.setPipeline(pipe_woa);
+                    self.buf(s.o, 0, 0);
+                    self.buf(x.one.w, x.one.w_off, 1);
+                    self.buf(x.one.scales, x.one.s_off, 2);
+                    self.buf(x.one.biases, x.one.b_off, 3);
+                    self.ep.*.setBytes(std.mem.asBytes(&dims), 4);
+                    self.buf(s.oa, 0, 5);
+                    self.groups(.{ x.one.n / 4, c.o_groups, (rows + 7) / 8 }, .{ 64, 1, 1 });
+                    return;
+                }
                 self.indexed(x, rows * c.o_groups, s.o, s.wo_ids, s.oa);
             },
         }
@@ -1007,11 +1041,14 @@ fn runSegs(m: *Model, s: *st.Scratch, segs: []const Seg, head: Head, dump: ?Dump
         for (s.ids.slice(u32, g.r0 + n)[g.r0..], g.tokens) |*d, t| d.* = t;
         for (s.pos.slice(i32, g.r0 + n)[g.r0..], 0..) |*p, i| p.* = @intCast(base + i);
         if (!ready) g.cache.engram_ids.shrinkRetainingCapacity(base);
+        if (g.cache.emitted.items.len > base) g.cache.emitted.shrinkRetainingCapacity(base);
+        while (g.cache.emitted.items.len < base) g.cache.emitted.appendAssumeCapacity(0xFFFFFFFF);
         for (g.tokens, s.img.slice(i32, g.r0 + n)[g.r0..], s.img_code.slice(i32, g.r0 + n)[g.r0..], 0..) |t, *flag, *code, i| {
             code.* = Vis.code(vis, base + i);
             flag.* = @intFromBool(code.* != -1);
             images = images or code.* != -1;
             if (!ready) g.cache.engram_ids.appendAssumeCapacity(m.engram.compress(t, code.* == -1)); // image rows end every n-gram
+            g.cache.emitted.appendAssumeCapacity(t);
         }
     }
     // the engram rows (layers 1 and 14 read them): gathered on the host once the first layer is on the GPU, when the

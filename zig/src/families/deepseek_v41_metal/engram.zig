@@ -114,22 +114,52 @@ pub const Engram = struct {
 
     /// Rows `first..first + count` of a call into `dsts`: all their pages asked for first (madvise), then dequantized.
     pub fn gatherRows(self: *const Engram, ids: []const i32, first: usize, count: usize, dsts: [c.engram_layers.len][]u16) !void {
+        if (count >= 64) {
+            const n_threads: usize = @min(16, count / 32);
+            var threads: [16]std.Thread = undefined;
+            var errs: [16]bool = @splat(false);
+            const each = (count + n_threads - 1) / n_threads;
+            var spawned: usize = 0;
+            for (0..n_threads) |ti| {
+                const lo = ti * each;
+                const hi = @min(count, lo + each);
+                if (lo >= hi) break;
+                threads[spawned] = std.Thread.spawn(.{}, gatherRange, .{ self, ids, first, lo, hi, dsts, &errs[spawned] }) catch {
+                    try self.gatherSlice(ids, first, lo, hi, dsts);
+                    continue;
+                };
+                spawned += 1;
+            }
+            for (threads[0..spawned]) |th| th.join();
+            for (errs[0..spawned]) |bad| if (bad) return error.EngramRowOutOfRange;
+            return;
+        }
+        try self.gatherSlice(ids, first, 0, count, dsts);
+    }
+
+    fn gatherRange(self: *const Engram, ids: []const i32, first: usize, lo: usize, hi: usize, dsts: [c.engram_layers.len][]u16, bad: *bool) void {
+        self.gatherSlice(ids, first, lo, hi, dsts) catch {
+            bad.* = true;
+        };
+    }
+
+    fn gatherSlice(self: *const Engram, ids: []const i32, first: usize, lo: usize, hi: usize, dsts: [c.engram_layers.len][]u16) !void {
         const page = std.heap.pageSize();
         if (!resident.load(.monotonic)) for (0..c.engram_layers.len) |e| {
             const t = self.tables[e];
-            for (0..count) |r| {
+            for (lo..hi) |r| {
                 var rows: [c.engram_cols]u64 = undefined;
                 self.rowsAt(e, ids, first + r, &rows);
                 for (rows) |row| {
                     if (row >= t.count) return error.EngramRowOutOfRange;
                     const at = @intFromPtr(t.row(row).ptr);
-                    const lo = std.mem.alignBackward(usize, at, page);
-                    const hi = std.mem.alignForward(usize, at + c.engram_row, page);
-                    _ = std.c.madvise(@ptrFromInt(lo), hi - lo, std.c.MADV.WILLNEED);
+                    const p_lo = std.mem.alignBackward(usize, at, page);
+                    const p_hi = std.mem.alignForward(usize, at + c.engram_row, page);
+                    _ = std.c.madvise(@ptrFromInt(p_lo), p_hi - p_lo, std.c.MADV.WILLNEED);
                 }
             }
         };
-        for (0..c.engram_layers.len) |e| for (0..count) |r| {
+        for (0..c.engram_layers.len) |e| for (lo..hi) |r| {
             try self.gather(e, ids, first + r, dsts[e][r * c.engram_cols * c.engram_dim ..][0 .. c.engram_cols * c.engram_dim]);
         };
     }

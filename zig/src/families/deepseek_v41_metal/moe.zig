@@ -13,6 +13,7 @@ const am = @import("m5_affine_mm.zig");
 
 const RouteArgs = extern struct { experts: i32, topk: i32, scale: f32 };
 const RerouteArgs = extern struct { experts: i32, topk: i32, scale: f32, keep: i32, among: i32, rows: i32 };
+const PruneArgs = extern struct { rows: i32, topk: i32, experts: i32, mink: i32, sing_mink: i32, row0: i32, tau: f32, sing_tau: f32, scale: f32 };
 const GluArgs = extern struct { width: i32, weighted: i32, limit: f32 };
 const SortArgs = extern struct { slots: i32, experts: i32, few: i32 = 0, bm_a: i32 = 0, cols_a: i32 = 0, bm_b: i32 = 0, cols_b: i32 = 0 };
 const GroupArgs = extern struct { slots: i32, experts: i32, nx1: i32, nx2: i32, single: i32, most: i32 = 0 };
@@ -57,7 +58,7 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
     // a shared round re-routed (lossy, TF_DS_REROUTE): ranks first, then each row's picks against the round's core
     const reroute = fwd.reroute_keep > 0 and topk == c.topk and !x.prompts and x.segs.len > 1 and rows >= fwd.reroute_rows and experts <= 1024;
     if (reroute) {
-        const ra = RerouteArgs{ .experts = @intCast(experts), .topk = @intCast(topk), .scale = c.route_scale, .keep = @intCast(fwd.reroute_keep), .among = @intCast(@max(topk, @min(fwd.reroute_among, 16))), .rows = @intCast(rows) };
+        const ra = RerouteArgs{ .experts = @intCast(experts), .topk = @intCast(topk), .scale = c.route_scale, .keep = @intCast(fwd.reroute_keep), .among = @intCast(@max(topk, @min(fwd.reroute_among, 24))), .rows = @intCast(rows) };
         x.pipe("ds_route_rank");
         x.buf(s.router, 0, 0);
         x.tensor(mo.bias, 1);
@@ -75,6 +76,21 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
         x.args(ra, 4);
         x.threads(.{ rows, 1, 1 }, .{ @min(rows, 64), 1, 1 });
     } else route(x, mo, topk, experts);
+    // Opt-in lossy singleton-aware MoE tail pruning (solo decode or wide shared rounds, never on prompt chunks)
+    const do_prune_solo = fwd.prune_on and !x.units and !x.prompts and topk == c.topk and experts <= 1024;
+    const do_prune_wide = fwd.prune_wide_on and x.units and x.segs.len > 1 and !x.prompts and topk == c.topk and experts <= 1024;
+    const pruned = do_prune_solo or do_prune_wide;
+    if (pruned) {
+        const pa = if (do_prune_solo)
+            PruneArgs{ .rows = @intCast(rows), .topk = @intCast(topk), .experts = @intCast(experts), .mink = @intCast(fwd.prune_mink), .sing_mink = @intCast(fwd.prune_sing_mink), .row0 = @intCast(fwd.prune_row0), .tau = fwd.prune_tau, .sing_tau = fwd.prune_sing_tau, .scale = c.route_scale }
+        else
+            PruneArgs{ .rows = @intCast(rows), .topk = @intCast(topk), .experts = @intCast(experts), .mink = @intCast(fwd.prune_wide_mink), .sing_mink = @intCast(fwd.prune_wide_sing_mink), .row0 = 1, .tau = fwd.prune_wide_tau, .sing_tau = fwd.prune_wide_sing_tau, .scale = c.route_scale };
+        x.pipe("ds_route_prune");
+        x.buf(s.route_pick, 0, 0);
+        x.buf(s.route_weight, 0, 1);
+        x.args(pa, 2);
+        x.groups(.{ 1, 1, 1 }, .{ 256, 1, 1 });
+    }
     if (side) {
         x.with();
         gluTo(x, rows, false, s.route_weight, s.sh_gate, s.sh_up, s.sh_act);
@@ -196,6 +212,14 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
             x.with();
             x.grouped(mo.w2, slots, s.gate, s.units, s.experts, true);
         }
+        if (pruned) {
+            x.with();
+            x.pipe("ds_zero_skipped");
+            x.buf(s.route_pick, 0, 0);
+            x.buf(s.experts, 0, 1);
+            x.args([2]i32{ @intCast(experts), c.hidden }, 2);
+            x.threads(.{ c.hidden / 4, slots, 1 }, .{ 64, 1, 1 });
+        }
     } else if (fwd.group_experts and rows > 1 and experts <= 1024 and mo.w1.one.n == mo.w3.one.n) {
         // a window's (or several streams') slots grouped by expert: the slots that share one read its weights once
         groupUnits(x, mo, s.route_pick, 0, slots, experts, fwd.group_single, 0);
@@ -208,6 +232,14 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
         }
         glu(x, slots, true);
         x.grouped(mo.w2, slots, s.act, s.units, s.experts, true);
+        if (pruned) {
+            x.with();
+            x.pipe("ds_zero_skipped");
+            x.buf(s.route_pick, 0, 0);
+            x.buf(s.experts, 0, 1);
+            x.args([2]i32{ @intCast(experts), c.hidden }, 2);
+            x.threads(.{ c.hidden / 4, slots, 1 }, .{ 64, 1, 1 });
+        }
     } else {
         x.indexed(mo.w1, slots, s.normed, s.route_pick, s.gate);
         x.with();

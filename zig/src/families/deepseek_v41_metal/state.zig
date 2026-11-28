@@ -92,6 +92,8 @@ pub const Cache = struct {
     proj_score: [c.kv_sources.len]?mtl.Buffer,
     /// Compressed token ids by position, for the engram hashes.
     engram_ids: std.ArrayList(i32) = .empty,
+    /// Raw token history by position (for TF_DS_RELAX anti-repetition guard).
+    emitted: std.ArrayList(u32) = .empty,
     logits: mtl.Buffer,
     /// With the DSpark head: each stage's window keys of the target's positions (bf16 [ring, 512] by position).
     stage_rings: ?[c.stages]mtl.Buffer = null,
@@ -128,6 +130,7 @@ pub const Cache = struct {
             }
         }
         try out.engram_ids.ensureTotalCapacity(gpa, capacity);
+        try out.emitted.ensureTotalCapacity(gpa, capacity);
         if (drafts) {
             var rings: [c.stages]mtl.Buffer = undefined;
             for (&rings) |*r| r.* = try out.memory.alloc(ring * c.head_dim * 2);
@@ -137,6 +140,7 @@ pub const Cache = struct {
     }
 
     pub fn deinit(self: *Cache) void {
+        self.emitted.deinit(self.gpa);
         self.engram_ids.deinit(self.gpa);
         self.memory.deinit();
     }
@@ -290,8 +294,8 @@ pub const Scratch = struct {
         out.wo_ids = try m.alloc(rows * c.o_groups * 4);
         for (out.wo_ids.slice(u32, rows * c.o_groups), 0..) |*v, i| v.* = @intCast(i % c.o_groups);
         out.route_weight = try m.alloc(slots * 4);
-        out.route_rank = try m.alloc(rows * 16 * 4);
-        out.route_score = try m.alloc(rows * 16 * 4);
+        out.route_rank = try m.alloc(rows * 24 * 4);
+        out.route_score = try m.alloc(rows * 24 * 4);
         out.units = try m.alloc(@import("m5_row_projection.zig").unitsWords(slots) * 4);
         out.gate = try m.alloc(slots * c.moe_inter * 2);
         out.up = try m.alloc(slots * c.moe_inter * 2);
@@ -306,7 +310,7 @@ pub const Scratch = struct {
         const quantized: usize = if (@import("kernels.zig").int8_experts) @max(rows * c.hidden, slots * c.moe_inter) else 0;
         out.xq = try m.alloc(quantized);
         out.xa = try m.alloc(quantized / 32 * 4);
-        const dense_q: usize = if (@import("kernels.zig").int8_dense) 2 * rows * c.o_groups * c.group_in else 0;
+        const dense_q: usize = if (@import("kernels.zig").int8_dense or @import("kernels.zig").int8_dense4) 2 * rows * c.o_groups * c.group_in else 0;
         out.dq = try m.alloc(dense_q);
         out.da = try m.alloc(dense_q / 64 * 4);
         for (&out.engram_rows) |*set| for (set) |*b| {

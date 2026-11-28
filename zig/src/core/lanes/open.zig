@@ -38,7 +38,7 @@ fn addNoted(e: *Engine, s: *Stream, hook: ?be.Committed, done: ?*bool) !void {
 pub const Reach = enum { rule, head };
 
 /// Streams a backend prefills in one pass at most.
-pub const max_together = 16;
+pub const max_together = 32;
 
 /// `add` for several streams, in one pass when the backend takes them; `errs[i]`: its error; `done[i]`: its prompt ran.
 pub fn addStreams(e: *Engine, ss: []const *Stream, errs: []?anyerror, done: []bool) void {
@@ -59,10 +59,10 @@ pub fn addStreams(e: *Engine, ss: []const *Stream, errs: []?anyerror, done: []bo
     };
 }
 
-/// Whether `s` may join a batched prompt pass beside chunked fills: short, text only, nothing kept to resume from.
+/// Whether `s` may join a batched prompt pass beside chunked fills: short, text only, no substantial prefix kept to resume from.
 pub fn batchable(e: *const Engine, s: *const Stream) bool {
     const n = e.backend.vtable.many_rows;
-    return n > 0 and s.prompt_len <= n and s.images.len == 0 and s.reuse.saved == null;
+    return n > 0 and s.prompt_len <= n and s.images.len == 0 and (s.reuse.saved == null or s.reuse.at < 32);
 }
 
 fn addEach(e: *Engine, ss: []const *Stream, errs: []?anyerror, done: []bool) void {

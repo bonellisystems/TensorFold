@@ -20,6 +20,7 @@ pub const names = [_][:0]const u8{
     "ds_gemv_cols_bf_f32",   "ds_group_units",  "ds_touch",        "ds_sum_segs",
     "ds_route_rank",        "ds_route_shared", "ds_gemv_row_bf_f32", "ds_hc_step",          "ds_hc_split",
     "ds_argmax",            "ds_take_rows",    "ds_copy_rows",     "ds_iota",
+    "ds_markov_batch",      "ds_markov_pick_batch", "ds_route_prune", "ds_zero_skipped",
 };
 
 /// A prompt chunk's routed experts in int8 (x a 32 columns and the codes as int8, int32 sums); set before loading.
@@ -36,6 +37,8 @@ pub var fold_cols: u16 = 256;
 /// columns, the codes as int8 (q - 128), int32 sums a group. On for a pack with the release's fp4 experts (no control
 /// engine reads one, so its prompt path's rounding is this engine's to choose); TF_DS_DENSE8=0 or 1; set before loading.
 pub var int8_dense = false;
+/// Opt-in INT8 tensor-unit dense projections for 4-bit dense packs (TF_DS_DENSE4=1; e2e3-p4-h8 / efp4-p4-h8).
+pub var int8_dense4 = false;
 
 /// The bf16 parts a probability of the prompt attention goes in (v41_attend_nax.metal's AT_PARTS): 3, exact products
 /// (the control's sums); 1 for a pack with the release's fp4 experts (16% less of that kernel, the logits as near the
@@ -63,6 +66,9 @@ pub const Kernels = struct {
     /// The same for a matrix in the symmetric form (row_projection's `sym`): the sums run on over 256 columns.
     nax_s8: ?am.Pipes = null,
     nax_s8_f32: ?am.Pipes = null,
+    /// Opt-in INT8 tensor-unit pipelines for 4-bit dense projections (TF_DS_DENSE4=1).
+    nax_d4: ?am.Pipes = null,
+    nax_d4_f32: ?am.Pipes = null,
     /// A prompt chunk's attention on the tensor units (v41_attend_nax.metal); null without them.
     attend_nax: ?mtl.Pipeline = null,
     /// A check's kernels: the tensor units' multiply-accumulates alone, bf16 and int8 (TF_DS_LAT).
@@ -97,6 +103,8 @@ pub const Kernels = struct {
         if (self.nax_d8_f32) |pipes| for (pipes) |p| p.deinit();
         if (self.nax_s8) |pipes| for (pipes) |p| p.deinit();
         if (self.nax_s8_f32) |pipes| for (pipes) |p| p.deinit();
+        if (self.nax_d4) |pipes| for (pipes) |p| p.deinit();
+        if (self.nax_d4_f32) |pipes| for (pipes) |p| p.deinit();
         if (self.attend_nax) |p| p.deinit();
         for (self.nax_peak) |q| if (q) |p| p.deinit();
         if (self.index_nax) |p| p.deinit();
@@ -151,6 +159,8 @@ pub fn load(device: mtl.Device, config: *const cfg.Config, block_dense: [2]cfg.W
     out.nax_d8_f32 = null;
     out.nax_s8 = null;
     out.nax_s8_f32 = null;
+    out.nax_d4 = null;
+    out.nax_d4_f32 = null;
     out.attend_nax = null;
     out.index_nax = null;
     if (device.tensorUnits()) {
@@ -227,6 +237,10 @@ pub fn load(device: mtl.Device, config: *const cfg.Config, block_dense: [2]cfg.W
             out.nax_d8_f32 = try naxLoadAs(device, .{ .bits = 8, .group = 64, .glu = .weighted, .int8 = true, .int8_cols = 64, .out_f32 = true });
             out.nax_s8 = try naxLoadAs(device, .{ .bits = 8, .group = 64, .glu = .weighted, .int8 = true, .int8_cols = 64, .sym = true });
             out.nax_s8_f32 = try naxLoadAs(device, .{ .bits = 8, .group = 64, .glu = .weighted, .int8 = true, .int8_cols = 64, .sym = true, .out_f32 = true });
+        };
+        if (int8_dense4) for (widths[0..3]) |w| if (w.bits == 4 and w.group == 64 and out.nax_d4 == null) {
+            out.nax_d4 = try naxLoadAs(device, .{ .bits = 4, .group = 64, .glu = .weighted, .int8 = true, .int8_cols = 64 });
+            out.nax_d4_f32 = try naxLoadAs(device, .{ .bits = 4, .group = 64, .glu = .weighted, .int8 = true, .int8_cols = 64, .out_f32 = true });
         };
     }
     return out;

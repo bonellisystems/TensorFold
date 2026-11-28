@@ -16,14 +16,25 @@ inline float tf_rp_p2(int e) { return as_type<float>(uint(127 - e) << 23); }
 template <int BITS, bool BF16SUM>
 inline float tf_rp_load16(const device bfloat* x, thread float* xt) {
   float sum = 0.0f;
-  for (int i = 0; i < 16; i += 4) {
-    const bfloat a = x[i], b = x[i + 1], c = x[i + 2], d = x[i + 3];
-    if (BF16SUM) sum += float(bfloat(float(bfloat(float(bfloat(float(a) + float(b))) + float(c))) + float(d)));
-    else { sum += float(a); sum += float(b); sum += float(c); sum += float(d); }
-    xt[i] = BITS == 2 ? float(a) * tf_rp_p2(2 * i) : float(a);
-    xt[i + 1] = BITS == 4 ? float(b) / 16.0f : BITS == 2 ? float(b) * tf_rp_p2(2 * i + 2) : float(b);
-    xt[i + 2] = BITS == 4 ? float(c) / 256.0f : BITS == 2 ? float(c) * tf_rp_p2(2 * i + 4) : float(c);
-    xt[i + 3] = BITS == 4 ? float(d) / 4096.0f : BITS == 2 ? float(d) * tf_rp_p2(2 * i + 6) : float(d);
+  const device uint4* xv = (const device uint4*)x;
+  for (int h = 0; h < 2; h++) {
+    const uint4 w = xv[h];
+    for (int p = 0; p < 2; p++) {
+      const int i = 8 * h + 4 * p;
+      const uint u0 = w[2 * p], u1 = w[2 * p + 1];
+      const bfloat a = as_type<bfloat>(ushort(u0 & 0xffffu));
+      const bfloat b = as_type<bfloat>(ushort(u0 >> 16));
+      const bfloat c = as_type<bfloat>(ushort(u1 & 0xffffu));
+      const bfloat d = as_type<bfloat>(ushort(u1 >> 16));
+      if (BITS != 14) {
+        if (BF16SUM) sum += float(bfloat(float(bfloat(float(bfloat(float(a) + float(b))) + float(c))) + float(d)));
+        else { sum += float(a); sum += float(b); sum += float(c); sum += float(d); }
+      }
+      xt[i] = BITS == 2 ? float(a) * tf_rp_p2(2 * i) : float(a);
+      xt[i + 1] = BITS == 4 ? float(b) / 16.0f : BITS == 2 ? float(b) * tf_rp_p2(2 * i + 2) : float(b);
+      xt[i + 2] = BITS == 4 ? float(c) / 256.0f : BITS == 2 ? float(c) * tf_rp_p2(2 * i + 4) : float(c);
+      xt[i + 3] = BITS == 4 ? float(d) / 4096.0f : BITS == 2 ? float(d) * tf_rp_p2(2 * i + 6) : float(d);
+    }
   }
   return sum;
 }
@@ -37,10 +48,12 @@ inline void tf_rp_qdot16(const device uint8_t* w, const thread float (*xt)[16], 
     const uint v = *(const device uint*)w;
     for (int i = 0; i < 16; i++) q[i] = float(v & (3u << (2 * i)));
   } else if (BITS == 4) {
-    const device uint16_t* ws = (const device uint16_t*)w;
-    for (int i = 0; i < 4; i++) {
-      const int v = ws[i];
-      q[4 * i] = float(v & 0x000f); q[4 * i + 1] = float(v & 0x00f0); q[4 * i + 2] = float(v & 0x0f00); q[4 * i + 3] = float(v & 0xf000);
+    const uint2 vw = *(const device uint2*)w;
+    for (int h = 0; h < 2; h++) {
+      const uint u = vw[h];
+      const int v0 = int(u & 0xffffu), v1 = int(u >> 16);
+      q[8 * h + 0] = float(v0 & 0x000f); q[8 * h + 1] = float(v0 & 0x00f0); q[8 * h + 2] = float(v0 & 0x0f00); q[8 * h + 3] = float(v0 & 0xf000);
+      q[8 * h + 4] = float(v1 & 0x000f); q[8 * h + 5] = float(v1 & 0x00f0); q[8 * h + 6] = float(v1 & 0x0f00); q[8 * h + 7] = float(v1 & 0xf000);
     }
   } else if (BITS == 6) {
     for (int i = 0; i < 4; i++) {
@@ -65,20 +78,25 @@ inline void tf_rp_qdot16(const device uint8_t* w, const thread float (*xt)[16], 
       q[8 * i + 7] = float(hi >> 3);
     }
   } else if (BITS == 14) {
-    const device uint* ws = (const device uint*)w;
+    const uint2 ws = *(const device uint2*)w;
     for (int i = 0; i < 2; i++) {
       const uint v = ws[i];
       for (int j = 0; j < 8; j++) q[8 * i + j] = TF_FP4[(v >> (4 * j)) & 15u];
     }
   } else {
-    for (int i = 0; i < 16; i++) q[i] = float(w[i]);
+    const uint4 vw = *(const device uint4*)w;
+    for (int i = 0; i < 4; i++) {
+      const uchar4 b = as_type<uchar4>(vw[i]);
+      q[4 * i + 0] = float(b.x); q[4 * i + 1] = float(b.y); q[4 * i + 2] = float(b.z); q[4 * i + 3] = float(b.w);
+    }
   }
   for (int b = 0; b < MB; b++) {
     float accum = 0.0f;
     for (int i = 0; i < 4; i++)
       accum += (xt[b][4 * i] * q[4 * i] + xt[b][4 * i + 1] * q[4 * i + 1] +
                 xt[b][4 * i + 2] * q[4 * i + 2] + xt[b][4 * i + 3] * q[4 * i + 3]);
-    out[b] += scale * accum + sum[b] * bias;
+    if (BITS == 14) out[b] += scale * accum;
+    else out[b] += scale * accum + sum[b] * bias;
   }
 }
 
@@ -478,8 +496,13 @@ inline void tf_rp_rows_coded(const device uint8_t* w, const device uint8_t* cd, 
     sum[0] = tf_rp_load16<BITS, BF16SUM>(x0 + xl + k0, xt[0]);
     for (int j = 0; j < RPS; j++) {
       col[0] = acc[0][j];
-      const device bfloat* pr = tab + 2 * int(cd[j * KG]);
-      tf_rp_qdot16<1, BITS>(w + j * KB, xt, float(pr[0]), float(pr[1]), sum, col);
+      if (BITS == 14) {
+        const float scale = as_type<float>(uint(cd[j * KG]) << 23);
+        tf_rp_qdot16<1, BITS>(w + j * KB, xt, scale, 0.0f, sum, col);
+      } else {
+        const device bfloat* pr = tab + 2 * int(cd[j * KG]);
+        tf_rp_qdot16<1, BITS>(w + j * KB, xt, float(pr[0]), float(pr[1]), sum, col);
+      }
       acc[0][j] = col[0];
     }
     w += 512 * TF_RP_SB(BITS) / 8; cd += 512 / GS;
@@ -545,8 +568,13 @@ inline void tf_rp_rows_at_coded(const device uint8_t* w, const device uint8_t* c
     for (int b = 0; b < MB; b++) sum[b] = tf_rp_load16<BITS, BF16SUM>(x.x[b] + xl + k0, xt[b]);
     for (int j = 0; j < RPS; j++) {
       for (int b = 0; b < MB; b++) col[b] = acc[b][j];
-      const device bfloat* pr = tab + 2 * int(cd[j * KG]);
-      tf_rp_qdot16<MB, BITS>(w + j * KB, xt, float(pr[0]), float(pr[1]), sum, col);
+      if (BITS == 14) {
+        const float scale = as_type<float>(uint(cd[j * KG]) << 23);
+        tf_rp_qdot16<MB, BITS>(w + j * KB, xt, scale, 0.0f, sum, col);
+      } else {
+        const device bfloat* pr = tab + 2 * int(cd[j * KG]);
+        tf_rp_qdot16<MB, BITS>(w + j * KB, xt, float(pr[0]), float(pr[1]), sum, col);
+      }
       for (int b = 0; b < MB; b++) acc[b][j] = col[b];
     }
     w += 512 * TF_RP_SB(BITS) / 8; cd += 512 / GS;
@@ -664,10 +692,16 @@ inline void tf_rp_rows_pair_coded(const device uint8_t* w, const device uint8_t*
       }
     }
     for (int j = 0; j < RPS; j++) {
-      const device bfloat* pr = tab + 2 * int(cd[j * KG]);
-      const float scale = float(pr[0]), bias = float(pr[1]);
-      acc[0][j] += scale * accum[0][j] + sum0 * bias;
-      acc[1][j] += scale * accum[1][j] + sum1 * bias;
+      if (BITS == 14) {
+        const float scale = as_type<float>(uint(cd[j * KG]) << 23);
+        acc[0][j] += scale * accum[0][j];
+        acc[1][j] += scale * accum[1][j];
+      } else {
+        const device bfloat* pr = tab + 2 * int(cd[j * KG]);
+        const float scale = float(pr[0]), bias = float(pr[1]);
+        acc[0][j] += scale * accum[0][j] + sum0 * bias;
+        acc[1][j] += scale * accum[1][j] + sum1 * bias;
+      }
     }
     w += 512 * TF_RP_SB(BITS) / 8; cd += 512 / GS;
     x0 += 512; x1 += 512;
@@ -734,3 +768,98 @@ template [[host_name("tf_row_projection_listed4_fp4_f32")]] [[kernel]] decltype(
 template [[host_name("tf_row_projection_listed1_fp4_bf16")]] [[kernel]] decltype(tf_row_projection_listed_coded<4, 2, 1, 14, true>) tf_row_projection_listed_coded<4, 2, 1, 14, true>;
 template [[host_name("tf_row_projection_listed2_fp4_bf16")]] [[kernel]] decltype(tf_row_projection_listed_coded<4, 2, 2, 14, true>) tf_row_projection_listed_coded<4, 2, 2, 14, true>;
 template [[host_name("tf_row_projection_listed4_fp4_bf16")]] [[kernel]] decltype(tf_row_projection_listed_coded<4, 2, 4, 14, true>) tf_row_projection_listed_coded<4, 2, 4, 14, true>;
+
+// Batched grouped block-diagonal projection (wo_a): reads each group's weights ONCE for up to 8 rows,
+// bit-identical sum order to tf_row_projection_indexed (RPS=2, SG=2 -> 2,048 TGs for 8 x 1024 outputs).
+// dims: K, N, GS, rows, G (groups), unused. X: [rows, G, K]; W: [G, N, K*BITS/32]; OUT: [rows, G, N].
+template <int RPS, int SG, int BITS>
+[[kernel]] void tf_row_projection_woa(const device bfloat* X [[buffer(0)]],
+                                      const device uint32_t* W [[buffer(1)]],
+                                      const device bfloat* S [[buffer(2)]],
+                                      const device bfloat* B [[buffer(3)]],
+                                      constant int* dims [[buffer(4)]],
+                                      device bfloat* OUT [[buffer(5)]],
+                                      uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+                                      uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+                                      uint3 tg [[threadgroup_position_in_grid]]) {
+  constexpr int MB = 8;
+  const int K = dims[0], N = dims[1], GS = dims[2], rows = dims[3], G = dims[4];
+  const uint lane = thread_index_in_simdgroup;
+  const int row0 = (int(tg.x) * SG + int(simdgroup_index_in_threadgroup)) * RPS;
+  if (row0 >= N) return;
+  const int grp = int(tg.y);
+  const int m0 = int(tg.z) * MB;
+  const int nr = min(MB, rows - m0);
+  if (nr <= 0) return;
+  const int KB = K * BITS / 8;
+  const int KG = K / GS;
+  const int FULL = K / 512 * 512;
+  const int per_lane = GS / 16;
+  const size_t at = size_t(grp) * N + size_t(row0);
+  const device uint8_t* w = (const device uint8_t*)W + at * KB + lane * (16 * BITS / 8);
+  const device bfloat* sc = S + at * KG + lane / per_lane;
+  const device bfloat* bi = B + at * KG + lane / per_lane;
+  const int xl = int(lane) * 16;
+  float acc[MB][RPS];
+  for (int b = 0; b < MB; b++)
+    for (int j = 0; j < RPS; j++) acc[b][j] = 0.0f;
+  for (int k0 = 0; k0 <= FULL; k0 += 512) {
+    if (k0 == FULL && !(FULL < K && int(lane) < (K - FULL) / 16)) break;
+    uint raw[RPS][BITS == 8 ? 4 : 2];
+    float sv[RPS], bv[RPS];
+    for (int j = 0; j < RPS; j++) {
+      if (BITS == 8) {
+        const uint4 vw = *(const device uint4*)(w + j * KB);
+        raw[j][0] = vw.x; raw[j][1] = vw.y; raw[j][2] = vw.z; raw[j][3] = vw.w;
+      } else {
+        const uint2 vw = *(const device uint2*)(w + j * KB);
+        raw[j][0] = vw.x; raw[j][1] = vw.y;
+      }
+      sv[j] = float(sc[j * KG]);
+      bv[j] = float(bi[j * KG]);
+    }
+    for (int b = 0; b < nr; b++) {
+      const device uint4* xv = (const device uint4*)(X + (size_t(m0 + b) * G + grp) * K + xl + k0);
+      float sum = 0.0f;
+      float accum[RPS];
+      for (int j = 0; j < RPS; j++) accum[j] = 0.0f;
+      for (int h = 0; h < 2; h++) {
+        const uint4 xw = xv[h];
+        for (int p = 0; p < 2; p++) {
+          const int i = 2 * h + p;
+          const uint u0 = xw[2 * p], u1 = xw[2 * p + 1];
+          const bfloat xa = as_type<bfloat>(ushort(u0 & 0xffffu));
+          const bfloat xb = as_type<bfloat>(ushort(u0 >> 16));
+          const bfloat xc = as_type<bfloat>(ushort(u1 & 0xffffu));
+          const bfloat xd = as_type<bfloat>(ushort(u1 >> 16));
+          sum += float(xa); sum += float(xb); sum += float(xc); sum += float(xd);
+          const float f0 = float(xa);
+          const float f1 = BITS == 4 ? float(xb) / 16.0f : float(xb);
+          const float f2 = BITS == 4 ? float(xc) / 256.0f : float(xc);
+          const float f3 = BITS == 4 ? float(xd) / 4096.0f : float(xd);
+          for (int j = 0; j < RPS; j++) {
+            if (BITS == 8) {
+              const uchar4 qb = as_type<uchar4>(raw[j][i]);
+              accum[j] += (f0 * float(qb.x) + f1 * float(qb.y) + f2 * float(qb.z) + f3 * float(qb.w));
+            } else {
+              const int v = int((raw[j][h] >> (16 * p)) & 0xffffu);
+              accum[j] += (f0 * float(v & 0x000f) + f1 * float(v & 0x00f0) + f2 * float(v & 0x0f00) + f3 * float(v & 0xf000));
+            }
+          }
+        }
+      }
+      for (int j = 0; j < RPS; j++) acc[b][j] += sv[j] * accum[j] + sum * bv[j];
+    }
+    w += 512 * BITS / 8; sc += 512 / GS; bi += 512 / GS;
+  }
+  for (int b = 0; b < nr; b++) {
+    device bfloat* out = OUT + (size_t(m0 + b) * G + grp) * N + row0;
+    for (int j = 0; j < RPS; j++) {
+      const float s = simd_sum(acc[b][j]);
+      if (lane == 0) out[j] = bfloat(s);
+    }
+  }
+}
+
+template [[host_name("tf_row_projection_woa_q4_f32")]] [[kernel]] decltype(tf_row_projection_woa<2, 2, 4>) tf_row_projection_woa<2, 2, 4>;
+template [[host_name("tf_row_projection_woa_q8_f32")]] [[kernel]] decltype(tf_row_projection_woa<2, 2, 8>) tf_row_projection_woa<2, 2, 8>;

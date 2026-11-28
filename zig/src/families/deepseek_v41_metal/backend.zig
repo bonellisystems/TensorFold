@@ -45,6 +45,10 @@ var long_copies = true;
 var long_after: usize = c.draft_block - 1;
 /// TF_DS_PLOG=path: every tried draft's level, head probability and outcome, a line each (a measurement).
 var plog: ?*std.c.FILE = null;
+/// Lossy opt-in (TF_DS_RELAX=tgap[,norep]): accept drafted token if target max_logit - draft_logit <= tgap
+/// and it does not repeat a 3-gram in the last `norep` tokens or a 2-gram in the last 32 tokens.
+var relax_tgap: f32 = 0.0;
+var relax_norep: usize = 2048;
 const shared_runs = [_][2]usize{ .{ 4, 8 }, .{ 4, 12 }, .{ 4, 16 }, .{ 4, 24 }, .{ 8, 32 }, .{ 8, 48 }, .{ 16, 64 }, .{ 16, 96 }, .{ 32, 128 }, .{ 32, 192 }, .{ 64, 256 }, .{ 64, 384 } };
 
 pub const Metal = struct {
@@ -149,18 +153,44 @@ pub const Metal = struct {
         if (std.c.getenv("TF_DS_ONE_COMMIT") != null) fwd.commit_early = false;
         if (std.c.getenv("TF_DS_MIX_ROWS")) |v| fwd.mix_rows = std.fmt.parseInt(usize, std.mem.span(v), 10) catch fwd.mix_rows;
         if (std.c.getenv("TF_DS_ROUTER_ROWS")) |v| fwd.router_rows = std.fmt.parseInt(usize, std.mem.span(v), 10) catch fwd.router_rows;
-        if (std.c.getenv("TF_DS_REROUTE")) |v| { // keep,among,rows (lossy): "4,12,9" is pico-dgx-ds4's setting
+        if (std.c.getenv("TF_DS_REROUTE")) |v| { // keep,among,rows (lossy): "4,24,9" is Spark's kp=24 OEA setting
             var it = std.mem.splitScalar(u8, std.mem.span(v), ',');
             const keep = std.fmt.parseInt(u32, it.next() orelse "", 10) catch 0;
             const among = std.fmt.parseInt(u32, it.next() orelse "12", 10) catch 12;
             const from = std.fmt.parseInt(usize, it.next() orelse "9", 10) catch 9;
-            if (keep >= 1 and keep < c.topk and among >= c.topk and among <= 16 and from >= 2) {
+            if (keep >= 1 and keep < c.topk and among >= c.topk and among <= 24 and from >= 2) {
                 fwd.reroute_keep = keep;
                 fwd.reroute_among = among;
                 fwd.reroute_rows = from;
                 std.log.info("deepseek_v41: TF_DS_REROUTE on (lossy): a shared round of {d} rows or more keeps each row's first {d} experts, the others prefer the round's core among its first {d}", .{ from, keep, among });
-            } else std.log.warn("deepseek_v41: TF_DS_REROUTE={s} ignored: keep,among,rows with 1 <= keep < {d}, {d} <= among <= 16, rows >= 2", .{ std.mem.span(v), c.topk, c.topk });
+            } else std.log.warn("deepseek_v41: TF_DS_REROUTE={s} ignored: keep,among,rows with 1 <= keep < {d}, {d} <= among <= 24, rows >= 2", .{ std.mem.span(v), c.topk, c.topk });
         }
+        if (std.c.getenv("TF_DS_MOE_PRUNE")) |v| { // tau,mink,sing_tau,sing_mink,row0 (lossy, Spark solo pruning)
+            var it = std.mem.splitScalar(u8, std.mem.span(v), ',');
+            fwd.prune_tau = std.fmt.parseFloat(f32, it.next() orelse "0.14") catch 0.14;
+            fwd.prune_mink = std.fmt.parseInt(u32, it.next() orelse "4", 10) catch 4;
+            fwd.prune_sing_tau = std.fmt.parseFloat(f32, it.next() orelse "1.0") catch 1.0;
+            fwd.prune_sing_mink = std.fmt.parseInt(u32, it.next() orelse "1", 10) catch 1;
+            fwd.prune_row0 = std.fmt.parseInt(u32, it.next() orelse "0", 10) catch 0;
+            fwd.prune_on = fwd.prune_mink < c.topk or fwd.prune_sing_mink < c.topk;
+            if (fwd.prune_on) std.log.info("deepseek_v41: TF_DS_MOE_PRUNE on (lossy): tau={d:.3} mink={d} sing_tau={d:.3} sing_mink={d} row0={d}", .{ fwd.prune_tau, fwd.prune_mink, fwd.prune_sing_tau, fwd.prune_sing_mink, fwd.prune_row0 });
+        }
+        if (std.c.getenv("TF_DS_MOE_PRUNE_WIDE")) |v| { // tau,mink,sing_tau,sing_mink (lossy, wide shared-round pruning)
+            var it = std.mem.splitScalar(u8, std.mem.span(v), ',');
+            fwd.prune_wide_tau = std.fmt.parseFloat(f32, it.next() orelse "0.14") catch 0.14;
+            fwd.prune_wide_mink = std.fmt.parseInt(u32, it.next() orelse "4", 10) catch 4;
+            fwd.prune_wide_sing_tau = std.fmt.parseFloat(f32, it.next() orelse "0.14") catch 0.14;
+            fwd.prune_wide_sing_mink = std.fmt.parseInt(u32, it.next() orelse "4", 10) catch 4;
+            fwd.prune_wide_on = fwd.prune_wide_mink < c.topk or fwd.prune_wide_sing_mink < c.topk;
+            if (fwd.prune_wide_on) std.log.info("deepseek_v41: TF_DS_MOE_PRUNE_WIDE on (lossy): tau={d:.3} mink={d} sing_tau={d:.3} sing_mink={d}", .{ fwd.prune_wide_tau, fwd.prune_wide_mink, fwd.prune_wide_sing_tau, fwd.prune_wide_sing_mink });
+        }
+        if (std.c.getenv("TF_DS_RELAX")) |v| { // tgap[,norep] (lossy, Spark relaxed spec verify + anti-repetition)
+            var it = std.mem.splitScalar(u8, std.mem.span(v), ',');
+            relax_tgap = std.fmt.parseFloat(f32, it.next() orelse "0.0") catch 0.0;
+            relax_norep = std.fmt.parseInt(usize, it.next() orelse "2048", 10) catch 2048;
+            if (relax_tgap > 0.0) std.log.info("deepseek_v41: TF_DS_RELAX on (lossy): tgap={d:.3}, norep={d}", .{ relax_tgap, relax_norep });
+        }
+        if (std.c.getenv("TF_DS_WIDE_DRAFT_ROWS")) |v| fwd.wide_draft_rows = std.fmt.parseInt(usize, std.mem.span(v), 10) catch fwd.wide_draft_rows;
         if (std.c.getenv("TF_DS_LONG_AFTER")) |v| long_after = std.fmt.parseInt(usize, std.mem.span(v), 10) catch long_after;
         if (std.c.getenv("TF_DS_NO_LEAN") != null) rowp.lean_pairs = false;
         if (std.c.getenv("TF_DS_HYBRID_SINGLE")) |v| fwd.hybrid_single = std.fmt.parseInt(i32, std.mem.span(v), 10) catch 0;
@@ -1386,20 +1416,18 @@ pub const Metal = struct {
     fn prefillManyFn(ptr: *anyopaque, ss: []const *lanes.Stream) !bool {
         const self = cast(ptr);
         if (!batch_prompts or ss.len < 2 or ss.len > max_streams) return false;
-        var total: usize = 0;
         for (ss) |s| {
             const n = s.prompt().len;
-            if (n < fwd.nax_rows or n > many_rows or s.images.len > 0 or s.reuse.saved != null or self.caches.contains(s)) return false;
+            const saved_at: usize = if (s.reuse.saved) |saved| @as(*const snapshot.Snap, @ptrCast(@alignCast(saved))).at else 0;
+            if (n < fwd.nax_rows or n > many_rows or n > self.scratch.rows or s.images.len > 0 or saved_at >= 32 or self.caches.contains(s)) return false;
             for (s.reuse.marks) |m| if (m < n) return false; // a state to keep inside the prompt: it goes alone, in chunks
-            total += n;
         }
-        if (total > self.scratch.rows) return false;
         const t0 = now();
         defer self.stat.chunk_ms += now() - t0;
         var begun: usize = 0;
         errdefer for (ss[0..begun]) |s| releaseFn(self, s);
         for (ss) |s| {
-            _ = self.begin(s) catch |e| {
+            _ = self.beginWith(s, false) catch |e| {
                 for (ss[0..begun]) |b| releaseFn(self, b);
                 begun = 0;
                 if (e == error.LaneMemory) return false;
@@ -1408,12 +1436,17 @@ pub const Metal = struct {
             begun += 1;
         }
         var segs: [max_streams]fwd.Seg = undefined;
-        var r0: usize = 0;
-        for (ss, segs[0..ss.len]) |s, *g| {
-            g.* = .{ .cache = try self.cacheOf(s), .tokens = s.prompt(), .r0 = r0 };
-            r0 += s.prompt().len;
+        var lo: usize = 0;
+        while (lo < ss.len) {
+            var hi = lo;
+            var r0: usize = 0;
+            while (hi < ss.len and r0 + ss[hi].prompt().len <= self.scratch.rows) : (hi += 1) {
+                segs[hi - lo] = .{ .cache = try self.cacheOf(ss[hi]), .tokens = ss[hi].prompt(), .r0 = r0 };
+                r0 += ss[hi].prompt().len;
+            }
+            try fwd.manyPrompts(self.model, &self.scratch, segs[0 .. hi - lo]);
+            lo = hi;
         }
-        try fwd.manyPrompts(self.model, &self.scratch, segs[0..ss.len]);
         for (ss) |s| {
             s.fill_at.store(@intCast(s.prompt().len), .monotonic);
             self.endFill(s);
@@ -1495,6 +1528,10 @@ pub const Metal = struct {
 
     /// A prompt pass starts: the stream's caches, a kept prefix of its prompt restored, its images through the tower.
     fn begin(self: *Metal, stream: *lanes.Stream) !*Fill {
+        return self.beginWith(stream, true);
+    }
+
+    fn beginWith(self: *Metal, stream: *lanes.Stream, allow_restore: bool) !*Fill {
         const ids = stream.prompt();
         if (ids.len == 0 or ids.len + stream.max_new > self.options.capacity or self.caches.contains(stream)) return error.InvalidDeepseekPrompt;
         const rows = @min(self.options.capacity, ids.len + stream.max_new + wide_window);
@@ -1510,13 +1547,15 @@ pub const Metal = struct {
         errdefer _ = self.caches.remove(stream);
         var at: usize = 0;
         stream.cached = 0;
-        if (stream.reuse.saved) |saved| { // a kept state of this prompt's prefix: the pass starts there
-            const snap: *snapshot.Snap = @ptrCast(@alignCast(saved));
-            if (snap.at < ids.len) if (snapshot.restore(cache, snap)) |_| {
-                at = snap.at;
-            } else |_| {};
-            stream.cached = @intCast(at);
-            stream.reuse_failed = at == 0;
+        if (allow_restore) {
+            if (stream.reuse.saved) |saved| { // a kept state of this prompt's prefix: the pass starts there
+                const snap: *snapshot.Snap = @ptrCast(@alignCast(saved));
+                if (snap.at < ids.len) if (snapshot.restore(cache, snap)) |_| {
+                    at = snap.at;
+                } else |_| {};
+                stream.cached = @intCast(at);
+                stream.reuse_failed = at == 0;
+            }
         }
         const vis: ?fwd.Vis = if (stream.images.len > 0) try self.images(stream, ids.len) else null;
         const got = self.fills.getOrPut(self.gpa, stream) catch |e| {
@@ -1704,14 +1743,53 @@ pub const Metal = struct {
             const logits = self.scratch.logits.slice(u16, (g.r0 + rows) * c.vocab)[g.r0 * c.vocab ..];
             const greedy = if (w.stream.sampling) |x| x.temperature <= 0 else true;
             const found = self.scratch.argmax.slice(u32, g.r0 + rows)[g.r0..];
+            const hist = g.cache.emitted.items;
+            const win_start = g.cache.len - rows;
+            var prefix_ok = true;
             for (o.sampled, w.positions, 0..) |*t, p, r| {
                 const mask = if (w.masks.len > 0) w.masks[r * mask_words ..][0..mask_words] else &.{};
                 // greedy and unmasked: the forward's own pick (the same token: the greatest logit, the lowest index on ties)
-                t.* = if (fwd.gpu_pick and greedy and mask.len == 0 and found[r] < c.vocab) found[r] else try pick(self.gpa, logits[r * c.vocab ..][0..c.vocab], w.stream.sampling, p, mask);
+                var chosen: u32 = if (fwd.gpu_pick and greedy and mask.len == 0 and found[r] < c.vocab) found[r] else try pick(self.gpa, logits[r * c.vocab ..][0..c.vocab], w.stream.sampling, p, mask);
+                if (relax_tgap > 0.0 and prefix_ok and greedy and mask.len == 0 and r + 1 < rows) {
+                    const draft_tok = g.tokens[r + 1];
+                    if (chosen != draft_tok and draft_tok < c.vocab and chosen < c.vocab) {
+                        const row_l = logits[r * c.vocab ..][0..c.vocab];
+                        const max_l: f32 = @bitCast(@as(u32, row_l[chosen]) << 16);
+                        const dft_l: f32 = @bitCast(@as(u32, row_l[draft_tok]) << 16);
+                        if (std.math.isFinite(max_l) and std.math.isFinite(dft_l) and max_l - dft_l <= relax_tgap) {
+                            const hlen = @min(hist.len, win_start + r + 1);
+                            if (!wouldRepeat(hist[0..hlen], draft_tok, relax_norep)) {
+                                chosen = draft_tok;
+                            }
+                        }
+                    }
+                    if (chosen != draft_tok) prefix_ok = false;
+                }
+                t.* = chosen;
             }
             @memcpy(o.drafts, g.tokens[1..rows]);
             g.cache.held_n = 0;
         }
+    }
+
+    /// True if appending `tok` to `hist` repeats a trigram within the last `norep` tokens or a bigram within the last 32.
+    fn wouldRepeat(hist: []const u32, tok: u32, norep: usize) bool {
+        if (norep == 0 or hist.len < 2) return false;
+        const p1 = hist[hist.len - 1];
+        const p2 = hist[hist.len - 2];
+        const lo2 = if (hist.len > 32) hist.len - 32 else 0;
+        var i = lo2;
+        while (i + 1 < hist.len) : (i += 1) {
+            if (hist[i] == p1 and hist[i + 1] == tok) return true;
+        }
+        if (hist.len >= 3) {
+            const lo3 = if (hist.len > norep) hist.len - norep else 0;
+            var j = lo3;
+            while (j + 2 < hist.len) : (j += 1) {
+                if (hist[j] == p2 and hist[j + 1] == p1 and hist[j + 2] == tok) return true;
+            }
+        }
+        return false;
     }
 
     /// A window's kept rows are a prefix of it: the cache goes back to them (everything it holds is by position).

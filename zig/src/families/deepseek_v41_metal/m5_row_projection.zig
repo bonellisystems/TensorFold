@@ -110,6 +110,9 @@ pub const Pipelines = struct {
     fp4_indexed: [2]mtl.Pipeline,
     fp4_listed: [3][2]mtl.Pipeline,
     fp4_pairs: [2]mtl.Pipeline,
+    /// Batched multi-row grouped block-diagonal projection (wo_a): q4_f32 and q8_f32, up to 8 rows per weight read.
+    woa_q4: mtl.Pipeline,
+    woa_q8: mtl.Pipeline,
 
     pub fn load(device: mtl.Device) !Pipelines {
         const pool = mtl.objc.Pool.push();
@@ -136,6 +139,8 @@ pub const Pipelines = struct {
             p.fp4_pairs[m] = try mtl.Pipeline.init(device, lib, "tf_row_projection_pairs_fp4_" ++ sum, false);
             inline for (.{ 1, 2, 4 }, 0..) |mb, cls| p.fp4_listed[cls][m] = try mtl.Pipeline.init(device, lib, std.fmt.comptimePrint("tf_row_projection_listed{d}_fp4_{s}", .{ mb, sum }), false);
         }
+        p.woa_q4 = try mtl.Pipeline.init(device, lib, "tf_row_projection_woa_q4_f32", false);
+        p.woa_q8 = try mtl.Pipeline.init(device, lib, "tf_row_projection_woa_q8_f32", false);
         return p;
     }
 
@@ -153,6 +158,8 @@ pub const Pipelines = struct {
         for (p.fp4_indexed) |x| x.deinit();
         for (p.fp4_pairs) |x| x.deinit();
         for (p.fp4_listed) |set| for (set) |x| x.deinit();
+        p.woa_q4.deinit();
+        p.woa_q8.deinit();
     }
 };
 

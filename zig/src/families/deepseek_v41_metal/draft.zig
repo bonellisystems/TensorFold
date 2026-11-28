@@ -11,6 +11,7 @@ const Buffer = mtl.Buffer;
 const moe = @import("moe.zig");
 
 const MarkovArgs = extern struct { vocab: i32, rank: i32, step: i32 };
+const MarkovBatchArgs = extern struct { vocab: i32, rank: i32, step: i32, streams: i32, n_rows: i32, groups: i32 };
 /// The draft block's filler after its first token (dspark_noise_token_id).
 const noise_token: u32 = 128799;
 
@@ -85,27 +86,43 @@ pub fn draftMany(m: *Model, ds: *st.Scratch, reqs: []const DraftSeg, n: usize) !
     x.linear(m.weights.head, ds.normed, 0, ds.logits, 0, rows);
     // forward_head's chain: each row's logits plus the Markov bias of the token before, its argmax the next token
     const groups = (c.vocab + 255) / 256;
-    for (0..n) |k| {
-        for (0..reqs.len) |i| {
-            if (i > 0) x.with(); // the streams' chains are apart: a step of each side by side
-            x.pipe("ds_markov");
-            x.buf(ds.logits, i * n * c.vocab * 2, 0);
+    if (reqs.len >= 2) {
+        for (0..n) |k| {
+            const ma = MarkovBatchArgs{ .vocab = c.vocab, .rank = c.markov_rank, .step = @intCast(k), .streams = @intCast(reqs.len), .n_rows = @intCast(n), .groups = @intCast(groups) };
+            x.pipe("ds_markov_batch");
+            x.buf(ds.logits, 0, 0);
             x.tensor(stages[c.stages - 1].markov_embed.?, 1);
             x.tensor(stages[c.stages - 1].markov_head.?, 2);
-            x.buf(ds.draft_ids, i * (n + 1) * 4, 3);
-            x.buf(ds.markov_part, i * groups * 8, 4);
-            x.args(MarkovArgs{ .vocab = c.vocab, .rank = c.markov_rank, .step = @intCast(k) }, 5);
-            x.buf(ds.markov_sum, i * groups * 4, 6);
-            x.groups(.{ groups, 1, 1 }, .{ 256, 1, 1 });
+            x.buf(ds.draft_ids, 0, 3);
+            x.buf(ds.markov_part, 0, 4);
+            x.args(ma, 5);
+            x.buf(ds.markov_sum, 0, 6);
+            x.groups(.{ groups, reqs.len, 1 }, .{ 256, 1, 1 });
+            x.pipe("ds_markov_pick_batch");
+            x.buf(ds.markov_part, 0, 0);
+            x.buf(ds.draft_ids, 0, 1);
+            x.args(ma, 2);
+            x.buf(ds.markov_sum, 0, 3);
+            x.buf(ds.draft_probs, 0, 4);
+            x.groups(.{ 1, reqs.len, 1 }, .{ 32, 1, 1 });
         }
-        for (0..reqs.len) |i| {
-            if (i > 0) x.with();
+    } else {
+        for (0..n) |k| {
+            x.pipe("ds_markov");
+            x.buf(ds.logits, 0, 0);
+            x.tensor(stages[c.stages - 1].markov_embed.?, 1);
+            x.tensor(stages[c.stages - 1].markov_head.?, 2);
+            x.buf(ds.draft_ids, 0, 3);
+            x.buf(ds.markov_part, 0, 4);
+            x.args(MarkovArgs{ .vocab = c.vocab, .rank = c.markov_rank, .step = @intCast(k) }, 5);
+            x.buf(ds.markov_sum, 0, 6);
+            x.groups(.{ groups, 1, 1 }, .{ 256, 1, 1 });
             x.pipe("ds_markov_pick");
-            x.buf(ds.markov_part, i * groups * 8, 0);
-            x.buf(ds.draft_ids, i * (n + 1) * 4, 1);
+            x.buf(ds.markov_part, 0, 0);
+            x.buf(ds.draft_ids, 0, 1);
             x.args([2]i32{ @intCast(groups), @intCast(k) }, 2);
-            x.buf(ds.markov_sum, i * groups * 4, 3);
-            x.buf(ds.draft_probs, i * 8 * 4, 4);
+            x.buf(ds.markov_sum, 0, 3);
+            x.buf(ds.draft_probs, 0, 4);
             x.threads(.{ 32, 1, 1 }, .{ 32, 1, 1 });
         }
     }

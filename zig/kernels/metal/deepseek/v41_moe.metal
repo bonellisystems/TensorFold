@@ -91,7 +91,7 @@ struct RerouteArgs {
   int topk;
   float scale;
   int keep;   // a row's own first picks, kept
-  int among;  // its ranks the round's core may fill the others from (at most 16)
+  int among;  // its ranks the round's core may fill the others from (at most 24)
   int rows;
 };
 
@@ -104,8 +104,8 @@ struct RerouteArgs {
                               uint sg [[simdgroup_index_in_threadgroup]], uint nsg [[simdgroups_per_threadgroup]]) {
   threadgroup float best_v[16];
   threadgroup int best_i[16];
-  threadgroup int sel[16];
-  threadgroup float w[16];
+  threadgroup int sel[24];
+  threadgroup float w[24];
   const device float* z = LOGITS + size_t(r) * a.experts;
   float score = 0.0f, key = -INFINITY;
   if (int(t) < a.experts) {
@@ -148,8 +148,8 @@ struct RerouteArgs {
   }
   if (t == 0)
     for (int k = 0; k < a.among; k++) {
-      RANK[r * 16 + k] = uint(sel[k]);
-      SCORE[r * 16 + k] = w[k];
+      RANK[r * 24 + k] = uint(sel[k]);
+      SCORE[r * 24 + k] = w[k];
     }
 }
 
@@ -165,7 +165,7 @@ struct RerouteArgs {
   for (int i = 0; i < 32; i++) core[i] = 0u;
   for (int q = 0; q < a.rows; q++)
     for (int k = 0; k < a.keep; k++) {
-      const uint e = RANK[q * 16 + k];
+      const uint e = RANK[q * 24 + k];
       core[(e >> 5) & 31u] |= 1u << (e & 31u);
     }
   int s2[16];
@@ -173,24 +173,24 @@ struct RerouteArgs {
   int n = 0;
   uint used = 0u;
   for (int k = 0; k < a.keep; k++) {
-    s2[n] = int(RANK[r * 16 + k]);
-    w2[n] = SCORE[r * 16 + k];
+    s2[n] = int(RANK[r * 24 + k]);
+    w2[n] = SCORE[r * 24 + k];
     n++;
     used |= 1u << uint(k);
   }
   for (int k = a.keep; k < a.among && n < a.topk; k++) {
-    const uint e = RANK[r * 16 + k];
+    const uint e = RANK[r * 24 + k];
     if ((core[(e >> 5) & 31u] >> (e & 31u)) & 1u) {
       s2[n] = int(e);
-      w2[n] = SCORE[r * 16 + k];
+      w2[n] = SCORE[r * 24 + k];
       n++;
       used |= 1u << uint(k);
     }
   }
   for (int k = a.keep; k < a.among && n < a.topk; k++)
     if (!((used >> uint(k)) & 1u)) {
-      s2[n] = int(RANK[r * 16 + k]);
-      w2[n] = SCORE[r * 16 + k];
+      s2[n] = int(RANK[r * 24 + k]);
+      w2[n] = SCORE[r * 24 + k];
       n++;
     }
   float sum = 0.0f;
@@ -209,6 +209,95 @@ struct RerouteArgs {
     PICK[r * a.topk + k] = uint(s2[k]);
     WEIGHT[r * a.topk + k] = w2[k];
   }
+}
+
+struct PruneArgs {
+  int rows;
+  int topk;
+  int experts;
+  int mink;
+  int sing_mink;
+  int row0;       // 1: also prune row 0; 0: keep row 0 untouched when rows > 1
+  float tau;      // drop any expert ranked >= mink with weight < tau * sum_all
+  float sing_tau; // drop singleton expert (count == 1 across window) ranked >= sing_mink with weight < sing_tau * sum_all
+  float scale;
+};
+
+// Lossy opt-in (TF_DS_MOE_PRUNE / TF_DS_MOE_PRUNE_WIDE): singleton-aware MoE tail pruning (ported from 4x DGX Spark).
+// One threadgroup of 256 threads: counts expert frequency across all rows*topk slots, then prunes low-weight / singleton
+// tail picks per row (marking dropped PICK[slot] = 0xFFFFFFFFu, WEIGHT[slot] = 0) and renormalizes kept weights.
+[[kernel]] void ds_route_prune(device uint* PICK [[buffer(0)]], device float* WEIGHT [[buffer(1)]],
+                               constant PruneArgs& a [[buffer(2)]], uint t [[thread_position_in_threadgroup]]) {
+  threadgroup atomic_int cnt[1024];
+  const int E = min(a.experts, 1024);
+  for (int e = int(t); e < E; e += 256) atomic_store_explicit(&cnt[e], 0, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int slots = a.rows * a.topk;
+  for (int i = int(t); i < slots; i += 256) {
+    const uint e = PICK[i];
+    if (e < uint(E)) atomic_fetch_add_explicit(&cnt[e], 1, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int r = int(t); r < a.rows; r += 256) {
+    if (r == 0 && a.row0 == 0 && a.rows > 1) continue;
+    int ord[16];
+    float ws[16];
+    float sum_all = 0.0f;
+    for (int k = 0; k < a.topk; k++) {
+      ord[k] = k;
+      ws[k] = WEIGHT[r * a.topk + k];
+      sum_all += ws[k];
+    }
+    if (sum_all <= 0.0f) continue;
+    // Sort slot indices by descending weight to assign rank 0..topk-1
+    for (int i = 1; i < a.topk; i++) {
+      const int oi = ord[i];
+      const float wi = ws[oi];
+      int j = i;
+      while (j > 0 && ws[ord[j - 1]] < wi) {
+        ord[j] = ord[j - 1];
+        j--;
+      }
+      ord[j] = oi;
+    }
+    float kept_sum = 0.0f;
+    bool drop[16];
+    for (int k = 0; k < a.topk; k++) drop[k] = false;
+    for (int rank = 0; rank < a.topk; rank++) {
+      const int k = ord[rank];
+      const uint e = PICK[r * a.topk + k];
+      const int c = e < uint(E) ? atomic_load_explicit(&cnt[e], memory_order_relaxed) : 0;
+      const bool is_sing = (c <= 1);
+      bool d = false;
+      if (rank >= a.mink && ws[k] < a.tau * sum_all) d = true;
+      if (is_sing && a.rows > 1 && rank >= a.sing_mink && ws[k] < a.sing_tau * sum_all) d = true;
+      if (d) {
+        drop[k] = true;
+      } else {
+        kept_sum += ws[k];
+      }
+    }
+    if (kept_sum <= 0.0f) continue;
+    const float renorm = a.scale / kept_sum;
+    for (int k = 0; k < a.topk; k++) {
+      if (drop[k]) {
+        PICK[r * a.topk + k] = 0xFFFFFFFFu;
+        WEIGHT[r * a.topk + k] = 0.0f;
+      } else {
+        WEIGHT[r * a.topk + k] = ws[k] * renorm;
+      }
+    }
+  }
+}
+
+// Zeroes s.experts[slot] for pruned slots (PICK[slot] >= experts) so grouped/gather wide rounds leave clean zeros.
+[[kernel]] void ds_zero_skipped(const device uint* PICK [[buffer(0)]], device bfloat* Y [[buffer(1)]],
+                                constant int2& exp_d [[buffer(2)]], uint2 g [[thread_position_in_grid]]) {
+  const uint e = PICK[g.y];
+  if (e < uint(exp_d.x)) return;
+  const int col = int(g.x) * 4;
+  if (col >= exp_d.y) return;
+  *(device bfloat4*)(Y + size_t(g.y) * exp_d.y + col) = bfloat4(0);
 }
 
 struct GluArgs {
@@ -274,8 +363,10 @@ struct GroupArgs { int slots; int experts; int nx1; int nx2; int single; int mos
     }
     return;
   }
-  for (int i = int(t); i < a.slots; i += 1024)
-    atomic_fetch_add_explicit(&cnt[min(int(PICK[i]), E - 1)], 1, memory_order_relaxed);
+  for (int i = int(t); i < a.slots; i += 1024) {
+    const uint pe = PICK[i];
+    if (pe < uint(E)) atomic_fetch_add_explicit(&cnt[pe], 1, memory_order_relaxed);
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (t == 0) {
     int na = 0, nb = 0, nc = 0;
@@ -305,7 +396,9 @@ struct GroupArgs { int slots; int experts; int nx1; int nx2; int single; int mos
   device uint* lb = la + 2 * a.slots;
   device uint* lc = lb + 3 * (a.slots / 2 + 1);
   for (int i = int(t); i < a.slots; i += 1024) {
-    const int e = min(int(PICK[i]), E - 1);
+    const uint pe = PICK[i];
+    if (pe >= uint(E)) continue;
+    const int e = int(pe);
     const int c = atomic_load_explicit(&cnt[e], memory_order_relaxed), full = c / 4, r = c % 4;
     const int k = atomic_fetch_add_explicit(&seen[e], 1, memory_order_relaxed);
     if (a.most > 0 && c > a.most) continue;
@@ -345,7 +438,10 @@ struct GroupArgs { int slots; int experts; int nx1; int nx2; int single; int mos
   for (int e = int(t); e < a.experts; e += SORT_BLOCK) atomic_store_explicit(&n[e], 0, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const int i = int(b) * SORT_BLOCK + int(t);
-  if (i < a.slots) atomic_fetch_add_explicit(&n[PICK[i]], 1, memory_order_relaxed);
+  if (i < a.slots) {
+    const uint pe = PICK[i];
+    if (pe < uint(a.experts)) atomic_fetch_add_explicit(&n[pe], 1, memory_order_relaxed);
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (int e = int(t); e < a.experts; e += SORT_BLOCK)
     COUNTS[size_t(b) * a.experts + e] = atomic_load_explicit(&n[e], memory_order_relaxed);
@@ -401,10 +497,11 @@ struct GroupArgs { int slots; int experts; int nx1; int nx2; int single; int mos
                               uint t [[thread_position_in_threadgroup]], uint b [[threadgroup_position_in_grid]]) {
   threadgroup uint picks[SORT_BLOCK];
   const int i = int(b) * SORT_BLOCK + int(t);
-  const uint e = i < a.slots ? PICK[i] : 0xffffffffu;
+  const uint pe = i < a.slots ? PICK[i] : 0xffffffffu;
+  const uint e = pe < uint(a.experts) ? pe : 0xffffffffu;
   picks[t] = e;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (i >= a.slots) return;
+  if (i >= a.slots || e >= uint(a.experts)) return;
   int rank = 0;
   for (uint k = 0; k < t; k++) rank += picks[k] == e;
   const int at = COUNTS[size_t(b) * a.experts + e] + rank;
@@ -506,6 +603,108 @@ struct MarkovArgs {
   if (t == 0) {
     IDS[n_step.y + 1] = uint(id);
     PROBS[n_step.y] = 1.0f / z;
+  }
+}
+
+struct MarkovBatchArgs {
+  int vocab;
+  int rank;
+  int step;
+  int streams;
+  int n_rows;
+  int groups;
+};
+
+// Batched ds_markov: 1 stream per tg.y in a single dispatch (bit-exact sum order, zero register/barrier overhead, bfloat4 HEAD loads).
+[[kernel]] void ds_markov_batch(const device bfloat* LOGITS [[buffer(0)]], const device bfloat* EMB [[buffer(1)]],
+                                const device bfloat* HEAD [[buffer(2)]], const device uint* IDS [[buffer(3)]],
+                                device float2* PART [[buffer(4)]], constant MarkovBatchArgs& a [[buffer(5)]],
+                                device float* SUMS [[buffer(6)]],
+                                uint2 tg [[threadgroup_position_in_grid]], uint2 tpos [[thread_position_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  const uint t = tpos.x;
+  const int si = int(tg.y);
+  threadgroup float e[256];
+  threadgroup float bv[8];
+  threadgroup int bi[8];
+  threadgroup float bs[8];
+  const uint tok = IDS[size_t(si) * (a.n_rows + 1) + a.step];
+  for (int j = int(t); j < a.rank; j += 256) e[j] = float(EMB[size_t(tok) * a.rank + j]);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int v = int(tg.x) * 256 + int(t);
+  float val = -INFINITY;
+  int id = 0x7fffffff;
+  if (v < a.vocab) {
+    const device bfloat4* h4 = (const device bfloat4*)(HEAD + size_t(v) * a.rank);
+    float bias = 0.0f;
+    for (int j = 0; j < a.rank; j += 4) {
+      const bfloat4 hv = h4[j / 4];
+      bias += e[j] * float(hv.x);
+      bias += e[j + 1] * float(hv.y);
+      bias += e[j + 2] * float(hv.z);
+      bias += e[j + 3] * float(hv.w);
+    }
+    val = float(LOGITS[size_t(si * a.n_rows + a.step) * a.vocab + v]) + bias;
+    id = v;
+  }
+  const float mine = val;
+  for (ushort o = 16; o > 0; o >>= 1) {
+    const float ov = simd_shuffle_down(val, o);
+    const int oi = simd_shuffle_down(id, o);
+    if (ov > val || (ov == val && oi < id)) {
+      val = ov;
+      id = oi;
+    }
+  }
+  if (lane == 0) {
+    bv[sg] = val;
+    bi[sg] = id;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float m = bv[0];
+  int mi = bi[0];
+  for (int k = 1; k < 8; k++)
+    if (bv[k] > m || (bv[k] == m && bi[k] < mi)) {
+      m = bv[k];
+      mi = bi[k];
+    }
+  const float part = simd_sum(v < a.vocab ? exp(mine - m) : 0.0f);
+  if (lane == 0) bs[sg] = part;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (t == 0) {
+    float sum = 0.0f;
+    for (int k = 0; k < 8; k++) sum += bs[k];
+    PART[size_t(si) * a.groups + tg.x] = float2(m, as_type<float>(mi));
+    SUMS[size_t(si) * a.groups + tg.x] = sum;
+  }
+}
+
+// Batched ds_markov_pick across all streams in one dispatch (tg.y = stream index).
+[[kernel]] void ds_markov_pick_batch(const device float2* PART [[buffer(0)]], device uint* IDS [[buffer(1)]],
+                                     constant MarkovBatchArgs& a [[buffer(2)]], const device float* SUMS [[buffer(3)]],
+                                     device float* PROBS [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                                     uint t [[thread_index_in_simdgroup]]) {
+  const int si = int(tg.y);
+  const device float2* part = PART + size_t(si) * a.groups;
+  const device float* sums = SUMS + size_t(si) * a.groups;
+  float m = -INFINITY;
+  int mi = 0x7fffffff;
+  for (int k = int(t); k < a.groups; k += 32) {
+    const float v = part[k].x;
+    const int i = as_type<int>(part[k].y);
+    if (v > m || (v == m && i < mi)) {
+      m = v;
+      mi = i;
+    }
+  }
+  const float best = simd_max(m);
+  const int id = simd_min(m == best ? mi : 0x7fffffff);
+  float z = 0.0f;
+  for (int k = int(t); k < a.groups; k += 32) z += sums[k] * exp(part[k].x - best);
+  z = simd_sum(z);
+  if (t == 0) {
+    IDS[size_t(si) * (a.n_rows + 1) + a.step + 1] = uint(id);
+    PROBS[size_t(si) * 8 + a.step] = 1.0f / z;
   }
 }
 
