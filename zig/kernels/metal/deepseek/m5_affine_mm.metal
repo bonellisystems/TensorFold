@@ -525,7 +525,11 @@ inline bool am_tile(const device int32_t* offsets, int packed, int total, int ti
   int before = 0;
   for (int base = 0; base < experts; base += 32) {
     const int e = base + int(lane);
+#ifdef TF_OFFS_END
+    const int first = e < experts ? offsets[e] : offsets[experts], last = e < experts ? offsets[e + 1] : offsets[experts];
+#else
     const int first = e < experts ? offsets[e] : total, last = e + 1 < experts ? offsets[e + 1] : total;
+#endif
     const int count = select((last - first + BM - 1) / BM, 0, last - first <= least);
     const int upto = before + simd_prefix_inclusive_sum(count);
     const int owner = simd_sum(int(upto <= tile));

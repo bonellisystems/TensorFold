@@ -80,6 +80,15 @@ pub const Prompt = struct {
     m_xn: Ref,
     m_out: Ref,
     sums: Ref, // fp32 group sums of a matmul's rows (affine_mm's bias operand)
+    tile_grid: Ref, // u32 [8]: indirect dispatch grids for gatherGluCounted and gatherToCounted
+    rcand: ?Ref = null, // opt-in TF_GLM_REROUTE: u32 [rows, among]
+    rcsc: ?Ref = null, // opt-in TF_GLM_REROUTE: f32 [rows, among]
+    rehist: ?Ref = null, // opt-in TF_GLM_REROUTE: u32 [experts]
+    reroute_keep: u32 = 0, // 0: off (exact)
+    reroute_among: u32 = 24,
+    reroute_min_rows: u32 = 17,
+    prune_wide_tau: f32 = 0, // opt-in TF_GLM_MOE_PRUNE_WIDE=tau,mink (0: off)
+    prune_wide_mink: u32 = 8,
     xq: ?Ref = null, // m5, TF_GLM_INT8: int8-quantized inputs for 132 TMAC/s int8 tensor-unit tiles
     xa: ?Ref = null, // m5, TF_GLM_INT8: fp32 per-group scales of xq
     sparse_nax: bool, // the sparse MLA attention on the tensor units (GLM_SPARSE_NAX=0: the row kernel)
@@ -105,6 +114,37 @@ fn int8Mode() u8 {
     return 1;
 }
 
+const RerouteCfg = struct { keep: u32 = 0, among: u32 = 24, min_rows: u32 = 17 };
+
+pub fn rerouteCfg() RerouteCfg {
+    const v = platform.c.getenv("TF_GLM_REROUTE") orelse return .{};
+    const s = std.mem.span(v);
+    if (s.len == 0 or s[0] == '0') return .{};
+    var cfg_out = RerouteCfg{};
+    var it = std.mem.splitScalar(u8, s, ',');
+    if (it.next()) |a| cfg_out.keep = std.fmt.parseInt(u32, a, 10) catch 0;
+    if (it.next()) |b| cfg_out.among = std.fmt.parseInt(u32, b, 10) catch 24;
+    if (it.next()) |c| cfg_out.min_rows = std.fmt.parseInt(u32, c, 10) catch 17;
+    if (cfg_out.keep == 0 or cfg_out.keep >= 8) return .{};
+    cfg_out.among = std.math.clamp(cfg_out.among, 8, 24);
+    if (cfg_out.min_rows < 2) cfg_out.min_rows = 2;
+    return cfg_out;
+}
+
+const PruneWideCfg = struct { tau: f32 = 0, mink: u32 = 8 };
+
+pub fn pruneWideCfg() PruneWideCfg {
+    const v = platform.c.getenv("TF_GLM_MOE_PRUNE_WIDE") orelse return .{};
+    const s = std.mem.span(v);
+    if (s.len == 0 or s[0] == '0') return .{};
+    var out = PruneWideCfg{};
+    var it = std.mem.splitScalar(u8, s, ',');
+    if (it.next()) |a| out.tau = std.fmt.parseFloat(f32, a) catch 0;
+    if (it.next()) |b| out.mink = std.math.clamp(std.fmt.parseInt(u32, b, 10) catch 4, 1, 8);
+    if (out.tau <= 0 or out.mink >= 8) return .{};
+    return out;
+}
+
 fn useInt8(p: *const Prompt) bool {
     return p.int8_mm != null and (!p.int8_prompt_only or !in_wide);
 }
@@ -120,12 +160,17 @@ pub fn init(gpa: std.mem.Allocator, arena: *st.Arena, device: mtl.Device, c: *co
     p.int8_prompt_only = false;
     p.xq = null;
     p.xa = null;
+    p.rcand = null;
+    p.rcsc = null;
+    p.rehist = null;
     try buffers(&p, arena, c, decode, cap, rows);
+    if (p.reroute_keep > 0) std.log.info("glm: opt-in wide MoE OEA reroute enabled (keep={d}, among={d}, min_rows={d})", .{ p.reroute_keep, p.reroute_among, p.reroute_min_rows });
+    if (p.prune_wide_tau > 0) std.log.info("glm: opt-in wide MoE tail pruning enabled (tau={d:.3}, mink={d})", .{ p.prune_wide_tau, p.prune_wide_mink });
     // m5: on by default where the GPU has tensor units; TF_GLM_OLD_MM=0 keeps 1.3.6's kernels, =1 the gathers alone
     const old_mode: u8 = if (platform.c.getenv("TF_GLM_OLD_MM")) |v| v[0] else '2';
     old_dense = old_mode == '2';
     if (old_mode != '0' and device.tensorUnits()) {
-        const src = try m5am.source(device, gpa, .{});
+        const src = try m5am.source(device, gpa, .{ .offs_end = true });
         defer gpa.free(src);
         const lib = try mtl.Library.fromSource(device, src, mtl.CompileOptions.mlx());
         defer lib.deinit();
@@ -136,7 +181,7 @@ pub fn init(gpa: std.mem.Allocator, arena: *st.Arena, device: mtl.Device, c: *co
     }
     const i8m = int8Mode();
     if (i8m != 0 and device.tensorUnits()) {
-        const src = try m5am.source(device, gpa, .{ .bits = 4, .group = 64, .int8 = true, .int8_cols = 64 });
+        const src = try m5am.source(device, gpa, .{ .bits = 4, .group = 64, .int8 = true, .int8_cols = 64, .offs_end = true });
         defer gpa.free(src);
         const lib = try mtl.Library.fromSource(device, src, mtl.CompileOptions.mlx());
         defer lib.deinit();
@@ -195,13 +240,30 @@ fn buffers(p: *Prompt, arena: *st.Arena, c: *const cfg.Config, decode: *const st
     p.sscore = try big.of(arena, select_rows * (@as(usize, cap) / c.kpool + 1) * 4);
     p.pick = try big.of(arena, n * 4);
     p.wts = try big.of(arena, n * 4);
-    p.counts = try big.of(arena, blocks * c.experts * 4);
-    p.starts = try big.of(arena, blocks * c.experts * 4);
-    p.offsets = try big.of(arena, c.experts * 4);
+    p.counts = try big.of(arena, blocks * (c.experts + 1) * 4);
+    p.starts = try big.of(arena, blocks * (c.experts + 1) * 4);
+    p.offsets = try big.of(arena, (c.experts + 1) * 4);
     p.order = try big.of(arena, n * 4);
     p.sorted = try big.of(arena, n * 4);
     const q_elems = @max(R * 16384, n * D);
     p.sums = try big.of(arena, q_elems / 64 * 4); // the widest dense K (MLA's out-projection), or a gather's
+    p.tile_grid = try big.of(arena, 32);
+    const rr = rerouteCfg();
+    p.reroute_keep = rr.keep;
+    p.reroute_among = rr.among;
+    p.reroute_min_rows = rr.min_rows;
+    const pw = pruneWideCfg();
+    p.prune_wide_tau = pw.tau;
+    p.prune_wide_mink = pw.mink;
+    if (rr.keep > 0) {
+        p.rcand = try big.of(arena, R * rr.among * 4);
+        p.rcsc = try big.of(arena, R * rr.among * 4);
+        p.rehist = try big.of(arena, c.experts * 4);
+    } else {
+        p.rcand = null;
+        p.rcsc = null;
+        p.rehist = null;
+    }
     if (int8Mode() != 0) {
         p.xq = try big.of(arena, q_elems);
         p.xa = try big.of(arena, q_elems / 64 * 4);
@@ -386,30 +448,50 @@ pub fn moe(p: *const Prompt, x: *const fwd.Ctx, e: mtl.ComputeEncoder, w: *const
     } else if (s & Class.routed == 0) { // down's rows put back in (row, slot) order for the combine
         if (path == .mm4 and useInt8(p)) {
             const im = p.int8_mm.?;
+            countTiles(p, x, e, n, E, w.gate.n, w.down.n);
             m5am.quantRows(e, im, 64, x_in, p.sums, p.xq.?, p.xa.?, M, w.gate.k);
             m5am.bindScales(e, p.xa.?);
-            m5am.gatherGlu(e, im, p.xq.?, p.sums, w.gate, w.up, p.offsets, p.order, p.act, n, E, c.topk, c.swiglu_limit);
+            m5am.gatherGluCounted(e, im, p.xq.?, p.sums, w.gate, w.up, p.offsets, p.order, p.act, n, E, c.topk, c.swiglu_limit, p.tile_grid);
             m5am.quantRows(e, im, 64, p.act, p.sums, p.xq.?, p.xa.?, n, w.down.k);
             m5am.bindScales(e, p.xa.?);
-            m5am.gatherTo(e, im, p.xq.?, p.sums, w.down, p.offsets, p.yp, p.order, n, E);
-            e.setPipeline(k.moe_combine);
-            bind(e, 0, .{ p.ys, p.yp, p.wts });
-            fwd.shape(e, 3, .{ M, c.topk });
-            bind(e, 4, .{out});
-            e.dispatchThreads(size(M * D, 1, 1), size(256, 1, 1));
+            m5am.gatherToCounted(e, im, p.xq.?, p.sums, w.down, p.offsets, p.yp, p.order, n, E, p.tile_grid.at(16));
+            const pruned = in_wide and p.prune_wide_tau > 0 and M >= 17;
+            if (pruned) {
+                e.setPipeline(k.combine_prune);
+                bind(e, 0, .{ p.ys, p.yp, p.wts });
+                e.setValue([4]u32{ M, D, 0, 0 }, 3);
+                bind(e, 4, .{out});
+                e.dispatchThreads(size(M * D, 1, 1), size(256, 1, 1));
+            } else {
+                e.setPipeline(k.moe_combine);
+                bind(e, 0, .{ p.ys, p.yp, p.wts });
+                fwd.shape(e, 3, .{ M, c.topk });
+                bind(e, 4, .{out});
+                e.dispatchThreads(size(M * D, 1, 1), size(256, 1, 1));
+            }
             return;
         }
         if (path == .mm4 and p.old_mm != null) {
             const om = p.old_mm.?;
+            countTiles(p, x, e, n, E, w.gate.n, w.down.n);
             m5am.rowSums(e, om, 64, x_in, p.sums, M, w.gate.k);
-            m5am.gatherGlu(e, om, x_in, p.sums, w.gate, w.up, p.offsets, p.order, p.act, n, E, c.topk, c.swiglu_limit);
+            m5am.gatherGluCounted(e, om, x_in, p.sums, w.gate, w.up, p.offsets, p.order, p.act, n, E, c.topk, c.swiglu_limit, p.tile_grid);
             m5am.rowSums(e, om, 64, p.act, p.sums, n, w.down.k);
-            m5am.gatherTo(e, om, p.act, p.sums, w.down, p.offsets, p.yp, p.order, n, E);
-            e.setPipeline(k.moe_combine);
-            bind(e, 0, .{ p.ys, p.yp, p.wts });
-            fwd.shape(e, 3, .{ M, c.topk });
-            bind(e, 4, .{out});
-            e.dispatchThreads(size(M * D, 1, 1), size(256, 1, 1));
+            m5am.gatherToCounted(e, om, p.act, p.sums, w.down, p.offsets, p.yp, p.order, n, E, p.tile_grid.at(16));
+            const pruned = in_wide and p.prune_wide_tau > 0 and M >= 17;
+            if (pruned) {
+                e.setPipeline(k.combine_prune);
+                bind(e, 0, .{ p.ys, p.yp, p.wts });
+                e.setValue([4]u32{ M, D, 0, 0 }, 3);
+                bind(e, 4, .{out});
+                e.dispatchThreads(size(M * D, 1, 1), size(256, 1, 1));
+            } else {
+                e.setPipeline(k.moe_combine);
+                bind(e, 0, .{ p.ys, p.yp, p.wts });
+                fwd.shape(e, 3, .{ M, c.topk });
+                bind(e, 4, .{out});
+                e.dispatchThreads(size(M * D, 1, 1), size(256, 1, 1));
+            }
             return;
         }
         const mm = if (path == .mm4) p.mm.mm_bf16 else p.mm.wide.?.mm2;
@@ -427,6 +509,16 @@ pub fn moe(p: *const Prompt, x: *const fwd.Ctx, e: mtl.ComputeEncoder, w: *const
     e.dispatchThreads(size(M * D, 1, 1), size(256, 1, 1));
 }
 
+fn countTiles(p: *const Prompt, x: *const fwd.Ctx, e: mtl.ComputeEncoder, n: u32, E: u32, gate_n: u32, down_n: u32) void {
+    const bm_glu = m5am.tileRows(n, E, true);
+    const bm_down = m5am.tileRows(n, E, false);
+    e.setPipeline(x.k.count_tiles);
+    bind(e, 0, .{ p.offsets, p.tile_grid });
+    const args = [6]u32{ E, n, bm_glu, bm_down, gate_n / 32, down_n / 64 };
+    e.setBytes(std.mem.asBytes(&args), 2);
+    e.dispatchGroups(size(1, 1, 1), size(256, 1, 1));
+}
+
 /// The route on M rows: the decode's router and top-k, pairs sorted by expert (`order`: each sorted pair's index).
 fn route(p: *const Prompt, x: *const fwd.Ctx, e: mtl.ComputeEncoder, w: *const wts.Moe, x_in: Ref, M: u32) void {
     const c = x.c;
@@ -435,26 +527,58 @@ fn route(p: *const Prompt, x: *const fwd.Ctx, e: mtl.ComputeEncoder, w: *const w
     const n = M * c.topk;
     if (fwd.on(x, "r_router")) moe_route.logits(e, k.route_logits, kernels.route_shape, x_in, w.router, p.logits_r, M); // the decode's bits, any rows
     if (!fwd.on(x, "r_topk")) return;
-    e.setPipeline(k.route_rows);
-    bind(e, 0, .{ p.logits_r, w.bias });
-    e.setValue(c.routed_scale, 2);
-    bind(e, 3, .{ p.pick, p.wts });
-    e.setValue(M, 5);
-    e.dispatchThreads(size(32 * M, 1, 1), size(256, 1, 1));
+    const prune_arg = if (in_wide and p.prune_wide_tau > 0 and M >= 17)
+        [2]f32{ p.prune_wide_tau, @floatFromInt(p.prune_wide_mink) }
+    else
+        [2]f32{ 0.0, 8.0 };
+    if (in_wide and p.reroute_keep > 0 and M >= p.reroute_min_rows and p.rcand != null) {
+        const a4 = [4]u32{ M, p.reroute_keep, p.reroute_among, 0 };
+        e.setPipeline(k.zero_u32);
+        bind(e, 0, .{p.rehist.?});
+        e.setValue(E, 1);
+        e.dispatchThreads(size(E, 1, 1), size(@min(E, 256), 1, 1));
+        e.setPipeline(k.route_rank);
+        bind(e, 0, .{ p.logits_r, w.bias, p.rcand.?, p.rcsc.?, p.rehist.? });
+        e.setValue(a4, 5);
+        e.dispatchThreads(size(32 * M, 1, 1), size(256, 1, 1));
+        e.setPipeline(k.route_shared);
+        bind(e, 0, .{ p.rcand.?, p.rcsc.?, p.rehist.? });
+        e.setValue(c.routed_scale, 3);
+        bind(e, 4, .{ p.pick, p.wts });
+        e.setValue(a4, 6);
+        e.setValue(prune_arg, 7);
+        e.dispatchThreads(size(M, 1, 1), size(@min(M, 256), 1, 1));
+    } else if (prune_arg[0] > 0.0) {
+        e.setPipeline(k.route_rows_prune);
+        bind(e, 0, .{ p.logits_r, w.bias });
+        e.setValue(c.routed_scale, 2);
+        bind(e, 3, .{ p.pick, p.wts });
+        e.setValue(M, 5);
+        e.setValue(prune_arg, 6);
+        e.dispatchThreads(size(32 * M, 1, 1), size(256, 1, 1));
+    } else {
+        e.setPipeline(k.route_rows);
+        bind(e, 0, .{ p.logits_r, w.bias });
+        e.setValue(c.routed_scale, 2);
+        bind(e, 3, .{ p.pick, p.wts });
+        e.setValue(M, 5);
+        e.dispatchThreads(size(32 * M, 1, 1), size(256, 1, 1));
+    }
+    const E_sort = E + 1;
     const blocks = (n + 255) / 256;
     e.setPipeline(p.k.get("custom_kernel_tf_sort_count_uint32_t_int32_t_int32_t"));
     bind(e, 0, .{p.pick});
-    params(e, 1, .{ n, E });
+    params(e, 1, .{ n, E_sort });
     bind(e, 2, .{p.counts});
     run(e, .{ blocks * 256, 1, 1 }, .{ 256, 1, 1 });
     e.setPipeline(p.k.get("custom_kernel_tf_sort_starts_int32_t_int32_t_int32_t_int32_t"));
     bind(e, 0, .{p.counts});
-    params(e, 1, .{ n, E });
+    params(e, 1, .{ n, E_sort });
     bind(e, 2, .{ p.starts, p.offsets });
-    run(e, .{ E, 1, 1 }, .{ E, 1, 1 });
+    run(e, .{ E_sort, 1, 1 }, .{ E_sort, 1, 1 });
     e.setPipeline(p.k.get("custom_kernel_tf_sort_place_uint32_t_int32_t_int32_t_uint32_t_uint32_t"));
     bind(e, 0, .{ p.pick, p.starts });
-    params(e, 2, .{ n, E });
+    params(e, 2, .{ n, E_sort });
     bind(e, 3, .{ p.order, p.sorted });
     run(e, .{ blocks * 256, 1, 1 }, .{ 256, 1, 1 });
 }

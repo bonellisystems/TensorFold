@@ -15,6 +15,29 @@ const bind = fwd.bind;
 const shape = fwd.shape;
 const size = fwd.size;
 
+const PruneSelectArgs = extern struct { rows: i32, mink: i32, tau: f32, scale: f32 };
+pub const PruneCfg = struct { tau: f32 = 0, mink: u32 = 8 };
+var prune_init: bool = false;
+var prune_cfg: PruneCfg = .{};
+
+pub fn pruneCfg() PruneCfg {
+    if (!prune_init) {
+        prune_init = true;
+        if (@import("sys").c.getenv("TF_GLM_MOE_PRUNE")) |v| {
+            const s = std.mem.span(v);
+            var it = std.mem.splitScalar(u8, s, ',');
+            if (it.next()) |a| prune_cfg.tau = std.fmt.parseFloat(f32, a) catch 0;
+            if (it.next()) |b| prune_cfg.mink = std.math.clamp(std.fmt.parseInt(u32, b, 10) catch 4, 1, 8);
+            if (prune_cfg.tau > 0 and prune_cfg.mink < 8) {
+                std.log.info("glm: opt-in decode MoE tail pruning enabled (tau={d:.3}, mink={d})", .{ prune_cfg.tau, prune_cfg.mink });
+            } else {
+                prune_cfg = .{};
+            }
+        }
+    }
+    return prune_cfg;
+}
+
 comptime {
     std.debug.assert(st.max_rows == wide.max_members); // the route's member lists, read by wide.moe's unique launches
 }
@@ -86,11 +109,34 @@ pub fn block(x: *const Ctx, e: mtl.ComputeEncoder, w: *const wts.Moe, x_in: Ref,
             if (full) return false;
         }
     } else if (native(w, .both) and s & (Class.shared | Class.routed) == 0) {
-        const one = rows == 1 and x.fused_route; // the gate/up groups replay the select: the logits alone
-        if (s & Class.route == 0 and one and on(x, "r_router")) logits(x, e, w, x_in, rows);
-        if (s & Class.route == 0 and !one) route(x, e, w, x_in, rows);
+        const pr = pruneCfg();
+        const do_prune = pr.tau > 0 and pr.mink < top and x.fused_route and x.dump == null;
+        const one = rows == 1 and x.fused_route and !do_prune; // the gate/up groups replay the select: the logits alone
+        if (do_prune) {
+            if (s & Class.route == 0) {
+                if (on(x, "r_router")) logits(x, e, w, x_in, rows);
+                if (on(x, "r_topk")) {
+                    e.setPipeline(k.route_select_prune);
+                    bind(e, 0, .{ sc.logits_r, w.bias });
+                    e.setValue(PruneSelectArgs{ .rows = @intCast(rows), .mink = @intCast(pr.mink), .tau = pr.tau, .scale = c.routed_scale }, 2);
+                    bind(e, 3, .{ sc.pick, sc.wts, sc.uids, sc.umem, sc.ucount });
+                    e.dispatchGroups(size(1, 1, 1), size(512, 1, 1));
+                }
+            }
+        } else {
+            if (s & Class.route == 0 and one and on(x, "r_router")) logits(x, e, w, x_in, rows);
+            if (s & Class.route == 0 and !one) route(x, e, w, x_in, rows);
+        }
         both(x, e, w, x_in, rows, one); // the shared expert as the gathers' last slot: two launches fewer
         if (s & Class.combine != 0 or !on(x, "combine")) return false;
+        if (do_prune) {
+            e.setPipeline(k.combine_prune);
+            bind(e, 0, .{ sc.ye, sc.ye, sc.wts });
+            e.setValue([4]u32{ rows, c.hidden, 1, 0 }, 3);
+            bind(e, 4, .{sc.branch});
+            e.dispatchThreads(size(rows * c.hidden, 1, 1), size(256, 1, 1));
+            return false;
+        }
         if (leave) return true;
         e.setPipeline(k.combine_0);
         bind(e, 0, .{ sc.ye, sc.ye, sc.wts });

@@ -19,7 +19,9 @@ pub const Format = struct { bits: u8 = 4, group: u16 = 64, out_f32: bool = false
     /// 8-bit codes whose scale is the same over each 256 columns of a row and whose bias is minus 128 scales
     /// (`row_projection.symScan`): int8 tiles of q - 128, the int32 sums run on over those columns (x's scale a 256
     /// too), no bias and no row sums. `quantRows` takes 256 as its group.
-    sym: bool = false };
+    sym: bool = false,
+    /// When true, `offsets[experts]` holds the end of the last active expert (allowing trailing pruned slots).
+    offs_end: bool = false };
 
 /// The kernel source for `f` (nax.h inlined for this GPU).
 pub fn source(device: mtl.Device, a: std.mem.Allocator, f: Format) ![]u8 {
@@ -38,12 +40,12 @@ pub fn source(device: mtl.Device, a: std.mem.Allocator, f: Format) ![]u8 {
         .weighted => "#define TF_GLU_WEIGHTED 1\n",
     };
     const out = if (f.out_f32) "float" else "bfloat";
-    const head = "#define TF_BITS {d}\n#define TF_GROUP {d}\n#define TF_OUT_T {s}\n{s}{s}{s}{s}{s}{s}{s}";
+    const head = "#define TF_BITS {d}\n#define TF_GROUP {d}\n#define TF_OUT_T {s}\n{s}{s}{s}{s}{s}{s}{s}{s}";
     var line: [48]u8 = undefined;
     const int8 = if (f.int8) try std.fmt.bufPrint(&line, "#define TF_I8 1\n#define TF_QG {d}\n", .{f.int8_cols}) else "";
     var fold_line: [48]u8 = undefined;
     const fold = if (f.fold != 0) try std.fmt.bufPrint(&fold_line, "#define TF_FOLD 1\n#define TF_QF {d}\n", .{f.fold}) else "";
-    return std.fmt.allocPrint(a, head, .{ f.bits, f.group, out, glu, int8, if (f.coded) "#define TF_CODED 1\n" else "", if (f.fp4) "#define TF_FP4 1\n" else "", fold, if (f.sym) "#define TF_SYM 1\n#define TF_QF 256\n" else "", body });
+    return std.fmt.allocPrint(a, head, .{ f.bits, f.group, out, glu, int8, if (f.coded) "#define TF_CODED 1\n" else "", if (f.fp4) "#define TF_FP4 1\n" else "", fold, if (f.sym) "#define TF_SYM 1\n#define TF_QF 256\n" else "", if (f.offs_end) "#define TF_OFFS_END 1\n" else "", body });
 }
 
 /// Entry points: row sums, the dense matmul, gathers by tile height, scattering gathers, the experts' gate and up through a pair order into SwiGLU.

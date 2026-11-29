@@ -394,6 +394,126 @@ pub fn run(p: *const pm.Prompt, x: *fwd.Ctx, e: mtl.ComputeEncoder, b: *const Bu
     }
 }
 
+/// Batched prefill for several fresh short prompts (`M <= b.rows`, `S <= b.streams`):
+/// runs the backbone once across all prompt rows, flips every stream's KDA state, copies each stream's last hidden
+/// row into `lasts[i]`, absorbs `g.rows - 1` prompt rows into MTP caches (when enabled), and projects ONLY the `S`
+/// last rows through the LM head into `b.picks[0..S]`.
+pub fn prefill(
+    p: *const pm.Prompt,
+    x: *fwd.Ctx,
+    e: mtl.ComputeEncoder,
+    b: *const Bufs,
+    segs: []const fwd.Seg,
+    lasts: []const Ref,
+    mtp_flags: []const bool,
+    prompts: []const []const u32,
+    rules: []const fwd.Rule,
+) void {
+    const c = x.c;
+    const ss = &p.streams;
+    const D: usize = c.hidden;
+    const M = rowsOf(segs);
+    const S: u32 = @intCast(segs.len);
+    std.debug.assert(x.sc == ss and M <= p.rows and M <= b.rows and S <= b.streams and c.tp == 1);
+    const W = c.kdaWidth();
+    const pitch: usize = std.mem.alignForward(usize, c.kdaProj(), 64);
+    fillMeta(b.meta, segs, c.kv_lora);
+    const kda_one = kdaTogether(b, segs);
+    if (kda_one) fillKda(b, segs, c.countKind(.kda));
+    fwd.embed(x, e, b.ids, M, 0);
+    var pending = false;
+    var ki: usize = 0;
+    var mi: usize = 0;
+    for (0..c.run) |li| {
+        const L = &x.w.layers[li];
+        const hcs = L.hc.?;
+        fwd.boundary(x, e, M, pending, hcs[0], L.in_norm);
+        switch (L.attn) {
+            .kda => |*a| {
+                pm.qmm(p, e, ss.normed, a.in_proj, p.proj, M);
+                const one = kda_one and wide.kdaGate(if (x.k.wide) |*pw| pw else null, a.f_b, a.g_b) == .generated and !wide.tfq3.q8Kda(a.in_proj, a.f_b, a.g_b);
+                if (one) {
+                    kdaLaunch(x, e, b, a, p.proj, b.kmeta.at(ki * b.streams * 32), b.home.?, p.y, S);
+                } else for (segs) |g| {
+                    const y = stateOf(x, g);
+                    fwd.kdaStep(&y, e, ki, a, p.proj.at(@as(usize, g.row0) * pitch * 2), g.rows, p.y.at(@as(usize, g.row0) * W * 2));
+                }
+                pm.qmm(p, e, p.y, a.o_proj, ss.branch, M);
+                ki += 1;
+            },
+            .mla => |*a| {
+                mla(p, x, e, mi, a, ss.normed, segs, b);
+                mi += 1;
+            },
+        }
+        fwd.boundary(x, e, M, true, hcs[1], L.post_norm);
+        switch (L.mlp) {
+            .dense => |*d| {
+                pm.qmm(p, e, ss.normed, d.gate_up, p.gu, M);
+                pm.swiglu(x, e, p.gu, p.actd, M, c.dense_inter);
+                pm.qmm(p, e, p.actd, d.down, ss.branch, M);
+            },
+            .moe => |*m| pm.moe(p, x, e, m, ss.normed, M, null),
+        }
+        pending = true;
+    }
+    fwd.boundary(x, e, M, true, null, null);
+    e.setPipeline(x.k.stream_mean);
+    bind(e, 0, .{ ss.x[x.xi], ss.raw });
+    e.setValue([2]u32{ c.hidden, M }, 2);
+    e.dispatchThreads(size(c.hidden, M, 1), size(256, 1, 1));
+    fwd.rms(x, e, ss.raw, x.w.norm, ss.hidden, M, c.hidden, c.hidden, c.hidden, c.eps);
+    // Flip KDA state for every stream and gather each stream's final hidden row into `slot.last` and `ss.normed[i]`.
+    for (segs, lasts, 0..) |g, dst_last, i| {
+        var y = stateOf(x, g);
+        fwd.flipKda(&y);
+        const h_last = ss.hidden.at(@as(usize, g.row0 + g.rows - 1) * D * 2);
+        copyWords(x, e, h_last, dst_last, D / 2);
+        copyWords(x, e, h_last, ss.normed.at(i * D * 2), D / 2);
+    }
+    // Absorb `g.rows - 1` prompt rows into the MTP head cache in one batched `headIn` pass.
+    if (x.w.mtp != null and b.dids != null) {
+        const dids: [*]u32 = @ptrCast(@alignCast(b.dids.?.addr()));
+        var offsets: [max_streams]u32 = undefined;
+        var A: u32 = 0;
+        for (segs, mtp_flags, prompts, 0..) |g, want_mtp, toks, i| {
+            offsets[i] = A;
+            if (!want_mtp or g.rows <= 1) continue;
+            const n = g.rows - 1;
+            copyWords(x, e, ss.hidden.at(@as(usize, g.row0) * D * 2), ss.raw.at(@as(usize, A) * D * 2), @as(usize, n) * D / 2);
+            @memcpy(dids[A..][0..n], toks[1..g.rows]);
+            A += n;
+        }
+        if (A > 0) {
+            const XP: u32 = @intCast(std.mem.alignForward(usize, c.xProj(), 64));
+            const L = &x.w.layers[c.layers];
+            const mw = &L.attn.mla;
+            const m_mi = c.countKind(.mla);
+            headIn(p, x, e, b.dids.?, ss.raw, A);
+            for (segs, mtp_flags, 0..) |g, want_mtp, i| {
+                if (!want_mtp or g.rows <= 1) continue;
+                const n = g.rows - 1;
+                const a_off: usize = offsets[i];
+                const y = stateOf(x, g);
+                fwd.mlaCache(&y, e, m_mi, mw, p.m_xn.at(a_off * D * 2), p.xp.at(a_off * XP * 2), XP, p.iw.at(a_off * c.i_heads * 2), null, n, 0);
+            }
+        }
+    }
+    // Project ONLY the S last rows through the LM head and draw S first tokens into `b.picks[0..S]`.
+    pm.qmm(p, e, ss.normed, x.w.head, b.logits, S);
+    var r: u32 = 0;
+    while (r < S) : (r += draw.max_rows) {
+        const n: u32 = @min(@as(u32, draw.max_rows), S - r);
+        var d: fwd.Draws = .{};
+        if (rules.len > 0) {
+            @memcpy(d.rules[0..n], rules[r..][0..n]);
+            d.n = n;
+        }
+        const payload = draw.Payload.init(if (rules.len > 0) &d else null, n, c.vocab);
+        @import("draw_dispatch.zig").encode(e, x.k.sample, x.k.argmax, b.logits.buf, b.logits.off + @as(usize, r) * c.vocab * 2, b.picks.buf, b.picks.off + @as(usize, r) * 4, &payload, c.vocab);
+    }
+}
+
 /// One stream's head work after a round: it absorbs `n` rows (`h`: the first of them, bf16 [n, hidden]) with their
 /// next tokens `follow`, then drafts `depth` tokens into `held` (u32, a level each).
 pub const Item = struct { s: *st.State, h: Ref, n: u32, follow: []const u32, depth: u32, held: Ref };

@@ -18,6 +18,7 @@ const dflash = @import("metal_dflash_rounds.zig");
 
 /// One stream's window and a shared forward's rows, ms on one M5 Ultra (a pair times its own at load: timing.zig).
 pub const one_mac_window_costs = costTable(13.0, 4.1);
+pub const one_mac_prune_costs = costTable(9.5, 2.6);
 pub const one_mac_shared_costs = costTable(8.4 + 4.1, 4.1);
 /// The acceptance estimates' rate, below the core's 0.15: a stream takes about twice the misses in a row to go plain.
 pub const depth_rate = 0.08;
@@ -50,6 +51,39 @@ const wide_draft_costs = blk: {
     break :blk c;
 };
 
+/// Fast wide cost table when opt-in OEA rerouting (TF_GLM_REROUTE) reduces active experts per wide round.
+const wide_fast_costs = blk: {
+    @setEvalBranchQuota(20000);
+    var c: [@import("wide_round.zig").max_rows]lanes.config.Cost = undefined;
+    for (&c, 0..) |*x, i| {
+        const r: f64 = @floatFromInt(i + 1);
+        x.* = .{ .width = i + 1, .ms = if (i < st.max_rows) 8.4 + 4.1 * r else 78.0 + 0.55 * r };
+    }
+    break :blk c;
+};
+
+const RelaxCfg = struct { tgap: f32 = 0, norep: usize = 0 };
+var relax_init: bool = false;
+var relax_cfg: RelaxCfg = .{};
+
+fn getRelax() RelaxCfg {
+    if (!relax_init) {
+        relax_init = true;
+        if (@import("sys").c.getenv("TF_GLM_RELAX")) |v| {
+            const s = std.mem.span(v);
+            var it = std.mem.splitScalar(u8, s, ',');
+            if (it.next()) |a| relax_cfg.tgap = std.fmt.parseFloat(f32, a) catch 0;
+            if (it.next()) |nr| relax_cfg.norep = std.fmt.parseInt(usize, nr, 10) catch 0;
+            if (relax_cfg.tgap > 0) std.log.info("glm: opt-in relaxed speculative verify enabled (tgap={d:.3}, norep={d})", .{ relax_cfg.tgap, relax_cfg.norep });
+        }
+    }
+    return relax_cfg;
+}
+
+fn bf16f32(bits: u16) f32 {
+    return @bitCast(@as(u32, bits) << 16);
+}
+
 fn costTable(comptime one: f64, comptime row: f64) [st.max_rows]lanes.config.Cost {
     var c: [st.max_rows]lanes.config.Cost = undefined;
     for (&c, 0..) |*x, i| x.* = .{ .width = i + 1, .ms = one + row * @as(f64, @floatFromInt(i)) };
@@ -79,7 +113,7 @@ pub const Backend = struct {
     }
 
     pub fn backend(b: *Backend) be.Backend {
-        return .{ .ptr = b, .vtable = &.{ .prefill = prefill, .prefill_step = prefillStep, .first = first, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .draft_capacity = draftCapacity, .probabilities = chances, .tree = heldRows, .release = release, .reports_fill = true } };
+        return .{ .ptr = b, .vtable = &.{ .prefill = prefill, .prefill_many = prefillMany, .many_rows = 512, .prefill_step = prefillStep, .first = first, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .draft_capacity = draftCapacity, .probabilities = chances, .tree = heldRows, .release = release, .reports_fill = true } };
     }
 
     /// Windows of up to 16 rows (drafted == plain at every width), the MTP head's chains, every stream in one forward.
@@ -102,14 +136,14 @@ pub const Backend = struct {
             .speculate_early = false,
             .plain_guard = if (@import("sys").c.getenv("TF_GLM_PLAIN_GUARD")) |v| v[0] != '0' else true, // a shared round's draft row costs about what a plain row does: draft where it wins
             .drafts = if (b.sl.wide) |w| (if (w.drafts) wide_depth else 4) else 4,
-            .window_costs = if (b.costs) |*c| &c.window else if (b.sl.e.ep == null) &one_mac_window_costs else &.{},
+            .window_costs = if (b.costs) |*c| &c.window else if (b.sl.e.ep == null) (if (@import("moe.zig").pruneCfg().tau > 0) &one_mac_prune_costs else &one_mac_window_costs) else &.{},
             .mtp_step_ms = if (b.costs) |c| c.head_ms else 1.3,
             .depth_rate = depth_rate,
             .streams_exact = true,
             .hidden_rows = true,
             .batch_rows = if (b.sl.wide) |w| (if (w.drafts) w.rows else w.streams) else st.max_rows,
             .max_streams = @intCast(b.sl.slots.len),
-            .shared_costs = if (b.sl.wide) |w| (if (w.drafts) wide_draft_costs[0..w.rows] else wide_costs[0..w.streams]) else if (b.sl.e.ep == null) &one_mac_shared_costs else &.{},
+            .shared_costs = if (b.sl.wide) |w| (if (w.drafts) (if (@import("prompt.zig").rerouteCfg().keep > 0 or @import("prompt.zig").pruneWideCfg().tau > 0) wide_fast_costs[0..w.rows] else wide_draft_costs[0..w.rows]) else wide_costs[0..w.streams]) else if (b.sl.e.ep == null) &one_mac_shared_costs else &.{},
             .draft_streams = true,
             // m5: without wide drafts a wide round is a row a stream; with them, from `wide_plain` streams on
             .plain_streams = if (b.sl.wide) |w| (if (w.drafts) wide_plain else st.max_rows + 1) else 0,
@@ -137,6 +171,55 @@ pub const Backend = struct {
 
     fn prefill(ptr: *anyopaque, s: *Stream) anyerror!void {
         while (!try prefillStep(ptr, s, 0)) {}
+    }
+    fn prefillMany(ptr: *anyopaque, ss: []const *Stream) anyerror!bool {
+        const b = self(ptr);
+        const e = b.sl.e;
+        const w = if (b.sl.wide) |*wb| wb else return false;
+        if (e.ep != null or e.followsPeer() or b.rounds != null or e.pr == null) return false;
+        if (ss.len < 2 or ss.len > w.streams) return false;
+        for (ss) |s| {
+            const p = s.prompt();
+            if (p.len == 0 or p.len > w.rows or p.len + s.max_new + st.max_rows + 1 > pool.capacity(b.sl)) return false;
+            if (s.images.len > 0 or s.reuse.marks.len > 0 or s.prompt_logprobs != null or s.isCancelled()) return false;
+            if (s.reuse.saved != null and s.reuse.at >= 32) return false;
+        }
+        var free_n: usize = 0;
+        for (b.sl.slots) |sl| free_n += @intFromBool(!sl.used);
+        if (free_n < ss.len) return false;
+        var slot_ids: [@import("wide_round.zig").max_streams]u32 = undefined;
+        var prompts: [@import("wide_round.zig").max_streams][]const u32 = undefined;
+        var rules: [@import("wide_round.zig").max_streams]fwd.Rule = undefined;
+        var sampled = false;
+        var opened_n: usize = 0;
+        errdefer for (ss[0..opened_n]) |s| release(b, s);
+        for (ss, 0..) |s, k| {
+            const p = s.prompt();
+            const i = b.sl.pick(null) orelse return false;
+            try b.by.put(b.gpa, s, i);
+            opened_n += 1;
+            pool.reserve(b.sl, i, need(p.len, s.max_new), null) catch |err| {
+                for (ss[0..opened_n]) |os| release(b, os);
+                opened_n = 0;
+                if (err == error.PoolFull) return false;
+                return err;
+            };
+            try b.sl.begin(i, p, s.drafts);
+            s.cached = 0;
+            s.fill_at.store(0, .monotonic);
+            slot_ids[k] = i;
+            prompts[k] = p;
+            const greedy = fwd.Rule.greedy(e.c.vocab);
+            rules[k] = if (s.sampling) |sp| if (sp.temperature > 0) fwd.ruleOf(sp, @intCast(p.len), e.c.vocab) else greedy else greedy;
+            sampled = sampled or !rules[k].isGreedy();
+        }
+        try b.sl.prefillMany(slot_ids[0..ss.len], prompts[0..ss.len], if (sampled) rules[0..ss.len] else &.{});
+        for (ss) |s| {
+            const plen: u32 = @intCast(s.prompt().len);
+            lanes.prefill_widths.completed(b.gpa, s, plen);
+            s.fill_at.store(plen, .monotonic);
+        }
+        return true;
     }
     fn prefillStep(ptr: *anyopaque, s: *Stream, _: u32) anyerror!bool {
         return prompt_fill.step(self(ptr), s, 0);
@@ -382,6 +465,10 @@ pub const Backend = struct {
         const b = self(ptr);
         const i = try b.slotOf(s);
         if (position != b.sl.length(i)) return error.PositionMismatch;
+        if (b.sl.slots[i].first_pick) |tok| {
+            b.sl.slots[i].first_pick = null;
+            return b.sl.ringPut(tok);
+        }
         return b.sl.ringPut(Engine.u32s(b.sl.e.sc.picks, 1)[0]);
     }
 
@@ -462,11 +549,55 @@ pub const Backend = struct {
         }
         const t_picks = rp.tick(b.sl.prof);
         const picks = Engine.u32s(if (wide_round) b.sl.wide.?.picks else b.sl.e.sc.picks, total);
+        const relax = getRelax();
+        const vocab: usize = b.sl.e.c.vocab;
+        const logit_words: ?[*]const u16 = if (relax.tgap > 0) @ptrCast(@alignCast((if (wide_round) b.sl.wide.?.logits else b.sl.e.sc.logits).addr())) else null;
         var row: usize = 0;
         for (windows, out, b.wins.items) |w, o, win| {
             @memcpy(o.sampled, picks[row..][0..w.rows()]);
             @memcpy(o.drafts[0..w.held], Engine.u32s(b.sl.slots[win.slot].held, w.held));
             @memcpy(o.drafts[w.held..], w.tokens);
+            if (logit_words) |words| if (w.rows() > 1 and w.stream.sampling == null) {
+                const ctx = w.stream.context.items;
+                var r: usize = 0;
+                while (r + 1 < w.rows()) : (r += 1) {
+                    const best = o.sampled[r];
+                    const cand = o.drafts[r];
+                    if (cand == best) continue;
+                    if (cand >= vocab or best >= vocab) break;
+                    const rw = words + (row + r) * vocab;
+                    if (bf16f32(rw[cand]) < bf16f32(rw[best]) - relax.tgap) break;
+                    if (relax.norep > 0 and ctx.len >= 3) {
+                        var hist: [st.max_rows + 3]u32 = undefined;
+                        var hlen: usize = 0;
+                        const keep_ctx = @min(ctx.len, 3);
+                        for (ctx[ctx.len - keep_ctx ..]) |t| {
+                            hist[hlen] = t;
+                            hlen += 1;
+                        }
+                        for (o.drafts[0..r]) |t| {
+                            hist[hlen] = t;
+                            hlen += 1;
+                        }
+                        if (hlen >= 3) {
+                            const a0 = hist[hlen - 3];
+                            const a1 = hist[hlen - 2];
+                            const a2 = hist[hlen - 1];
+                            const start_i = ctx.len -| relax.norep;
+                            var rep = false;
+                            var k = start_i;
+                            while (k + 3 < ctx.len) : (k += 1) {
+                                if (ctx[k] == a0 and ctx[k + 1] == a1 and ctx[k + 2] == a2 and ctx[k + 3] == cand) {
+                                    rep = true;
+                                    break;
+                                }
+                            }
+                            if (rep) break;
+                        }
+                    }
+                    o.sampled[r] = cand;
+                }
+            };
             if (b.rounds) |r| r.sawWindow(win.slot, @intCast(w.held + w.tokens.len));
             row += w.rows();
         }

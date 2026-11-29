@@ -45,6 +45,7 @@ pub const Slot = struct {
     width: u32 = 0, // the last window's rows
     seen: u64 = 0, // the window that last ran this slot's rows
     wide_rows: bool = false, // m5: its last window's rows ran in a wide round (their projections are the round's)
+    first_pick: ?u32 = null, // batched prefill's drawn first token for this slot
     region: ?pool_mod.Region = null, // pooled: this stream's share of the MLA pool (pool.zig)
 };
 
@@ -266,6 +267,7 @@ pub const Slots = struct {
         slot.mtp = drafts and sl.e.hasMtp();
         slot.held_n = 0;
         slot.rows = 0;
+        slot.first_pick = null;
         slot.prompt_len = @intCast(prompt.len);
         slot.prompt_tokens = tokens;
     }
@@ -677,6 +679,65 @@ pub const Slots = struct {
         for (order, 0..) |k, i| copyWords(&x, enc, sl.picks.at(i * 4), sl.slots[reqs[k].slot].held.at(level * 4), 1);
     }
 
+    /// Batched prefill for several fresh short prompts (`prefillMany`): sub-batches in `<= b.rows` chunks.
+    pub fn prefillMany(sl: *Slots, slot_ids: []const u32, prompts: []const []const u32, rules: []const fwd.Rule) !void {
+        const e = sl.e;
+        const b = if (sl.wide) |*w| w else return error.WindowOutOfStep;
+        const pr = &e.pr.?;
+        if (slot_ids.len == 0 or slot_ids.len != prompts.len or slot_ids.len > b.streams) return error.WindowOutOfStep;
+        sl.settleAll();
+        try sl.flush();
+        sl.e.sync();
+        sl.dropRing();
+        const pool = mtl.objc.Pool.push();
+        defer pool.pop();
+        var start: usize = 0;
+        while (start < slot_ids.len) {
+            var end = start;
+            var total: u32 = 0;
+            while (end < slot_ids.len) {
+                const plen: u32 = @intCast(prompts[end].len);
+                if (end > start and total + plen > b.rows) break;
+                total += plen;
+                end += 1;
+            }
+            const chunk_n = end - start;
+            const ids = Engine.u32s(b.ids, b.rows);
+            var segs: [wide_round.max_streams]fwd.Seg = undefined;
+            var lasts: [wide_round.max_streams]Ref = undefined;
+            var mtp_flags: [wide_round.max_streams]bool = undefined;
+            var row_at: u32 = 0;
+            for (0..chunk_n) |ci| {
+                const slot = try sl.slotAt(slot_ids[start + ci]);
+                const toks = prompts[start + ci];
+                const plen: u32 = @intCast(toks.len);
+                @memcpy(ids[row_at..][0..plen], toks);
+                segs[ci] = .{ .s = &slot.s, .row0 = row_at, .rows = plen, .pos = 0 };
+                lasts[ci] = slot.last;
+                mtp_flags[ci] = slot.mtp;
+                row_at += plen;
+            }
+            var x = e.ctx();
+            x.sc = &pr.streams;
+            x.s = segs[0].s;
+            const cb_enc = e.begin();
+            const chunk_rules: []const fwd.Rule = if (rules.len > 0) rules[start..end] else &.{};
+            wide_round.prefill(pr, &x, cb_enc.enc, b, segs[0..chunk_n], lasts[0..chunk_n], mtp_flags[0..chunk_n], prompts[start..end], chunk_rules);
+            try e.finish(cb_enc.cb, cb_enc.enc);
+            const picks = Engine.u32s(b.picks, chunk_n);
+            for (0..chunk_n) |ci| {
+                const slot = &sl.slots[slot_ids[start + ci]];
+                const plen: u32 = @intCast(prompts[start + ci].len);
+                slot.s.pos = plen;
+                if (slot.mtp and plen > 1) slot.s.mtp_pos = plen - 1;
+                slot.first_pick = picks[ci];
+                sl.gpa.free(slot.prompt_tokens);
+                slot.prompt_tokens = &.{};
+            }
+            start = end;
+        }
+    }
+
     /// The stream in slot `i` left; once every slot is free, pending work commits on this thread (its pool's owner).
     pub fn release(sl: *Slots, i: u32) void {
         if (i >= sl.slots.len) return;
@@ -686,6 +747,7 @@ pub const Slots = struct {
         slot.used = false;
         slot.rows = 0;
         slot.held_n = 0;
+        slot.first_pick = null;
         if (sl.pool != null) pool_mod.leave(sl, i);
         for (sl.slots) |s| if (s.used) return;
         rp.report(sl.prof);

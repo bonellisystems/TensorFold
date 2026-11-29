@@ -590,3 +590,302 @@ kernel void glm_dense_indices(device int* indices [[buffer(0)]], constant uint4&
   const uint position = p0 + p.y;
   indices[size_t(p.y) * width + p.x] = p.x <= position ? int(p.x) : -1;
 }
+
+// Indirect dispatch grids for m5_affine_mm gatherGlu and gatherTo: skips empty expert tiles.
+// a = { experts, total, bm_glu, bm_down, glu_cols, down_cols }; writes two 3-word grids at GRID[0..2] and GRID[4..6].
+// OFFS has length experts + 1 so OFFS[experts] holds the end of active experts (excluding trailing pruned slots).
+kernel void glm_count_tiles(const device int* OFFS [[buffer(0)]], device uint* GRID [[buffer(1)]],
+                            const constant uint* a [[buffer(2)]], uint t [[thread_position_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  const uint experts = a[0], bm_glu = a[2], bm_down = a[3];
+  uint g = 0, d = 0;
+  for (uint e = t; e < experts; e += 256u) {
+    const uint first = uint(OFFS[e]);
+    const uint last = uint(OFFS[e + 1u]);
+    const uint c = last > first ? last - first : 0u;
+    if (c > 0u) {
+      g += (c + bm_glu - 1u) / bm_glu;
+      d += (c + bm_down - 1u) / bm_down;
+    }
+  }
+  g = simd_sum(g);
+  d = simd_sum(d);
+  threadgroup uint sgg[8], sgd[8];
+  if (lane == 0u) { sgg[sg] = g; sgd[sg] = d; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (t == 0u) {
+    uint gt = 0, dt = 0;
+    for (uint i = 0; i < 8u; i++) { gt += sgg[i]; dt += sgd[i]; }
+    GRID[0] = a[4]; GRID[1] = gt; GRID[2] = 1u; GRID[3] = 0u;
+    GRID[4] = a[5]; GRID[5] = dt; GRID[6] = 1u; GRID[7] = 0u;
+  }
+}
+
+kernel void glm_zero_u32(device uint* dst [[buffer(0)]], constant uint& n [[buffer(1)]],
+                         uint i [[thread_position_in_grid]]) {
+  if (i < n) dst[i] = 0u;
+}
+
+// Opt-in wide MoE tail pruning without OEA: drops tail experts k >= mink with w[k] < tau * w[0] into dummy bucket NE.
+kernel void glm_route_rows_prune(const device float* LOGITS [[buffer(0)]], const device float* BIAS [[buffer(1)]],
+                                 constant float& SCALE [[buffer(2)]], device uint* PICK [[buffer(3)]],
+                                 device float* WTS [[buffer(4)]], constant uint& rows [[buffer(5)]],
+                                 constant float2& prune [[buffer(6)]],
+                                 uint gid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  constexpr int NE = 288, TOPK = 8, PER = (NE + 31) / 32;
+  const int r = int(gid / 32);
+  if (r >= int(rows)) return;
+  float c[PER], sc[PER];
+  for (int j = 0; j < PER; j++) {
+    const int id = j * 32 + int(lane);
+    if (id < NE) {
+      sc[j] = glm_sigmoid_precise(LOGITS[r * NE + id]);
+      c[j] = sc[j] + BIAS[id];
+    } else {
+      sc[j] = 0.0f; c[j] = -INFINITY;
+    }
+  }
+  uint picked[TOPK];
+  float w[TOPK];
+  for (int k = 0; k < TOPK; k++) {
+    float best = -INFINITY, bsc = 0.0f;
+    int bid = NE;
+    for (int j = 0; j < PER; j++) {
+      const int id = j * 32 + int(lane);
+      if (id < NE && (c[j] > best || (c[j] == best && id < bid))) { best = c[j]; bid = id; bsc = sc[j]; }
+    }
+    for (int off = 16; off > 0; off /= 2) {
+      const float ob = simd_shuffle_xor(best, off);
+      const int oi = simd_shuffle_xor(bid, off);
+      const float os = simd_shuffle_xor(bsc, off);
+      if (ob > best || (ob == best && oi < bid)) { best = ob; bid = oi; bsc = os; }
+    }
+    picked[k] = uint(bid);
+    w[k] = bsc;
+    if (int(lane) == bid % 32) c[bid / 32] = -INFINITY;
+  }
+  if (lane == 0) {
+    const float tau = prune.x;
+    const int mink = int(prune.y);
+    const float thr = tau * w[0];
+    float total = 0.0f;
+    for (int k = 0; k < TOPK; k++) {
+      if (k >= mink && w[k] < thr) {
+        picked[k] = uint(NE);
+        w[k] = 0.0f;
+      } else {
+        total += w[k];
+      }
+    }
+    const float inv = total > 0.0f ? (SCALE / total) : 0.0f;
+    for (int k = 0; k < TOPK; k++) {
+      PICK[r * TOPK + k] = picked[k];
+      WTS[r * TOPK + k] = w[k] * inv;
+    }
+  }
+}
+
+// Opt-in OEA phase 1 (TF_GLM_REROUTE): top `among` (<= 24) candidates per row + weighted batch popularity histogram.
+kernel void glm_route_rank(const device float* LOGITS [[buffer(0)]], const device float* BIAS [[buffer(1)]],
+                           device uint* CAND [[buffer(2)]], device float* CSC [[buffer(3)]],
+                           device atomic_uint* EHIST [[buffer(4)]], constant uint4& a [[buffer(5)]],
+                           uint gid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  constexpr int NE = 288, PER = (NE + 31) / 32;
+  const uint rows = a.x, keep = a.y, among = a.z;
+  const uint r = gid / 32u;
+  if (r >= rows) return;
+  float c[PER], sc[PER];
+  for (int j = 0; j < PER; j++) {
+    const int id = j * 32 + int(lane);
+    if (id < NE) {
+      sc[j] = glm_sigmoid_precise(LOGITS[r * NE + id]);
+      c[j] = sc[j] + BIAS[id];
+    } else {
+      sc[j] = 0.0f; c[j] = -INFINITY;
+    }
+  }
+  for (uint k = 0; k < among; k++) {
+    float best = -INFINITY, bsc = 0.0f;
+    int bid = NE;
+    for (int j = 0; j < PER; j++) {
+      const int id = j * 32 + int(lane);
+      if (id < NE && (c[j] > best || (c[j] == best && id < bid))) { best = c[j]; bid = id; bsc = sc[j]; }
+    }
+    for (int off = 16; off > 0; off /= 2) {
+      const float ob = simd_shuffle_xor(best, off);
+      const int oi = simd_shuffle_xor(bid, off);
+      const float os = simd_shuffle_xor(bsc, off);
+      if (ob > best || (ob == best && oi < bid)) { best = ob; bid = oi; bsc = os; }
+    }
+    if (int(lane) == bid % 32) c[bid / 32] = -INFINITY;
+    if (lane == 0u) {
+      CAND[r * among + k] = uint(bid);
+      CSC[r * among + k] = bsc;
+      atomic_fetch_add_explicit(&EHIST[bid], k < keep ? 4u : 1u, memory_order_relaxed);
+    }
+  }
+}
+
+// Opt-in OEA phase 2: keep top `keep` experts, fill remaining 8-keep from top `among` by batch popularity EHIST.
+// Optional tail prune (`prune.x > 0`): drop k >= prune.y with w[k] < prune.x * w[0] into dummy bucket NE.
+kernel void glm_route_shared(const device uint* CAND [[buffer(0)]], const device float* CSC [[buffer(1)]],
+                             const device uint* EHIST [[buffer(2)]], constant float& SCALE [[buffer(3)]],
+                             device uint* PICK [[buffer(4)]], device float* WTS [[buffer(5)]],
+                             constant uint4& a [[buffer(6)]], constant float2& prune [[buffer(7)]],
+                             uint r [[thread_position_in_grid]]) {
+  constexpr uint NE = 288u, TOPK = 8u;
+  const uint rows = a.x, keep = a.y, among = a.z;
+  if (r >= rows) return;
+  const uint base = r * among;
+  uint picked[TOPK];
+  float w[TOPK];
+  for (uint k = 0; k < keep; k++) {
+    picked[k] = CAND[base + k];
+    w[k] = CSC[base + k];
+  }
+  uint used = 0u;
+  for (uint k = keep; k < TOPK; k++) {
+    uint best_j = k;
+    uint best_pop = 0u;
+    bool found = false;
+    for (uint j = keep; j < among; j++) {
+      if ((used & (1u << j)) != 0u) continue;
+      const uint pop = EHIST[CAND[base + j]];
+      if (!found || pop > best_pop) {
+        found = true;
+        best_pop = pop;
+        best_j = j;
+      }
+    }
+    used |= (1u << best_j);
+    picked[k] = CAND[base + best_j];
+    w[k] = CSC[base + best_j];
+  }
+  const float tau = prune.x;
+  const uint mink = uint(prune.y);
+  const float thr = tau * w[0];
+  float total = 0.0f;
+  for (uint k = 0; k < TOPK; k++) {
+    if (tau > 0.0f && k >= mink && w[k] < thr) {
+      picked[k] = NE;
+      w[k] = 0.0f;
+    } else {
+      total += w[k];
+    }
+  }
+  const float inv = total > 0.0f ? (SCALE / total) : 0.0f;
+  for (uint k = 0; k < TOPK; k++) {
+    PICK[r * TOPK + k] = picked[k];
+    WTS[r * TOPK + k] = w[k] * inv;
+  }
+}
+
+// Opt-in decode-window (1..16 rows) MoE tail pruning: drops k >= mink with w[k] < tau * w[0] from unique expert groups.
+struct GlmPruneSelectArgs {
+  int rows;
+  int mink;
+  float tau;
+  float scale;
+};
+
+kernel void glm_route_select_prune(const device float* LOGITS [[buffer(0)]], const device float* BIAS [[buffer(1)]],
+                                   constant GlmPruneSelectArgs& a [[buffer(2)]], device int* PICK [[buffer(3)]],
+                                   device float* WTS [[buffer(4)]], device int* LIDS [[buffer(5)]],
+                                   device int* LMEM [[buffer(6)]], device int* LCOUNT [[buffer(7)]],
+                                   uint t [[thread_position_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                                   uint g [[simdgroup_index_in_threadgroup]]) {
+  constexpr int NE = 288, TOPK = 8, MAXR = 16, PER = (NE + 31) / 32;
+  const int R = a.rows;
+  const int e = int(t);
+  threadgroup uchar slot[MAXR][NE];
+  threadgroup int offs[16];
+  if (int(g) < R) {
+    const int r = int(g);
+    for (int id = int(lane); id < NE; id += 32) slot[r][id] = 0xff;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    float c[PER], sc[PER];
+    for (int j = 0; j < PER; j++) {
+      const int id = j * 32 + int(lane);
+      if (id < NE) {
+        sc[j] = glm_sigmoid_precise(LOGITS[r * NE + id]);
+        c[j] = sc[j] + BIAS[id];
+      } else {
+        sc[j] = 0.0f; c[j] = -INFINITY;
+      }
+    }
+    int p[TOPK];
+    float w[TOPK];
+    for (int k = 0; k < TOPK; k++) {
+      float best = -INFINITY, bsc = 0.0f;
+      int bid = NE;
+      for (int j = 0; j < PER; j++) {
+        const int id = j * 32 + int(lane);
+        if (id < NE && (c[j] > best || (c[j] == best && id < bid))) { best = c[j]; bid = id; bsc = sc[j]; }
+      }
+      const float top = simd_max(best);
+      bid = simd_min(best == top ? bid : NE);
+      bsc = simd_shuffle(bsc, ushort(bid % 32));
+      p[k] = bid;
+      w[k] = bid < NE ? bsc : 0.0f;
+      for (int j = 0; j < PER; j++)
+        if (j * 32 + int(lane) == bid) c[j] = -INFINITY;
+    }
+    if (lane == 0u) {
+      const float thr = a.tau * w[0];
+      float total = 0.0f;
+      for (int k = 0; k < TOPK; k++) {
+        if (k >= a.mink && w[k] < thr) {
+          p[k] = NE;
+          w[k] = 0.0f;
+        } else {
+          total += w[k];
+        }
+        PICK[r * TOPK + k] = p[k];
+        if (p[k] < NE) slot[r][p[k]] = uchar(k);
+      }
+      const float inv = total > 0.0f ? (a.scale / total) : 0.0f;
+      for (int k = 0; k < TOPK; k++) WTS[r * TOPK + k] = w[k] * inv;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  int count = 0;
+  if (e < NE) {
+    for (int r = 0; r < R; r++) count += slot[r][e] != 0xff ? 1 : 0;
+  }
+  const int held = count > 0 ? 1 : 0;
+  const int b0 = simd_prefix_exclusive_sum(held);
+  if (lane == 31u) offs[g] = b0 + held;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int c0 = lane < 16u ? offs[lane] : 0;
+  const int o0 = simd_shuffle(simd_prefix_exclusive_sum(c0), ushort(g)), n0 = simd_sum(c0);
+  if (held) {
+    const int u = o0 + b0;
+    LIDS[u] = e;
+    int j = 0;
+    for (int r = 0; r < R; r++) {
+      const int s = slot[r][e];
+      if (s != 0xff) LMEM[u * MAXR + j++] = r * TOPK + s;
+    }
+    for (; j < MAXR; j++) LMEM[u * MAXR + j] = -1;
+  }
+  if (t == 0u) LCOUNT[0] = n0;
+}
+
+// Safe MoE combine when opt-in pruning skips tail experts (WTS == 0.0f skips unwritten Y slot).
+// a = { rows, D, mode, 0 }: mode 0 = wide (YS separate, Y stride 8*D); mode 1 = decode (shared at slot 8, Y stride 9*D).
+kernel void glm_combine_prune(const device bfloat* YS [[buffer(0)]], const device bfloat* Y [[buffer(1)]],
+                              const device float* WTS [[buffer(2)]], constant uint4& a [[buffer(3)]],
+                              device bfloat* OUT [[buffer(4)]], uint gid [[thread_position_in_grid]]) {
+  const uint rows = a.x, D = a.y, mode = a.z;
+  const uint r = gid / D, d = gid % D;
+  if (r >= rows) return;
+  const uint stride = mode == 0u ? 8u : 9u;
+  const device bfloat* y = Y + size_t(r) * stride * D + d;
+  float acc = 0.0f;
+  for (uint k = 0; k < 8u; k++) {
+    const float w = WTS[r * 8u + k];
+    if (w != 0.0f) acc += w * float(y[size_t(k) * D]);
+  }
+  const bfloat sh = mode == 0u ? YS[size_t(r) * D + d] : y[size_t(8u) * D];
+  OUT[size_t(r) * D + d] = bfloat(acc) + sh;
+}
