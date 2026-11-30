@@ -84,6 +84,7 @@ pub const Model = struct {
         if (std.c.getenv("TF_DS_DENSE8")) |v| kernels.int8_dense = !std.mem.eql(u8, std.mem.span(v), "0");
         if (std.c.getenv("TF_DS_DENSE4")) |v| kernels.int8_dense4 = !std.mem.eql(u8, std.mem.span(v), "0");
         if (std.c.getenv("TF_DS_ATTEND_PARTS")) |v| kernels.attend_parts = std.math.clamp(std.fmt.parseInt(u8, std.mem.span(v), 10) catch 3, 1, 3);
+        if (std.c.getenv("TF_DS_ATTEND_FAST")) |v| kernels.attend_fast = !std.mem.eql(u8, std.mem.span(v), "0");
         // the blocks' dense widths: the first layer's wq_b's, and another when a pack holds its projections at two
         const first: cfg.Width = .{ .bits = @intCast(wq_b.bits), .group = @intCast(wq_b.group) };
         var block_dense = [2]cfg.Width{ first, first };

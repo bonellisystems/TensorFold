@@ -44,6 +44,8 @@ pub var int8_dense4 = false;
 /// (the control's sums); 1 for a pack with the release's fp4 experts (16% less of that kernel, the logits as near the
 /// row kernels'); TF_DS_ATTEND_PARTS=1, 2 or 3; set before loading.
 pub var attend_parts: u8 = 3;
+/// Opt-in fast exp2 + inv_den prompt attention (TF_DS_ATTEND_FAST=1; defines AT_FAST_EXP=1 in ds_attend_nax).
+pub var attend_fast: bool = false;
 
 pub const Kernels = struct {
     pipelines: [names.len]mtl.Pipeline,
@@ -183,6 +185,7 @@ pub fn load(device: mtl.Device, config: *const cfg.Config, block_dense: [2]cfg.W
             var line: [32]u8 = undefined;
             try defs.appendSlice(a, try std.fmt.bufPrint(&line, "#define AT_PARTS {d}\n", .{attend_parts}));
         }
+        if (attend_fast) try defs.appendSlice(a, "#define AT_FAST_EXP 1\n");
         try defs.appendSlice(a, sources.deepseek_v41_attend_nax);
         const src = try frags.source(device, a, defs.items);
         defer a.free(src);

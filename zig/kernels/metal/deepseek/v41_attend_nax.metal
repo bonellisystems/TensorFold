@@ -46,6 +46,12 @@ inline const device bfloat* key_at(const device bfloat* RING, const device bfloa
   const int pos = a.first_pos + row, nwin = min(a.window, pos + 1), nkeys = nwin + a.picks;
   const device int* picks = PICKS + long(row) * a.picks;
   const short2 home = frag_home(ushort(lane));
+#if defined(AT_FAST_EXP)
+  constexpr float LOG2E = 1.4426950408889634f;
+  const float sc_scale = a.scale * LOG2E;
+#else
+  const float sc_scale = a.scale;
+#endif
   // The query's fragments are read again at each block of keys, not held across them: 64 fewer live values a lane
   // (the heads are 512 wide), the same bits, 3% less time at 256 rows (AT_HOLD_Q: held, as before)
 #if defined(AT_HOLD_Q)
@@ -93,7 +99,7 @@ inline const device bfloat* key_at(const device bfloat* RING, const device bfloa
     TF_UNROLL
     for (short i = 0; i < 16; i++) {
       const float v = ((partial[0][lane][i] + partial[1][lane][i]) + partial[2][lane][i]) + partial[3][lane][i];
-      sc[i] = keyrow[(i < 8 ? 0 : 16) + p_col(i & 7, home)] != -1 ? v * a.scale : NO_SCORE;
+      sc[i] = keyrow[(i < 8 ? 0 : 16) + p_col(i & 7, home)] != -1 ? v * sc_scale : NO_SCORE;
     }
     // the online softmax a head at a time (elements 0-3 and 8-11 are this lane's first head, 4-7 and 12-15 its second)
     float factor[2];
@@ -103,7 +109,11 @@ inline const device bfloat* key_at(const device bfloat* RING, const device bfloa
       TF_UNROLL
       for (short i = 0; i < 4; i++) bmax = max(bmax, max(sc[4 * h + i], sc[8 + 4 * h + i]));
       const float new_max = max(m[h], row_max(bmax));
+#if defined(AT_FAST_EXP)
+      factor[h] = (m[h] == NO_SCORE) ? (new_max == NO_SCORE ? 1.0f : 0.0f) : fast::exp2(m[h] - new_max);
+#else
       factor[h] = precise::exp(m[h] - new_max);
+#endif
       m[h] = new_max;
     }
     frag<bfloat> p1[2], p2[2], p3[2];  // keys 0-15 and 16-31: each probability as three bf16 parts (exact)
@@ -111,14 +121,22 @@ inline const device bfloat* key_at(const device bfloat* RING, const device bfloa
     TF_UNROLL
     for (short i = 0; i < 16; i++) {
       const short e = i & 7, h = e >> 2, kb = i < 8 ? 0 : 1;
+#if defined(AT_FAST_EXP)
+      const float p = sc[i] > NO_SCORE ? fast::exp2(sc[i] - m[h]) : 0.0f;
+#else
       const float p = sc[i] > NO_SCORE ? precise::exp(sc[i] - m[h]) : 0.0f;
+#endif
       bsum[h] += p;
       const bfloat b1 = bfloat(p);
+      p1[kb][e] = b1;
+#if !defined(AT_PARTS) || AT_PARTS >= 2
       const float r1 = p - float(b1);
       const bfloat b2 = bfloat(r1);
-      p1[kb][e] = b1;
       p2[kb][e] = b2;
+#if !defined(AT_PARTS) || AT_PARTS >= 3
       p3[kb][e] = bfloat(r1 - float(b2));
+#endif
+#endif
     }
     TF_UNROLL
     for (short h = 0; h < 2; h++) l[h] = l[h] * factor[h] + row_sum(bsum[h]);
@@ -157,7 +175,11 @@ inline const device bfloat* key_at(const device bfloat* RING, const device bfloa
   // the sink joins each head's denominator
   float den[2];
   TF_UNROLL
+#if defined(AT_FAST_EXP)
+  for (short h = 0; h < 2; h++) den[h] = 1.0f / (l[h] + fast::exp2(SINK[h0 + home.y + 8 * h] * LOG2E - m[h]));
+#else
   for (short h = 0; h < 2; h++) den[h] = l[h] + precise::exp(SINK[h0 + home.y + 8 * h] - m[h]);
+#endif
   device bfloat* obase = O + (long(row) * HEADS + h0) * HD + d0;
   TF_UNROLL
   for (short c = 0; c < 4; c++) {
@@ -165,7 +187,11 @@ inline const device bfloat* key_at(const device bfloat* RING, const device bfloa
     for (short j = 0; j < 2; j++) {
       frag<float> o = acc[c][j];
       TF_UNROLL
+#if defined(AT_FAST_EXP)
+      for (short e = 0; e < 8; e++) o[e] = o[e] * den[e >> 2];
+#else
       for (short e = 0; e < 8; e++) o[e] = o[e] / den[e >> 2];
+#endif
       frag_put(o, obase, HD, 0, 32 * c + 16 * j, home);
     }
   }
