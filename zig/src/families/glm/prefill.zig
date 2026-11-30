@@ -19,6 +19,9 @@ pub fn step(b: anytype, s: *Stream, _: u32) !bool {
     if (p.at < prompt.len) {
         while (p.next < s.chunks.len and s.chunks[p.next] <= p.at) p.next += 1;
         var end: u32 = @intCast(@min(if (p.next < s.chunks.len) s.chunks[p.next] else prompt.len, prompt.len));
+        for (s.reuse.marks) |mark| if (mark > p.at and mark < end) {
+            end = mark;
+        };
         if (b.decoding()) end = @min(end, p.at + @min(decode_rows, @as(u32, @intCast(prompt.len)) - p.at));
         const n = b.promptRows(p.at, end);
         if (n == 0 or n > end - p.at) return error.ChunkOutOfStep;

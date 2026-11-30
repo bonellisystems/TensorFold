@@ -166,11 +166,19 @@ pub const Chooser = struct {
 
 /// Multi-stream shared window source tracker, keyed by stream count (sampled shared rounds use MTP).
 pub const Shared = struct {
-    choosers: [16]Chooser = @splat(.{}),
+    choosers: [64]Chooser = @splat(.{}),
     last: u64 = 0,
     used: ?Source = null,
     bucket: usize = 0,
     n: usize = 0,
+
+    fn forced() ?Source {
+        const v = @import("sys").c.getenv("TF_GLM_DFLASH_SOURCE") orelse return null;
+        const s = std.mem.span(v);
+        if (std.mem.eql(u8, s, "dflash")) return .dflash;
+        if (std.mem.eql(u8, s, "mtp")) return .mtp;
+        return null;
+    }
 
     pub fn reset(s: *Shared) void {
         s.* = .{};
@@ -178,6 +186,7 @@ pub const Shared = struct {
 
     pub fn expect(s: *const Shared, rule: Rule, streams: usize, sampled: bool) Source {
         if (sampled) return .mtp;
+        if (forced()) |f| return f;
         const b = @min(streams - 1, s.choosers.len - 1);
         return s.choosers[b].peek(rule, true);
     }
@@ -185,6 +194,7 @@ pub const Shared = struct {
     /// True when shared rounds are sampled-locked or settled on MTP before probing DFlash2.
     pub fn settledMtp(s: *const Shared, rule: Rule, streams: usize, sampled: bool) bool {
         if (sampled) return true;
+        if (forced()) |f| return f == .mtp;
         if (streams == 0) return false;
         const b = @min(streams - 1, s.choosers.len - 1);
         return s.choosers[b].settledMtp(rule);
@@ -195,6 +205,11 @@ pub const Shared = struct {
             s.used = .mtp;
             s.last = 0;
             return .mtp;
+        }
+        if (forced()) |f| {
+            s.used = f;
+            s.last = 0;
+            return f;
         }
         const b = @min(streams - 1, s.choosers.len - 1);
         if (decode_n == eligible and s.used != null and s.last > 0 and t > s.last and

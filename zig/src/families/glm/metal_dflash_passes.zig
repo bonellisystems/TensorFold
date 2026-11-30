@@ -25,12 +25,14 @@ pub fn sharePass(jobs: []Job) void {
     };
 }
 
+const wide_round = @import("wide_round.zig");
+
 /// Each job's pass (one block size, at most eight jobs a pass, passes in order of their first job), and the count.
-pub const Plan = struct { group: [st.max_rows]u8 = @splat(0), count: usize = 0 };
+pub const Plan = struct { group: [wide_round.max_streams]u8 = @splat(0), count: usize = 0 };
 pub fn plan(blocks: []const u32) Plan {
     var p: Plan = .{};
-    var block: [st.max_rows]u32 = undefined;
-    var size: [st.max_rows]u8 = @splat(0);
+    var block: [wide_round.max_streams]u32 = undefined;
+    var size: [wide_round.max_streams]u8 = @splat(0);
     for (blocks, 0..) |b, i| {
         const g = for (0..p.count) |x| {
             if (block[x] == b and size[x] < 8) break x;

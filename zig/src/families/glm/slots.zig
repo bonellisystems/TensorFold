@@ -131,16 +131,16 @@ pub const Slots = struct {
         return sl;
     }
 
-    /// Whether `n` slots get wide rounds: one Mac with prompt chunks, the MTP head or none, a head the tiles take.
+    /// Whether `n` slots get wide rounds: one Mac with prompt chunks, the MTP head or DFlash2, a head the tiles take.
     pub fn wideFits(e: *const Engine, n: usize) bool {
         if (n < 2 or n > wide_round.max_streams) return false;
         if (platform.c.getenv("TF_GLM_WIDE")) |v| if (v[0] == '0') return false;
         if (n <= st.max_rows) {
-            if (!e.hasMtp()) return false;
+            if (!e.hasMtp() and e.dflash == null) return false;
             if (platform.c.getenv("TF_GLM_WIDE_DRAFTS")) |v| if (v[0] == '0') return false;
         }
         const pr = if (e.pr) |*p| p else return false;
-        return e.ep == null and e.dflash == null and e.vision == null and e.c.tp == 1 and pr.rows >= wide_round.rowsFor(n) and e.c.vocab % 64 == 0;
+        return e.ep == null and e.vision == null and e.c.tp == 1 and pr.rows >= wide_round.rowsFor(n) and e.c.vocab % 64 == 0;
     }
 
     pub fn deinit(sl: *Slots, gpa: std.mem.Allocator) void {

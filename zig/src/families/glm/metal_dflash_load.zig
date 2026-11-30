@@ -60,7 +60,8 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, e: *Engine, dir: []const u8, bit
     errdefer m.deinit();
     const taps = try gpa.create(Taps);
     errdefer gpa.destroy(taps);
-    taps.* = try Taps.init(e.device, m.pending, m.graph.config.window, m.graph.config.hidden, gpa, st.max_rows);
+    const wide_round = @import("wide_round.zig");
+    taps.* = try Taps.init(e.device, m.pending, m.graph.config.window, m.graph.config.hidden, gpa, wide_round.max_streams);
     errdefer taps.deinit(gpa);
     const used = e.w.bytes + e.arena.bytes + m.bytes + vision.heldBytes(e.vision);
     if (used > e.limit.bytes) {

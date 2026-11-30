@@ -392,18 +392,19 @@ fn syncTapPause(r_: *Rounds, sr: *StreamRounds, slot: u32, req: be.DraftRequest,
 
 /// The backend's draft hook with the drafter loaded: each request's kept rows committed, a chain round, MTP fallback.
 pub fn draft(b: *host.Backend, r_: *Rounds, requests: []const be.DraftRequest) anyerror!void {
+    const max_s = @import("wide_round.zig").max_streams;
     const sl = b.sl;
-    var ones: [st.max_rows]u32 = undefined; // a prompt's first token, the one its head absorbs with
-    var mtp: [st.max_rows]slots_mod.Draft = undefined;
+    var ones: [max_s]u32 = undefined; // a prompt's first token, the one its head absorbs with
+    var mtp: [max_s]slots_mod.Draft = undefined;
     var mtp_n: usize = 0;
-    if (requests.len > st.max_rows) return error.DraftOutOfStep;
+    if (requests.len > max_s) return error.DraftOutOfStep;
     const t_enter = now();
     var t_ahead: u64 = t_enter;
     var t_passes: u64 = t_enter;
     defer if (sl.log) r_.model.backend.stamps.logPhases(sl.last_ret, sl.last_end, t_enter, t_ahead, t_passes, now());
-    var slots: [st.max_rows]u32 = undefined;
-    var jobs: [st.max_rows]Job = undefined;
-    var job_of: [st.max_rows]?usize = @splat(null);
+    var slots: [max_s]u32 = undefined;
+    var jobs: [max_s]Job = undefined;
+    var job_of: [max_s]?usize = @splat(null);
     var job_n: usize = 0;
     const window = sharedSource(b, r_, requests, t_enter);
     var all_plain = window != null;
@@ -444,13 +445,13 @@ pub fn draft(b: *host.Backend, r_: *Rounds, requests: []const be.DraftRequest) a
     }
     if (window != null) r_.shared_plain = all_plain;
     // the drafting streams' rounds: those of one block size in one pass; a stream drafting nothing costs nothing
-    var rounds: [st.max_rows]Round = @splat(.{});
+    var rounds: [max_s]Round = @splat(.{});
     sharePass(jobs[0..job_n]); // streams of different depths in one pass, not one pass a block size
     // a pass in the window's buffer serves the round when it followed exactly these streams; else today's passes
     const served = if (r_.inline_pass) |x| try x.serve(sl, jobs[0..job_n], rounds[0..job_n]) else false;
     if (job_n > 0 and !served) try sl.commitAhead(); // the keeps go ahead of the drafter's frames, on the same queue
     t_ahead = now();
-    var blocks: [st.max_rows]u32 = undefined;
+    var blocks: [max_s]u32 = undefined;
     const fixed_block = r_.model.blockFor(max_held);
     for (blocks[0..job_n]) |*blk| blk.* = fixed_block;
     const p = if (served) Plan{} else plan(blocks[0..job_n]);
@@ -467,11 +468,11 @@ pub fn draft(b: *host.Backend, r_: *Rounds, requests: []const be.DraftRequest) a
         } else try r_.roundBatch(jobs[0..job_n], members[0..n], rounds[0..job_n]);
     }
     if (p.count > 0) t_passes = now();
-    var mtp_of: [st.max_rows]?usize = @splat(null);
-    var head_streams: [st.max_rows]*head_mod.Stream = undefined;
-    var head_asks: [st.max_rows]u32 = undefined;
-    var head_firsts: [st.max_rows]bool = undefined;
-    var head_of: [st.max_rows]usize = undefined;
+    var mtp_of: [max_s]?usize = @splat(null);
+    var head_streams: [max_s]*head_mod.Stream = undefined;
+    var head_asks: [max_s]u32 = undefined;
+    var head_firsts: [max_s]bool = undefined;
+    var head_of: [max_s]usize = undefined;
     var head_n: usize = 0;
     for (requests, 0..) |req, k| {
         const round = if (job_of[k]) |i| rounds[i] else Round{};
@@ -500,7 +501,7 @@ pub fn draft(b: *host.Backend, r_: *Rounds, requests: []const be.DraftRequest) a
         }
     }
     if (window != null and head_n > 0) if (r_.head) |h| {
-        var depths: [st.max_rows]u32 = undefined;
+        var depths: [max_s]u32 = undefined;
         try h.sharedDepths(head_streams[0..head_n], head_asks[0..head_n], head_firsts[0..head_n], any_sampled, requests.len, depths[0..head_n]);
         for (head_of[0..head_n], depths[0..head_n]) |m_i, d| mtp[m_i].depth = d;
     };
@@ -545,6 +546,7 @@ fn sharedSource(b: *host.Backend, r_: *Rounds, requests: []const be.DraftRequest
 /// The lane core's facts with the drafter loaded: chains of up to `max_held` drafts priced by their chances.
 pub fn facts(b: *const host.Backend) lanes.Model {
     const single = b.sl.e.ep == null;
+    const hf = b.headFacts();
     return .{
         // shared_price fits per-row slope across DFlash2 and MTP without charging a fixed block penalty to MTP
         .fixed_draft_block = false,
@@ -555,22 +557,23 @@ pub fn facts(b: *const host.Backend) lanes.Model {
         .mtp = true, // the drafter is the draft head: the lane core asks it for drafts
         .speculate = true,
         .speculate_early = false,
-        .plain_guard = true,
+        .plain_guard = hf.plain_guard,
         .drafts = max_held,
         .draft_prior = &dflash_prior,
         // the verify is the MTP head's forward: its one-Mac windows and shared forwards, learned where the head's are
         .learn_row_costs = single and !b.sl.e.device.tensorUnits(),
-        .window_costs = &host.one_mac_window_costs,
-        .shared_costs = if (single) &host.one_mac_shared_costs else &.{},
+        .window_costs = hf.window_costs,
+        .shared_costs = if (b.sl.wide != null) hf.shared_costs else if (single) &host.one_mac_shared_costs else &.{},
         .mtp_step_ms = draft_step_ms / @as(f64, max_held),
         .shared_step_ms = 0,
         .depth_rate = host.depth_rate,
         .streams_exact = true,
         .hidden_rows = true,
-        .batch_rows = st.max_rows,
+        .batch_rows = if (b.sl.wide) |w| (if (w.drafts) w.rows else w.streams) else st.max_rows,
         .max_streams = @intCast(b.sl.slots.len),
         .draft_streams = true,
         .draft_probabilities = true,
+        .plain_streams = if (b.sl.wide) |w| (if (w.drafts) host.wide_plain else st.max_rows + 1) else 0,
         .gpu_tokens = single, // main's: a stream drafting nothing runs one-token rounds queued ahead
     };
 }

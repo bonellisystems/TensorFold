@@ -334,6 +334,8 @@ pub fn run(p: *const pm.Prompt, x: *fwd.Ctx, e: mtl.ComputeEncoder, b: *const Bu
     const kda_one = kdaTogether(b, segs);
     if (kda_one) fillKda(b, segs, c.countKind(.kda));
     fwd.embed(x, e, b.ids, M, 0);
+    x.segs = segs;
+    defer x.segs = &.{};
     var pending = false;
     var ki: usize = 0;
     var mi: usize = 0;
@@ -341,6 +343,7 @@ pub fn run(p: *const pm.Prompt, x: *fwd.Ctx, e: mtl.ComputeEncoder, b: *const Bu
         const L = &x.w.layers[li];
         const hcs = L.hc.?;
         fwd.boundary(x, e, M, pending, hcs[0], L.in_norm);
+        if (x.taps) |t| if (li > 0) t.after(x, e, li - 1, M, 0);
         switch (L.attn) {
             .kda => |*a| {
                 // with drafts the round's projections stay, a layer each, for the streams whose drafts miss
@@ -421,6 +424,8 @@ pub fn prefill(
     const kda_one = kdaTogether(b, segs);
     if (kda_one) fillKda(b, segs, c.countKind(.kda));
     fwd.embed(x, e, b.ids, M, 0);
+    x.segs = segs;
+    defer x.segs = &.{};
     var pending = false;
     var ki: usize = 0;
     var mi: usize = 0;
@@ -428,6 +433,7 @@ pub fn prefill(
         const L = &x.w.layers[li];
         const hcs = L.hc.?;
         fwd.boundary(x, e, M, pending, hcs[0], L.in_norm);
+        if (x.taps) |t| if (li > 0) t.after(x, e, li - 1, M, 0);
         switch (L.attn) {
             .kda => |*a| {
                 pm.qmm(p, e, ss.normed, a.in_proj, p.proj, M);

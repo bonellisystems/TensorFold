@@ -94,10 +94,11 @@ pub const Head = struct {
     }
 
     pub fn sharedDepths(h: *Head, streams: []const *Stream, asks: []const u32, firsts: []const bool, sampled: bool, total_streams: usize, out: []u32) !void {
+        const max_s = @import("wide_round.zig").max_streams;
         const n = streams.len;
-        if (n == 0 or n > st.max_rows or asks.len != n or firsts.len != n or out.len != n) return error.BadDraftOptions;
-        var whos: [st.max_rows]lanes.depth.Who = undefined;
-        var raw: [st.max_rows]i64 = undefined;
+        if (n == 0 or n > max_s or asks.len != n or firsts.len != n or out.len != n) return error.BadDraftOptions;
+        var whos: [max_s]lanes.depth.Who = undefined;
+        var raw: [max_s]i64 = undefined;
         for (streams, asks, 0..) |s, asked, i| {
             const room: i64 = if (asked >= 2 and asked < 7) @as(i64, asked) + 1 else st.max_rows;
             whos[i] = .{ .state = &s.state, .draft_room = room, .finished = false, .forced = false, .sampled = sampled };

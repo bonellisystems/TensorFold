@@ -176,7 +176,7 @@ pub const Backend = struct {
         const b = self(ptr);
         const e = b.sl.e;
         const w = if (b.sl.wide) |*wb| wb else return false;
-        if (e.ep != null or e.followsPeer() or b.rounds != null or e.pr == null) return false;
+        if (e.ep != null or e.followsPeer() or e.pr == null) return false;
         if (ss.len < 2 or ss.len > w.streams) return false;
         for (ss) |s| {
             const p = s.prompt();
@@ -205,6 +205,7 @@ pub const Backend = struct {
                 return err;
             };
             try b.sl.begin(i, p, s.drafts);
+            if (b.rounds) |r| _ = r.begin(i, 0, b.by.count(), s.sampling != null);
             s.cached = 0;
             s.fill_at.store(0, .monotonic);
             slot_ids[k] = i;
@@ -214,8 +215,11 @@ pub const Backend = struct {
             sampled = sampled or !rules[k].isGreedy();
         }
         try b.sl.prefillMany(slot_ids[0..ss.len], prompts[0..ss.len], if (sampled) rules[0..ss.len] else &.{});
-        for (ss) |s| {
+        for (ss, 0..) |s, k| {
             const plen: u32 = @intCast(s.prompt().len);
+            if (b.rounds) |r| if (r.get(slot_ids[k])) |x| {
+                x.ctx.committed_end = plen;
+            };
             lanes.prefill_widths.completed(b.gpa, s, plen);
             s.fill_at.store(plen, .monotonic);
         }
