@@ -6,8 +6,8 @@ It is one person's work on one machine (Mac Studio M5 Ultra, 512 GB unified memo
 
 It holds three model families in one binary:
 
-1. **DeepSeek-V4.1-Flash (`zig/src/families/deepseek_v41_metal/`, `zig/kernels/metal/deepseek/m5_affine_mm.metal`, `m5_affine_mm_i8.h`, `v41_attend_nax.metal`)**:
-   64-stream exact and wide rounds, Wave 1 bit-exact bandwidth kernels (`tf_row_projection_woa`, vectorized `uint4`
+1. **DeepSeek-V4.1-Flash (`zig/src/families/deepseek_v41_metal/`, `zig/kernels/metal/deepseek/m5_affine_mm.metal`, `m5_affine_mm_i8.h`, `m5_simd_qmm_bits.metal`, `v41_attend_nax.metal`, `v41_index.metal`, `v41_attend.metal`, `v41.metal`, `zig/src/core/lane_host_run.zig`, `zig/src/core/lanes/open.zig`)**:
+   128-stream exact and wide rounds, Wave 1 bit-exact bandwidth kernels (`tf_row_projection_woa`, vectorized `uint4`
    loads/qdot16, direct FP4 e8m0 scale decode, batched Markov draft `ds_markov_batch`, `wide_draft_rows=16`, 16-thread
    Engram gather, `<32`-tok cached-prefix bypass and sub-batched `prefillMany`), Wave 3 Metal 4.1 NAX 8-SG `BM=128`
    double-buffered kernels (`tf_affine_mm_128`, `tf_affine_gather_128`, `tf_affine_gather_scatter_128`,
@@ -23,7 +23,15 @@ It holds three model families in one binary:
    64-stream draft rounds `22.9 -> 14.9 ms`, double-buffered 12-SG `ds_route`/`ds_route_rank` with 3× fewer barriers,
    low-register streaming FP4 auto-grouped on solo `rows >= 4`, non-symmetric 8-bit `tf_affine_mm_128` for `draftMany`
    and opt-in `TF_DS_HEAD8=1`, `O(rows)` parallel `ds_route_shared` with `core_only`, and default-ON `TF_DS_DSML_EXACT=1`
-   automatically enforcing exact `k=6` MoE + exact argmax inside DSML tool-call blocks), plus opt-in max-speed knobs
+   automatically enforcing exact `k=6` MoE + exact argmax inside DSML tool-call blocks), and Wave 5 128-stream &
+   kernel optimizations (single-dispatch `ds_kv_finish_batch`, batched `compressBatch` via `ds_put_rows_batch` /
+   `ds_put_rows_f32_batch` / `ds_pool2_batch`, bit-exact short-ctx `ds_fill_picks` `<= 512` keys and batched mid-ctx
+   `ds_index_scores_batch` `<= 16384` keys cutting `compress+index` 3.1×, 128-stream scaling with buffer-backed
+   `attn_segs` + `8,192`-row single-pass `manyPrompts` scratch + adaptive idle burst coalescer `burst_wait_ms=3` /
+   `25 ms` cap, bit-exact `-1` padding early-break & 8-SG 32-head `ds_attend_nax`/`ds_attend_nax_batch`, block-diagonal
+   `simdgroup_matrix` `tf_sqw_woa` for 3–15 rows + wide single-stream NAX attention `rows >= 6`, 80-core saturation
+   guard on BF16 NAX GEMM `use64`, `dense128_min=384` for non-head projections, OEA-aware `BM=64` experts at `>= 384`
+   rows, and startup pre-warming of `RT=1/2` `m5_simd_qmm_bits` pipelines), plus opt-in max-speed knobs
    (`TF_DS_DENSE4`, `TF_DS_ATTEND_FAST`, `TF_DS_HEAD8`, `TF_DS_HYBRID`, `TF_DS_REROUTE`, `TF_DS_MOE_PRUNE`,
    `TF_DS_MOE_PRUNE_WIDE`, `TF_DS_RELAX=tgap[,norep[,solo_only]]`, `TF_DS_DSML_EXACT`).
    Default `plain_guard=false` (`TF_DS_PLAIN_GUARD=1` restores it). Mixed APFS-clone pack `efp4-g4s8-h8` (GPTQ 4-bit
@@ -58,35 +66,36 @@ It holds three model families in one binary:
 | `e2e3-p4-h8` exact (`plain_guard=false`) | 110.1 / — | 216.6 | 233.4 | 239.0 (`PASS 64/64`) | 16 streams | 3,629–3,953 tok/s |
 | `efp4-p8-h8` lossless wide (`TF_DS_WIDE=1`) | 91.2 / 78.1 | 380.2 | 515.5 / 442.0 (`976 ms` TTFT) | 695.8 / 590.3 | 32 str OFF (`17.5/s`) / 16 ON | 3,360–4,165 (`3,763` @ 480K) |
 | `efp4-g4s8-h8` lossless wide (Wave 3) | 93.1–99.0 / 84.9 | 370.4 | 500.7–506.1 / 454.5 (`892 / 1,205 ms`) | 708.7 / 611.7 (`1,559 ms`) | 32 str OFF (`17.3–17.7/s`) & ON (`15.5/s`) | 3,728–4,528 (`4,428` @ 262K) |
-| **`efp4-g4s8-h8` lossless wide (Wave 4)** | **97.6 (100.8/s) / 85.4** | **381.3** | **527.3 / 483.0** (`871 / 1,166 ms`) | **750.1 / 671.9** (`1,514 / 2,194 ms`) | **32 str OFF (`18.3/s`) & ON (`16.2/s`)** | **3,901–4,743** (`4,628` @ 262K) |
+| `efp4-g4s8-h8` lossless wide (Wave 4) | 97.6 (100.8/s) / 85.4 | 381.3 | 527.3 / 483.0 (`871 / 1,166 ms`) | 750.1 / 671.9 (`1,514 / 2,194 ms`) | 32 str OFF (`18.3/s`) & ON (`16.2/s`) | 3,901–4,743 (`4,628` @ 262K) |
+| **`efp4-g4s8-h8` lossless wide (Wave 5, 128 slots)** | **99.8 (102.3/s) / 95.3 (96.7/s)** | **376.6** | **557.2 / 489.5** (`704 / 938 ms`) | **778.0 / 688.5** (`1,292 / 1,776 ms`) · **998.4 / 901.2 @ 128u** | **32 str OFF (`19.1/s`) & ON (`16.5/s`)** | **3,981–4,776** (`4,663` @ 262K) |
 | `efp4-p8-h8` opt-in `maxspeed-clean` | 102.0 / 98.4 | 437.9 | 580.8 / 505.2 (`973 / 1,309 ms`) | 736.7 / 651.8 | 32 str OFF (`20.2/s`) & ON (`17.0/s`) | 3,511–4,232 |
 | `efp4-g4s8-h8` opt-in `maxspeed` (Wave 3) | 108.4–125.0 / 90.1–103.9 | 449.7–459.4 | 583.3 / 510.3 (`895 / 1,212 ms`) | 754.1 / 664.3 | 32 str OFF (`20.1/s`) & ON (`17.0/s`) | 3,748–4,535 (`106.4` dec @ 262K) |
-| **`efp4-g4s8-h8` opt-in `maxspeed` (Wave 4, IQ-verified)** | **117.3 (121.6/s) / 106.9 (108.9/s)** | **517.8** | **747.2 / 634.7** (`887 / 1,183 ms`) | **990.1 / 852.8** (`1,539 / 2,237 ms`) | **64 str OFF PASS (`17.6/s` mean / `16.1` min!) · 32 ON (`21.8/s`)** | **3,790–4,708** (`4,595` @ 262K) |
-| `efp4-g4s8-h8` opt-in `turbo` (`OEA=1,24,9` + `core_only`, aggressive) | 141.2–145.6 / — | — | — | **1,032.3** (64 distinct, 210 tok) | — (GSM8K `-3.2%` caveat) | — |
+| `efp4-g4s8-h8` opt-in `maxspeed` (Wave 4, IQ-verified) | 117.3 (121.6/s) / 106.9 (108.9/s) | 517.8 | 747.2 / 634.7 (`887 / 1,183 ms`) | 990.1 / 852.8 (`1,539 / 2,237 ms`) | 64 str OFF PASS (`17.6/s`) · 32 ON (`21.8/s`) | 3,790–4,708 (`4,595` @ 262K) |
+| **`efp4-g4s8-h8` opt-in `maxspeed` (Wave 5, 128 slots, IQ-verified)** | **129.2 (134.1/s) / 107.3 (109.3/s)** | **553.7** | **800.0 / 633.9** (`704 / 937 ms`) | **1,060.1 / 889.6** (`1,302 / 1,763 ms`) · **1,132.0 @ 80u** · **1,320.6 / 1,129.8 @ 128u** | **80 str OFF PASS (`16.0/s`, `1,612 ms`) · 64 str ON PASS (`15.0/s`, `1,763 ms`)** | **3,919–4,738** (`4,626` @ 262K) |
+| `efp4-g4s8-h8` opt-in `turbo` (`OEA=1,24,9` + `core_only`, aggressive) | 141.2–145.6 / — | — | — | 1,032.3 (64 distinct, 210 tok) | — (GSM8K `-3.2%` caveat) | — |
 | `e2e3-p4-h8` wide + `DENSE4=1 ATTEND_PARTS=1` | 108.2 / 91.4 | 440.7 | 589.2 / 516.1 (`971 / 1,298 ms`) | 782.6 / 668.5 | 32 str OFF (`20.9/s`) & ON (`17.1/s`) | 3,460–4,142 |
 
-Wave 4 `efp4-g4s8-h8` **lossless wide** (`TF_DS_WIDE=1 TF_DS_DENSE4=1 TF_DS_ATTEND_FAST=1`, default `TF_DS_HYBRID=2`):
-**`750.1 tok/s` OFF / `671.9 tok/s` ON @ 64** (`+41.4 / +60.2 tok/s` vs Wave 3 lossless — matching Wave 3 *MaxSpeed*
-while 100% lossless!), **`527.3` OFF / `483.0` ON @ 32 SLO PASS**, and **`4,743.1 tok/s` cold prefill @ 131K**
-(`4,627.9` @ 262K; warm cached TTFT `0.87–0.96s` through 64K, `1.04s` @ 131K = `106.2K eff tok/s`, `1.34s` @ 262K =
-`165.9K eff tok/s`). Bit-exactness gate on `e2e3-p4-h8` re-verified **`PASS 1/1`, `PASS 16/16`, `PASS 64/64` (`prefix 1.0`)**;
-`zig build tf-core-lane-check` PASS; `tool_audit.py --thinking-both` **`7/7` PASS**; `100%` xgrammar JSON & tools across
-all 4 cells; `6/6` OFF & `6/6` ON spot; 4K PASS (`rep16=0.0`, `max_line=1`); GSM8K diagnostic **`60/60 = 100.0%`** solo
-and **`246/250 = 98.4%`** wide-32.
+Wave 5 `efp4-g4s8-h8` **lossless wide** (`TF_DS_WIDE=1 TF_DS_DENSE4=1 TF_DS_ATTEND_FAST=1`, `--parallel 128 --max-connections 256`):
+**`998.4 tok/s` OFF / `901.2 tok/s` ON @ 128 streams** (`326.4 GiB` peak VRAM, `0 MiB` swap delta), **`923.4` / `811.7` @ 96**,
+**`778.0` / `688.5` @ 64** (`1,292 / 1,776 ms` TTFT, `-222 / -418 ms` vs W4), **`557.2` / `489.5` @ 32 SLO PASS**
+(`704 / 938 ms` TTFT), **`102.3` OFF / `96.7` ON solo** (`+10.2` ON vs W4), and **`4,776.4 tok/s` cold prefill @ 131K**
+(`4,662.7` @ 262K; warm cached TTFT `0.87–1.00s` through 64K, `1.09s` @ 131K = `102.1K eff tok/s`, `1.32s` @ 262K =
+`167.7K eff tok/s`). Bit-exactness gate on `e2e3-p4-h8` re-verified **`PASS 1/1`, `PASS 16/16`, `PASS 64/64` (`prefix 1.0`)**
+(`115.0` solo / `240.8` @ 64); `zig build tf-core-lane-check` PASS; `tool_audit.py --thinking-both` **`7/7` PASS**;
+`100%` xgrammar JSON & tools across all 4 cells; `6/6` OFF & `6/6` ON spot; 4K PASS (`rep16=0.0011/0.0`, `max_line=1`).
 
-Wave 4 `efp4-g4s8-h8` **IQ-verified opt-in `maxspeed`** (`TF_DS_WIDE=1 TF_DS_DENSE4=1 TF_DS_ATTEND_FAST=1 TF_DS_HEAD8=1
-TF_DS_HYBRID=0 TF_DS_REROUTE=2,24,9 TF_DS_MOE_PRUNE=0.14,4,0.20,2,0 TF_DS_RELAX=0.45,2048`, `TF_DS_DSML_EXACT=1` default):
-first run on Mac Studio M5 Ultra to **PASS 64-stream Goodput SLO OFF** (**`990.1 tok/s` agg**, **`17.6 tok/s/str` mean /
-`16.1` min**, **`1,539 ms` TTFT p95 < 2s**, `+31.3%` vs Wave 3 MaxSpeed), **`747.2` OFF / `634.7` ON @ 32** (`+28.1% /
-+24.4%`), **`852.8` ON @ 64** (`+28.4%`), **`121.6` OFF / `108.9` ON per-stream solo**, **`4,708 tok/s` cold prefill @ 131K**.
-`DSML_EXACT=1` completely resolved Wave 3 MaxSpeed's `off_short` structured-output dip: **`7/7` `tool_audit --thinking-both`
-PASS** (`0` DSML leaks, `0` invalid JSON) and **`100%` JSON (`3/3`) & Tools (`2/2`) across ALL 4 cells** (`off_short`,
-`off_long`, `on_short`, `on_long`), `6/6` OFF & ON spot, 4K PASS (`rep16=0.0`, `max_line=1` both OFF & ON). Paired IQ
-(`conc=32` vs lossless `g4s8-wide-w2`, zero statistically significant degradation): HumanEval **`160/164 = 97.6%`**
-(`+0.0 ± 0.9 pp, p=1.000`), MMLU-Pro **`426/500 = 85.2%`** (`+0.8 ± 1.1 pp, p=0.597`), GSM8K **`244/250 = 97.6%`**
-(`-1.2 ± 0.7 pp, p=0.250`). Aggressive opt-in `OEA=1,24,9 + core_only(mink=2) + RELAX=1.8,2048` reaches `145.6` solo /
-`1,032.3 tok/s` @ 64 distinct (`7/7` tool audit, `85.0%` MMLU-Pro, `97.0%` HumanEval) with a measured `-3.2%` GSM8K
-arithmetic tradeoff (`239/250`, `p=0.021`).
+Wave 5 `efp4-g4s8-h8` **IQ-verified opt-in `maxspeed`** (`TF_DS_WIDE=1 TF_DS_DENSE4=1 TF_DS_ATTEND_FAST=1 TF_DS_HEAD8=1
+TF_DS_HYBRID=0 TF_DS_REROUTE=2,24,9 TF_DS_MOE_PRUNE=0.14,4,0.20,2,0 TF_DS_RELAX=0.45,2048`, `TF_DS_DSML_EXACT=1` default,
+`--parallel 128 --max-connections 256`): breaks **80-stream Goodput SLO OFF** (**`1,132.0 tok/s` agg**, **`16.0 tok/s/str`
+mean**, **`1,612 ms` TTFT p95 < 2s**) AND **first-ever 64-stream Goodput SLO ON** (**`889.6 tok/s` agg**, **`15.0 tok/s/str`
+mean**, **`1,763 ms` TTFT p95 < 2s**, `-474 ms` TTFT vs W4), scales to **`1,320.6 tok/s` OFF / `1,129.8 tok/s` ON @ 128
+streams** (`+33.4% / +32.5%` over Wave 4 peaks, `326.4 GiB` peak VRAM, `0 MiB` swap delta), **`1,060.1` OFF @ 64 PASS**
+(`18.3/s`, `1,302 ms`), **`800.0` OFF / `633.9` ON @ 32 PASS** (`704 / 937 ms`), **`134.1` OFF (`149 ms` TTFT) / `109.3` ON
+per-stream solo** (`+12.5` solo OFF vs W4), and **`4,737.7 tok/s` cold prefill @ 131K** (`109.0 tok/s` decode @ 131K).
+Verified: **`7/7` `tool_audit --thinking-both` PASS** (`0` leaks), **`100%` JSON (`3/3`) & Tools (`2/2`) across ALL 4 cells**,
+`6/6` OFF & ON spot, 4K PASS (`rep16=0.0/0.0025`, `max_line=1`), `100%` RULER Multi-Needle & QA `16K–131K`, solo GSM8K
+**`60/60 = 100.0%`** (`131.8 tok/s`), and unchanged Wave 4 IQ-safe lossy parameters (paired `conc=32`: HumanEval `97.6%`,
+MMLU-Pro `85.2%`, GSM8K `97.6%`, zero significant degradation).
 
 ### Qwen3.8-27B (100% Bit-Exact Default + `TF_Q27_KV_GROW=4096`)
 
@@ -141,7 +150,7 @@ zig build tf-core-lane-check && zig build native -Dcpu=native -p zig-out-m5
 zig build grammar -Dxgrammar=/path/to/xgrammar -p zig-out-m5
 ```
 
-- **DeepSeek-V4.1-Flash (lossless wide)**: `TF_DS_WIDE=1 TF_DS_DENSE4=1 TF_DS_ATTEND_FAST=1 tensorfold-native serve --port 8895 --context 524288 --parallel 64 --thinking --thinking-reserve 0 --prompt-cache-gib 24 --prompt-cache-over-cap PACK`
+- **DeepSeek-V4.1-Flash (lossless wide, 128 slots)**: `TF_DS_WIDE=1 TF_DS_DENSE4=1 TF_DS_ATTEND_FAST=1 tensorfold-native serve --port 8895 --context 524288 --parallel 128 --max-connections 256 --thinking --thinking-reserve 0 --prompt-cache-gib 24 --prompt-cache-over-cap PACK`
 - **Qwen3.8-27B (bit-exact)**: `TF_Q27_KV_GROW=4096 TF_Q27_DRAFT_SLOTS=64 tensorfold-native serve --port 8895 --context 65536 --parallel 64 --prompt-cache-gib 32 --prompt-cache-over-cap --drafter DFLASH2 PACK`
 - **GLM-5.3-Flash (lossless BF16)**: `tensorfold-native serve --port 8895 --context 262144 --parallel 64 --prompt-cache-gib 32 --prompt-cache-over-cap PACK`
 - **Opt-in max-speed knobs** (all OFF by default):
