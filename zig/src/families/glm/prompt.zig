@@ -335,7 +335,11 @@ pub fn qmm(p: *const Prompt, e: mtl.ComputeEncoder, x: Ref, q: wts.Affine, y: Re
         const im = p.int8_mm.?;
         m5am.quantRows(e, im, 64, x, p.sums, p.xq.?, p.xa.?, M, q.k);
         m5am.bindScales(e, p.xa.?);
-        m5am.denseBatch(e, im, p.xq.?, p.sums, q, y, M, 1, .{ .x_row = @intCast(q.k), .y_row = @intCast(pitch) });
+        if (M >= 1024 and q.n >= 2048 and q.k % 64 == 0) {
+            m5am.denseBatch128(e, im, p.xq.?, p.sums, q, y, M, 1, .{ .x_row = @intCast(q.k), .y_row = @intCast(pitch) });
+        } else {
+            m5am.denseBatch(e, im, p.xq.?, p.sums, q, y, M, 1, .{ .x_row = @intCast(q.k), .y_row = @intCast(pitch) });
+        }
         return;
     }
     affine_mm.rowSums(e, p.mm.mm_bf16, 64, x, p.sums, M, q.k);
@@ -363,7 +367,11 @@ fn qmmAt(p: *const Prompt, e: mtl.ComputeEncoder, x: Ref, ld: u32, q: wts.Affine
         const im = p.int8_mm.?;
         m5am.quantRowsAt(e, im, 64, x, p.sums, p.xq.?, p.xa.?, M, q.k, ld);
         m5am.bindScales(e, p.xa.?);
-        m5am.denseBatch(e, im, p.xq.?, p.sums, q, y, M, 1, .{ .x_row = @intCast(q.k), .y_row = @intCast(pitch) });
+        if (M >= 1024 and q.n >= 2048 and q.k % 64 == 0) {
+            m5am.denseBatch128(e, im, p.xq.?, p.sums, q, y, M, 1, .{ .x_row = @intCast(q.k), .y_row = @intCast(pitch) });
+        } else {
+            m5am.denseBatch(e, im, p.xq.?, p.sums, q, y, M, 1, .{ .x_row = @intCast(q.k), .y_row = @intCast(pitch) });
+        }
         return;
     }
     affine_mm.rowSumsAt(e, p.mm.mm_bf16, 64, x, p.sums, M, q.k, ld);
@@ -448,13 +456,15 @@ pub fn moe(p: *const Prompt, x: *const fwd.Ctx, e: mtl.ComputeEncoder, w: *const
     } else if (s & Class.routed == 0) { // down's rows put back in (row, slot) order for the combine
         if (path == .mm4 and useInt8(p)) {
             const im = p.int8_mm.?;
-            countTiles(p, x, e, n, E, w.gate.n, w.down.n);
+            const bm_glu = m5am.tileRows(n, E, true);
+            const bm_down: u32 = if (w.down.k % 64 == 0 and n >= 64 * E) 128 else m5am.tileRows(n, E, false);
+            countTilesBm(p, x, e, n, E, w.gate.n, w.down.n, bm_glu, bm_down);
             m5am.quantRows(e, im, 64, x_in, p.sums, p.xq.?, p.xa.?, M, w.gate.k);
             m5am.bindScales(e, p.xa.?);
             m5am.gatherGluCounted(e, im, p.xq.?, p.sums, w.gate, w.up, p.offsets, p.order, p.act, n, E, c.topk, c.swiglu_limit, p.tile_grid);
             m5am.quantRows(e, im, 64, p.act, p.sums, p.xq.?, p.xa.?, n, w.down.k);
             m5am.bindScales(e, p.xa.?);
-            m5am.gatherToCounted(e, im, p.xq.?, p.sums, w.down, p.offsets, p.yp, p.order, n, E, p.tile_grid.at(16));
+            m5am.gatherToCountedBm(e, im, p.xq.?, p.sums, w.down, p.offsets, p.yp, p.order, n, E, p.tile_grid.at(16), bm_down);
             const pruned = in_wide and p.prune_wide_tau > 0 and M >= 17;
             if (pruned) {
                 e.setPipeline(k.combine_prune);
@@ -510,8 +520,10 @@ pub fn moe(p: *const Prompt, x: *const fwd.Ctx, e: mtl.ComputeEncoder, w: *const
 }
 
 fn countTiles(p: *const Prompt, x: *const fwd.Ctx, e: mtl.ComputeEncoder, n: u32, E: u32, gate_n: u32, down_n: u32) void {
-    const bm_glu = m5am.tileRows(n, E, true);
-    const bm_down = m5am.tileRows(n, E, false);
+    countTilesBm(p, x, e, n, E, gate_n, down_n, m5am.tileRows(n, E, true), m5am.tileRows(n, E, false));
+}
+
+fn countTilesBm(p: *const Prompt, x: *const fwd.Ctx, e: mtl.ComputeEncoder, n: u32, E: u32, gate_n: u32, down_n: u32, bm_glu: u32, bm_down: u32) void {
     e.setPipeline(x.k.count_tiles);
     bind(e, 0, .{ p.offsets, p.tile_grid });
     const args = [6]u32{ E, n, bm_glu, bm_down, gate_n / 32, down_n / 64 };

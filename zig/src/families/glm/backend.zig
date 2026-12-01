@@ -15,6 +15,7 @@ const be = lanes.backend;
 const Stream = lanes.Stream;
 const fwd = @import("forward.zig");
 const dflash = @import("metal_dflash_rounds.zig");
+const draw = @import("../lfm2_moe/backend.zig").draw;
 
 /// One stream's window and a shared forward's rows, ms on one M5 Ultra (a pair times its own at load: timing.zig).
 pub const one_mac_window_costs = costTable(13.0, 4.1);
@@ -113,7 +114,7 @@ pub const Backend = struct {
     }
 
     pub fn backend(b: *Backend) be.Backend {
-        return .{ .ptr = b, .vtable = &.{ .prefill = prefill, .prefill_many = prefillMany, .many_rows = 512, .prefill_step = prefillStep, .first = first, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .draft_capacity = draftCapacity, .probabilities = chances, .tree = heldRows, .release = release, .reports_fill = true } };
+        return .{ .ptr = b, .vtable = &.{ .prefill = prefill, .prefill_many = prefillMany, .many_rows = 512, .prefill_step = prefillStep, .first = first, .first_masked = firstMasked, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .held = held, .draft_capacity = draftCapacity, .probabilities = chances, .tree = heldRows, .release = release, .reports_fill = true } };
     }
 
     /// Windows of up to 16 rows (drafted == plain at every width), the MTP head's chains, every stream in one forward.
@@ -181,7 +182,7 @@ pub const Backend = struct {
         for (ss) |s| {
             const p = s.prompt();
             if (p.len == 0 or p.len > w.rows or p.len + s.max_new + st.max_rows + 1 > pool.capacity(b.sl)) return false;
-            if (s.images.len > 0 or s.reuse.marks.len > 0 or s.prompt_logprobs != null or s.isCancelled()) return false;
+            if (s.images.len > 0 or s.reuse.marks.len > 0 or s.prompt_logprobs != null or s.grammar != null or s.isCancelled()) return false;
             if (s.reuse.saved != null and s.reuse.at >= 32) return false;
         }
         var free_n: usize = 0;
@@ -476,6 +477,25 @@ pub const Backend = struct {
         return b.sl.ringPut(Engine.u32s(b.sl.e.sc.picks, 1)[0]);
     }
 
+    fn firstMasked(ptr: *anyopaque, s: *Stream, position: u64, mask: []const u32) anyerror!u64 {
+        const b = self(ptr);
+        const i = try b.slotOf(s);
+        if (position != b.sl.length(i)) return error.PositionMismatch;
+        const vocab: usize = b.sl.e.c.vocab;
+        const words: [*]const u16 = @ptrCast(@alignCast(b.sl.e.sc.logits.addr()));
+        const tok = try draw(b.gpa, words[0..vocab], s.sampling, position, mask);
+        b.sl.slots[i].first_pick = null;
+        return b.sl.ringPut(tok);
+    }
+
+    fn held(ptr: *anyopaque, s: *Stream, out: []u32) anyerror!void {
+        const b = self(ptr);
+        const i = try b.slotOf(s);
+        try b.sl.flush();
+        if (out.len > b.sl.slots[i].held_n) return error.WindowOutOfStep;
+        @memcpy(out, Engine.u32s(b.sl.slots[i].held, out.len));
+    }
+
     /// The next one-token round queued ahead: its token the handle's (read on GPU) or the host's, its pick a handle.
     fn queue(ptr: *anyopaque, s: *Stream, feed: be.Feed, position: u64) anyerror!u64 {
         const b = self(ptr);
@@ -511,12 +531,17 @@ pub const Backend = struct {
     fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
         const b = self(ptr);
         b.wins.clearRetainingCapacity();
+        const vocab: usize = b.sl.e.c.vocab;
+        const mask_words = (vocab + 31) / 32;
+        var has_masks = false;
         var total: usize = 0;
         for (windows) |w| {
             if (w.parents != null or w.early) return error.TreeWindowsUnsupported;
             const i = try b.slotOf(w.stream);
             const at = b.sl.length(i);
             for (w.positions, 0..) |p, r| if (p != at + r + 1) return error.PositionMismatch;
+            if (w.masks.len != 0 and w.masks.len != w.rows() * mask_words) return error.InvalidMasks;
+            has_masks = has_masks or w.masks.len > 0;
             if (w.held > b.sl.slots[i].held_n or at + w.rows() + 1 > b.sl.slots[i].s.cap) {
                 std.log.warn("glm verify: slot {d} window held {d} of {d} held, rows {d}, at {d} of cap {d}, mtp {}, {d} windows", .{ i, w.held, b.sl.slots[i].held_n, w.rows(), at, b.sl.slots[i].s.cap, b.sl.slots[i].mtp, windows.len });
                 return error.WindowOutOfStep;
@@ -554,14 +579,20 @@ pub const Backend = struct {
         const t_picks = rp.tick(b.sl.prof);
         const picks = Engine.u32s(if (wide_round) b.sl.wide.?.picks else b.sl.e.sc.picks, total);
         const relax = getRelax();
-        const vocab: usize = b.sl.e.c.vocab;
-        const logit_words: ?[*]const u16 = if (relax.tgap > 0) @ptrCast(@alignCast((if (wide_round) b.sl.wide.?.logits else b.sl.e.sc.logits).addr())) else null;
+        const logit_words: ?[*]const u16 = if (relax.tgap > 0 or has_masks) @ptrCast(@alignCast((if (wide_round) b.sl.wide.?.logits else b.sl.e.sc.logits).addr())) else null;
         var row: usize = 0;
         for (windows, out, b.wins.items) |w, o, win| {
-            @memcpy(o.sampled, picks[row..][0..w.rows()]);
+            if (w.masks.len > 0) {
+                const words = logit_words.?;
+                for (o.sampled, w.positions, 0..) |*t, p, r| {
+                    t.* = try draw(b.gpa, (words + (row + r) * vocab)[0..vocab], w.stream.sampling, p, w.masks[r * mask_words ..][0..mask_words]);
+                }
+            } else {
+                @memcpy(o.sampled, picks[row..][0..w.rows()]);
+            }
             @memcpy(o.drafts[0..w.held], Engine.u32s(b.sl.slots[win.slot].held, w.held));
             @memcpy(o.drafts[w.held..], w.tokens);
-            if (logit_words) |words| if (w.rows() > 1 and w.stream.sampling == null) {
+            if (logit_words) |words| if (relax.tgap > 0 and w.masks.len == 0 and w.rows() > 1 and w.stream.sampling == null) {
                 const ctx = w.stream.context.items;
                 var r: usize = 0;
                 while (r + 1 < w.rows()) : (r += 1) {
