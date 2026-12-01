@@ -42,7 +42,9 @@ const RowsArgs = extern struct { n: i32, x_stride: i32, y_stride: i32, eps: f32 
 pub const GemvArgs = extern struct { rows: i32, n: i32, k: i32, group_n: i32, x_stride: i32, y_stride: i32 };
 const RopeArgs = extern struct { heads: i32, stride: i32, offset: i32, inverse: i32 };
 const CopyArgs = extern struct { width: i32, ring: i32 };
-const AttnArgs = extern struct { first_pos: i32, ring: i32, window: i32, picks: i32, scale: f32, window_end: i32 = -1 };
+const AttnArgs = extern struct { first_pos: i32, ring: i32, window: i32, picks: i32, scale: f32, window_end: i32 = -1, fuse_out: i32 = 0 };
+const AttnBatchSeg = extern struct { ring: u64, comp: u64, first_pos: i32, r0: i32, picks_off: i32, win_end: i32 = -1 };
+pub const BfGemmArgs = extern struct { rows: i32, n: i32, k: i32, x_stride: i32, y_stride: i32 };
 /// Streams a forward takes at most (backend.max_streams).
 pub const max_segs = 64;
 /// Rows from which a call's projections take the tensor units (core/affine_mm), on GPUs that have them.
@@ -194,28 +196,66 @@ pub var prune_mink: u32 = 6;
 pub var prune_sing_tau: f32 = 0.0;
 pub var prune_sing_mink: u32 = 6;
 pub var prune_row0: u32 = 0;
-/// Lossy opt-in (TF_DS_MOE_PRUNE_WIDE=tau,mink,sing_tau,sing_mink): wide shared-round MoE tail pruning.
+/// Lossy opt-in (TF_DS_MOE_PRUNE_WIDE=tau,mink,sing_tau,sing_mink[,core_only]): wide shared-round MoE tail pruning.
 pub var prune_wide_on = false;
 pub var prune_wide_tau: f32 = 0.0;
 pub var prune_wide_mink: u32 = 6;
 pub var prune_wide_sing_tau: f32 = 0.0;
 pub var prune_wide_sing_mink: u32 = 6;
+pub var prune_wide_core_only: u32 = 0;
+/// Default on (TF_DS_DSML_EXACT=0 to disable): force exact kTopK=6 MoE + exact argmax inside DSML tool-call blocks.
+pub var dsml_exact = true;
+/// Opt-in (TF_DS_HEAD8=1): allow INT8 tensor-unit dense128 on the 8-bit LM head in wide target forwards.
+pub var head_int8 = false;
 /// A forward goes to the GPU in parts, the first after layer 0: the GPU runs while the host gathers the engram rows
 /// and encodes the later layers (16 streams: 1.9 ms of lookups and 1.4 ms of encoding a forward; TF_DS_ONE_COMMIT).
 pub var commit_early = true;
 /// Layers a part holds after the first.
 const part_layers = 8;
 
+fn gatherSegsSlice(m: *Model, s: *st.Scratch, segs: []const Seg, bad: *bool) void {
+    const width = c.engram_cols * c.engram_dim;
+    var dsts: [c.engram_layers.len][]u16 = undefined;
+    for (segs) |g| {
+        const n = g.tokens.len;
+        for (&dsts, s.engram_rows[s.engram_set]) |*d, b| d.* = b.slice(u16, (g.r0 + n) * width)[g.r0 * width ..];
+        m.engram.gatherRows(g.cache.engram_ids.items, g.cache.len, n, dsts) catch {
+            bad.* = true;
+            return;
+        };
+    }
+}
+
 /// Each stream's engram rows for its tokens, from the host's tables into the scratch rows layers 1 and 14 read; the
-/// seconds it took.
+/// seconds it took. Parallelized across segments when serving multi-stream rounds so 64x tiny gathers don't serialize.
 fn gatherEngram(m: *Model, s: *st.Scratch, segs: []const Seg, dsts: *[c.engram_layers.len][]u16) !f64 {
     var h0: std.c.timespec = undefined;
     _ = std.c.clock_gettime(.MONOTONIC, &h0);
-    const width = c.engram_cols * c.engram_dim;
-    for (segs) |g| {
-        const n = g.tokens.len;
-        for (dsts, s.engram_rows[s.engram_set]) |*d, b| d.* = b.slice(u16, (g.r0 + n) * width)[g.r0 * width ..];
-        try m.engram.gatherRows(g.cache.engram_ids.items, g.cache.len, n, dsts.*);
+    if (segs.len >= 4) {
+        const n_threads: usize = @min(16, segs.len / 2);
+        var threads: [16]std.Thread = undefined;
+        var errs: [16]bool = @splat(false);
+        const each = (segs.len + n_threads - 1) / n_threads;
+        var spawned: usize = 0;
+        for (0..n_threads) |ti| {
+            const lo = ti * each;
+            const hi = @min(segs.len, lo + each);
+            if (lo >= hi) break;
+            threads[spawned] = std.Thread.spawn(.{}, gatherSegsSlice, .{ m, s, segs[lo..hi], &errs[spawned] }) catch {
+                gatherSegsSlice(m, s, segs[lo..hi], &errs[spawned]);
+                continue;
+            };
+            spawned += 1;
+        }
+        for (threads[0..spawned]) |th| th.join();
+        for (errs[0..spawned]) |bad| if (bad) return error.EngramRowOutOfRange;
+    } else {
+        const width = c.engram_cols * c.engram_dim;
+        for (segs) |g| {
+            const n = g.tokens.len;
+            for (dsts, s.engram_rows[s.engram_set]) |*d, b| d.* = b.slice(u16, (g.r0 + n) * width)[g.r0 * width ..];
+            try m.engram.gatherRows(g.cache.engram_ids.items, g.cache.len, n, dsts.*);
+        }
     }
     var h1: std.c.timespec = undefined;
     _ = std.c.clock_gettime(.MONOTONIC, &h1);
@@ -275,6 +315,7 @@ pub const Enc = struct {
     few: bool = false, // a wide round or a wide engine's prompt chunk: experts of few slots on the row kernels (`hybrid`)
     keep0: usize = 0, // a prompt pass's tail: the rows dropped since the candidate source made `keep` (its rows stay put)
     picks0: usize = 0, // and since the last index source made `picks`
+    draft_head8: bool = false, // draftMany: INT8 tensor-unit LM head (lossless for target verification)
 
     /// The view of one stream's rows: its position, its scratch rows.
     pub fn of(self: Enc, g: Seg) Enc {
@@ -297,10 +338,10 @@ pub const Enc = struct {
         return self.m.kernels.naxPipes(.{ .bits = w.bits, .group = @intCast(w.group) });
     }
 
-    /// The int8 tensor-unit pipelines for a dense `w` (8-bit or opt-in 4-bit codes, groups of 64; not the head) when
+    /// The int8 tensor-unit pipelines for a dense `w` (8-bit or opt-in 4-bit codes, groups of 64; head only in draft or opt-in) when
     /// the kernels loaded them and `rows` of x fit a half of the scratch: x goes there as int8 with a scale a 64 columns.
     fn nax8(self: Enc, w: row.Weights, rows: usize, fp32: bool) ?am.Pipes {
-        if (!self.units or w.fp4 or w.group != 64 or w.n >= c.vocab) return null;
+        if (!self.units or w.fp4 or w.group != 64 or (w.n >= c.vocab and !self.draft_head8 and !head_int8)) return null;
         if (rows * w.k > self.s.dq.length() / 2) return null;
         if (w.bits == 8) {
             if (w.sym) return if (fp32) self.m.kernels.nax_s8_f32 else self.m.kernels.nax_s8;
@@ -310,6 +351,14 @@ pub const Enc = struct {
             return if (fp32) self.m.kernels.nax_d4_f32 else self.m.kernels.nax_d4;
         }
         return null;
+    }
+
+    /// Whether a dense projection should use the 8-simdgroup double-buffered BM=128 kernel (`dense128`/`denseBatch128`).
+    fn useDense128(w: row.Weights, rows: usize, count: usize) bool {
+        if (rows < 128) return false;
+        const ok = if (w.sym) w.k % 256 == 0 else (w.bits == 4 or w.bits == 8) and w.group == 64 and count * w.n >= 2048 and w.k % 64 == 0;
+        if (!ok) return false;
+        return rows >= 512 or count * (w.n / 64) * ((rows + 127) / 128) >= 128;
     }
 
     /// The columns a scale of x for `nax8`'s form of `w`: the weights' own group, or the symmetric form's 256.
@@ -395,6 +444,9 @@ pub const Enc = struct {
     /// `count`: the projections that share the sums' half (each [rows, n]).
     fn stretches(self: Enc, w: row.Weights, rows: usize, count: usize, width: usize) ?struct { p: am.Pipes, segs: u32 } {
         if (!self.split or w.group != 64 or w.n % 64 != 0 or w.k % 64 != 0) return null;
+        // Skip Split-K when the unsplit grid already saturates all 80 GPU cores (>= 2 TGs/core):
+        // splitting only adds FP32 `parts` DRAM traffic, `ds_sum_segs` barriers, and bypasses `dense128`.
+        if ((width / 64) * ((rows + 63) / 64) >= 160) return null;
         const p = self.m.kernels.nax_f32[w.bits] orelse return null;
         const steps = w.k / 64;
         const sums_us = @as(f64, @floatFromInt(rows * width * 8)) / memory_bytes_us;
@@ -456,14 +508,14 @@ pub const Enc = struct {
                 am.quantRows(self.ep.*, q8, cols8(wa), xr, sums, xq, xa, @intCast(rows), @intCast(wa.k));
                 self.fence();
                 am.bindScales(self.ep.*, xa);
-                if (rows >= 512 and (if (wa.sym) wa.k % 256 == 0 else wa.bits == 4 and wa.group == 64 and wa.n >= 2048 and wa.k % 64 == 0)) {
+                if (useDense128(wa, rows, 2)) {
                     am.dense128(self.ep.*, q8, xq, sums, matrix(wa), Ref{ .buf = ya }, @intCast(rows));
                 } else {
                     am.dense(self.ep.*, q8, xq, sums, matrix(wa), Ref{ .buf = ya }, @intCast(rows));
                 }
                 self.with();
                 self.fence();
-                if (rows >= 512 and (if (wb.sym) wb.k % 256 == 0 else wb.bits == 4 and wb.group == 64 and wb.n >= 2048 and wb.k % 64 == 0)) {
+                if (useDense128(wb, rows, 2)) {
                     am.dense128(self.ep.*, q8, xq, sums, matrix(wb), Ref{ .buf = yb }, @intCast(rows));
                 } else {
                     am.dense(self.ep.*, q8, xq, sums, matrix(wb), Ref{ .buf = yb }, @intCast(rows));
@@ -506,7 +558,7 @@ pub const Enc = struct {
             if (p8) |q8| am.quantRows(self.ep.*, q8, cols8(w), xr, sums, xq, xa, @intCast(rows), @intCast(w.k)) else am.rowSums(self.ep.*, p, @intCast(w.group), xr, sums, @intCast(rows), @intCast(w.k));
             self.fence();
             if (p8 != null) am.bindScales(self.ep.*, xa);
-            if (p8 != null and rows >= 512 and (if (w.sym) w.k % 256 == 0 else w.bits == 4 and w.group == 64 and w.n >= 2048 and w.k % 64 == 0)) {
+            if (p8 != null and useDense128(w, rows, 1)) {
                 am.dense128(self.ep.*, p8.?, xq, sums, matrix(w), Ref{ .buf = y, .off = y_off }, @intCast(rows));
             } else {
                 am.dense(self.ep.*, p8 orelse p, if (p8 != null) xq else xr, sums, matrix(w), Ref{ .buf = y, .off = y_off }, @intCast(rows));
@@ -639,7 +691,7 @@ pub const Enc = struct {
                     }
                     self.fence();
                     if (p8 != null) am.bindScales(self.ep.*, Ref{ .buf = s.da });
-                    if (p8 != null and rows >= 512 and (if (x.one.sym) c.group_in % 256 == 0 else x.one.bits == 4 and x.one.group == 64 and c.group_in % 64 == 0)) {
+                    if (p8 != null and useDense128(x.one, rows, c.o_groups)) {
                         am.denseBatch128(self.ep.*, p8.?, xq, sums, matrix(x.one), Ref{ .buf = s.oa }, @intCast(rows), c.o_groups, .{ .x_row = g * c.group_in, .y_row = g * c.o_rank, .sums_row = g, .x_batch = c.group_in, .y_batch = c.o_rank, .sums_batch = 1, .w_batch = c.o_rank });
                     } else {
                         am.denseBatch(self.ep.*, p8 orelse p, if (p8 != null) xq else xr, sums, matrix(x.one), Ref{ .buf = s.oa }, @intCast(rows), c.o_groups, .{ .x_row = g * c.group_in, .y_row = g * c.o_rank, .sums_row = g, .x_batch = c.group_in, .y_batch = c.o_rank, .sums_batch = 1, .w_batch = c.o_rank });
@@ -678,6 +730,24 @@ pub const Enc = struct {
 
     /// y = x W^T with a bf16 W [n, k]; `group_n` outputs share one k-wide slice of each x row.
     pub fn gemv(self: Enc, comptime out_f32: bool, w: wts.Tensor, x: Buffer, x_off: usize, x_stride: usize, y: Buffer, y_off: usize, rows: usize, n: usize, k: usize, group_n: usize) void {
+        if (self.units and wide and rows >= nax_rows and group_n == n and n >= 128 and k % 64 == 0) {
+            const use64 = rows >= 256;
+            const pipe_opt = if (out_f32)
+                (if (use64) self.m.kernels.nax_bf_f32_64 else self.m.kernels.nax_bf_f32_32)
+            else
+                (if (use64) self.m.kernels.nax_bf_bf_64 else self.m.kernels.nax_bf_bf_32);
+            if (pipe_opt) |p| {
+                const tile: usize = if (use64) 64 else 32;
+                self.skipAs(if (out_f32) "ds_gemv_bf_f32" else "ds_gemv_bf_bf");
+                self.ep.*.setPipeline(p);
+                self.buf(x, x_off, 0);
+                self.tensor(w, 1);
+                self.buf(y, y_off, 2);
+                self.args(BfGemmArgs{ .rows = @intCast(rows), .n = @intCast(n), .k = @intCast(k), .x_stride = @intCast(x_stride), .y_stride = @intCast(n) }, 3);
+                self.groups(.{ (n + tile - 1) / tile, (rows + tile - 1) / tile, 1 }, .{ 32, 2, 2 });
+                return;
+            }
+        }
         if (out_f32) self.pipe("ds_gemv_bf_f32") else self.pipe("ds_gemv_bf_bf");
         self.buf(x, x_off, 0);
         self.tensor(w, 1);
@@ -689,10 +759,10 @@ pub const Enc = struct {
     /// Attention over rows' windows and `picks` compressed keys (RoPE in and out, fp8): split by keys, or by row.
     pub fn attend(self: Enc, q: Buffer, ring: Buffer, comp: Buffer, picks_buf: Buffer, picks: usize, ratio: usize, sink: wts.Tensor, o: Buffer, window_end: i32, freq: Buffer) void {
         const s = self.s;
-        const aa = AttnArgs{ .first_pos = @intCast(self.base), .ring = st.ring, .window = c.window, .picks = @intCast(picks), .scale = 1.0 / @sqrt(@as(f32, c.head_dim)), .window_end = window_end };
         if (self.units and self.rows >= nax_rows) {
             self.rope(q, self.rows, c.heads, c.head_dim, s.pos, freq, false);
             const tensor_attend = self.m.kernels.attend_nax; // on the tensor units when the GPU has them
+            const aa = AttnArgs{ .first_pos = @intCast(self.base), .ring = st.ring, .window = c.window, .picks = @intCast(picks), .scale = 1.0 / @sqrt(@as(f32, c.head_dim)), .window_end = window_end, .fuse_out = @intFromBool(tensor_attend != null) };
             if (tensor_attend) |p| {
                 skipping = skips("ds_attend_nax");
                 self.ep.*.setPipeline(p);
@@ -704,7 +774,13 @@ pub const Enc = struct {
             self.tensor(sink, 4);
             self.buf(o, 0, 5);
             self.args(aa, 6);
-            if (tensor_attend != null) self.groups(.{ c.heads / 16, self.rows, 1 }, .{ 128, 1, 1 }) else self.groups(.{ c.heads / 8, self.rows, 1 }, .{ 512, 1, 1 });
+            if (tensor_attend != null) {
+                self.buf(freq, 0, 7);
+                self.groups(.{ c.heads / 16, self.rows, 1 }, .{ 128, 1, 1 });
+                self.ropeFp8(o, self.rows, s.pos, freq);
+                return;
+            }
+            self.groups(.{ c.heads / 8, self.rows, 1 }, .{ 512, 1, 1 });
             self.rope(o, self.rows, c.heads, c.head_dim, s.pos, freq, true);
             self.fp8(o, self.rows, c.heads * c.head_dim);
             return;
@@ -727,8 +803,8 @@ pub const Enc = struct {
 
     /// A wide shared forward's attention for one stream's rows on the tensor units (the prompt path's kernel), q
     /// already RoPE'd and o's RoPE and fp8 still to take back (layer.attention does both over all the rows).
-    pub fn attendTensor(self: Enc, q: Buffer, ring: Buffer, comp: Buffer, picks_buf: Buffer, picks: usize, sink: wts.Tensor, o: Buffer) void {
-        const aa = AttnArgs{ .first_pos = @intCast(self.base), .ring = st.ring, .window = c.window, .picks = @intCast(picks), .scale = 1.0 / @sqrt(@as(f32, c.head_dim)), .window_end = -1 };
+    pub fn attendTensor(self: Enc, q: Buffer, ring: Buffer, comp: Buffer, picks_buf: Buffer, picks: usize, sink: wts.Tensor, o: Buffer, freq: Buffer) void {
+        const aa = AttnArgs{ .first_pos = @intCast(self.base), .ring = st.ring, .window = c.window, .picks = @intCast(picks), .scale = 1.0 / @sqrt(@as(f32, c.head_dim)), .window_end = -1, .fuse_out = 0 };
         const qo = c.heads * c.head_dim * 2;
         const tensor_attend = self.m.kernels.attend_nax;
         if (tensor_attend) |p| {
@@ -742,7 +818,102 @@ pub const Enc = struct {
         self.tensor(sink, 4);
         self.at(o, qo, 5);
         self.args(aa, 6);
-        if (tensor_attend != null) self.groups(.{ c.heads / 16, self.rows, 1 }, .{ 128, 1, 1 }) else self.groups(.{ c.heads / 8, self.rows, 1 }, .{ 512, 1, 1 });
+        if (tensor_attend != null) {
+            self.buf(freq, 0, 7);
+            self.groups(.{ c.heads / 16, self.rows, 1 }, .{ 128, 1, 1 });
+        } else self.groups(.{ c.heads / 8, self.rows, 1 }, .{ 512, 1, 1 });
+    }
+
+    /// Single-dispatch batched NAX attention across all streams with fused inverse RoPE + FP8 QDQ (returns true if dispatched).
+    pub fn attendTensorBatch(self: Enc, q: Buffer, picks_buf: Buffer, picks: usize, sink: wts.Tensor, o: Buffer, freq: Buffer, layer_i: usize, si: ?usize) bool {
+        const p = self.m.kernels.attend_nax_batch orelse return false;
+        if (self.segs.len == 0 or self.segs.len > max_segs or self.rows > 4096) return false;
+        var descs: [max_segs]AttnBatchSeg = undefined;
+        var row_seg: [4096]u8 = undefined;
+        var res_ids: [max_segs * 2]mtl.objc.Id = undefined;
+        var n_res: usize = 0;
+        for (self.segs, 0..) |g, i| {
+            const win = g.cache.windows[layer_i];
+            const comp = if (si) |k| g.cache.sources[k].latents else win;
+            descs[i] = .{
+                .ring = win.gpuAddress(),
+                .comp = comp.gpuAddress(),
+                .first_pos = @intCast(g.cache.len),
+                .r0 = @intCast(g.r0),
+                .picks_off = @intCast(g.r0 + self.picks0),
+            };
+            res_ids[n_res] = win.id;
+            n_res += 1;
+            if (si != null) {
+                res_ids[n_res] = comp.id;
+                n_res += 1;
+            }
+            @memset(row_seg[g.r0..][0..g.tokens.len], @intCast(i));
+        }
+        const aa = AttnArgs{ .first_pos = 0, .ring = st.ring, .window = c.window, .picks = @intCast(picks), .scale = 1.0 / @sqrt(@as(f32, c.head_dim)), .window_end = -1, .fuse_out = 1 };
+        skipping = skips("ds_attend_nax");
+        self.ep.*.useResources(res_ids[0..n_res], mtl.ResourceUsage.read);
+        self.ep.*.setPipeline(p);
+        self.buf(q, 0, 0);
+        self.buf(picks_buf, 0, 1);
+        self.tensor(sink, 2);
+        self.buf(o, 0, 3);
+        self.args(aa, 4);
+        self.buf(freq, 0, 5);
+        self.ep.*.setBytes(std.mem.sliceAsBytes(descs[0..self.segs.len]), 6);
+        self.ep.*.setBytes(row_seg[0..self.rows], 7);
+        self.groups(.{ c.heads / 16, self.rows, 1 }, .{ 128, 1, 1 });
+        self.ropeFp8(o, self.rows, self.s.pos, freq);
+        return true;
+    }
+
+    /// Single-dispatch batched NAX attention for DSpark draft stages (eliminates FP32 split/merge PO traffic).
+    pub fn attendStageBatch(self: Enc, q: Buffer, kv: Buffer, picks_buf: Buffer, each: usize, sink: wts.Tensor, o: Buffer, freq: Buffer, reqs: []const @import("draft.zig").DraftSeg, stage: usize) bool {
+        const p = self.m.kernels.attend_nax_batch orelse return false;
+        if (reqs.len == 0 or reqs.len > max_segs or self.rows > 4096) return false;
+        var descs: [max_segs]AttnBatchSeg = undefined;
+        var row_seg: [4096]u8 = undefined;
+        var res_ids: [max_segs + 1]mtl.objc.Id = undefined;
+        const kv_addr = kv.gpuAddress();
+        for (reqs, 0..) |r, i| {
+            const ring_buf = r.cache.stage_rings.?[stage];
+            descs[i] = .{
+                .ring = ring_buf.gpuAddress(),
+                .comp = kv_addr + @as(u64, @intCast(i * each * c.head_dim * 2)),
+                .first_pos = @intCast(r.at),
+                .r0 = @intCast(i * each),
+                .picks_off = @intCast(i * each),
+                .win_end = @intCast(r.at),
+            };
+            res_ids[i] = ring_buf.id;
+            @memset(row_seg[i * each ..][0..each], @intCast(i));
+        }
+        res_ids[reqs.len] = kv.id;
+        const aa = AttnArgs{ .first_pos = 0, .ring = st.ring, .window = c.window, .picks = @intCast(each), .scale = 1.0 / @sqrt(@as(f32, c.head_dim)), .window_end = -1, .fuse_out = 0 };
+        self.rope(q, self.rows, c.heads, c.head_dim, self.s.pos, freq, false);
+        skipping = skips("ds_attend_nax");
+        self.ep.*.useResources(res_ids[0 .. reqs.len + 1], mtl.ResourceUsage.read);
+        self.ep.*.setPipeline(p);
+        self.buf(q, 0, 0);
+        self.buf(picks_buf, 0, 1);
+        self.tensor(sink, 2);
+        self.buf(o, 0, 3);
+        self.args(aa, 4);
+        self.buf(freq, 0, 5);
+        self.ep.*.setBytes(std.mem.sliceAsBytes(descs[0..reqs.len]), 6);
+        self.ep.*.setBytes(row_seg[0..self.rows], 7);
+        self.groups(.{ c.heads / 16, self.rows, 1 }, .{ 128, 1, 1 });
+        self.ropeFp8(o, self.rows, self.s.pos, freq);
+        return true;
+    }
+
+    /// Fused inverse RoPE + FP8 e4m3 QDQ in place on attention output `o` [rows, 64, 512] (1 pass, bit-exact).
+    pub fn ropeFp8(self: Enc, o: Buffer, rows: usize, positions: Buffer, freq: Buffer) void {
+        self.pipe("ds_rope_fp8");
+        self.at(o, c.heads * c.head_dim * 2, 0);
+        self.at(positions, 4, 1);
+        self.buf(freq, 0, 2);
+        self.groups(.{ c.heads, rows, 1 }, .{ 256, 1, 1 });
     }
 
     /// Whether this view's rows take the split attention with their partials at their own scratch rows (`apart`).

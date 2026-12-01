@@ -171,7 +171,7 @@ constant constexpr int SLICES = F / 1024;
   }
 }
 
-// ds_hc_expand_mix's sums for a chunk: XR rows of a 1024-wide d slice (all streams) a threadgroup, FN read once.
+// ds_hc_expand_mix's sums for a chunk: XR rows of a 1024-wide d slice (all streams) a threadgroup, FN read once (bfloat4/float4 vectorized, 100% bit-exact).
 constant constexpr int XR = 4;
 constant constexpr int DSLICES = D / 1024;
 
@@ -199,26 +199,43 @@ constant constexpr int DSLICES = D / 1024;
     const int r = r0 + rr;
     const device bfloat* x = X + size_t(r) * F;
     const device float* cm = COMB + r * S * S;
-    for (int i = 0; i < 4; i++) {
-      const int d = d0 + i;
-      const float b = topk > 0 ? combined(Y, SH, topk, r, d) : float(BR[size_t(r) * D + d]);
-      float xs[S];
-      for (int jj = 0; jj < S; jj++) xs[jj] = float(x[jj * D + d]);
-      for (int k = 0; k < S; k++) {
-        float mm = 0.0f;
-        for (int jj = 0; jj < S; jj++) mm += cm[jj * S + k] * xs[jj];
-        const bfloat o = bfloat(POST[r * S + k] * b + mm);
-        XO[size_t(r) * F + k * D + d] = o;
-        v[rr][k][i] = float(o);
+    const device float* po = POST + r * S;
+    float p[S];
+    float cmat[S][S];
+    for (int k = 0; k < S; k++) {
+      p[k] = po[k];
+      for (int jj = 0; jj < S; jj++) cmat[jj][k] = cm[jj * S + k];
+    }
+    float bv[4];
+    if (topk > 0) {
+      for (int i = 0; i < 4; i++) bv[i] = combined(Y, SH, topk, r, d0 + i);
+    } else {
+      const bfloat4 br4 = *(const device bfloat4*)(BR + size_t(r) * D + d0);
+      bv[0] = float(br4.x); bv[1] = float(br4.y); bv[2] = float(br4.z); bv[3] = float(br4.w);
+    }
+    bfloat4 x4[S];
+    for (int jj = 0; jj < S; jj++) x4[jj] = *(const device bfloat4*)(x + jj * D + d0);
+    for (int k = 0; k < S; k++) {
+      float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
+      for (int jj = 0; jj < S; jj++) {
+        const float w = cmat[jj][k];
+        m0 += w * float(x4[jj].x);
+        m1 += w * float(x4[jj].y);
+        m2 += w * float(x4[jj].z);
+        m3 += w * float(x4[jj].w);
       }
+      const bfloat4 out4 = bfloat4(bfloat(p[k] * bv[0] + m0), bfloat(p[k] * bv[1] + m1),
+                                   bfloat(p[k] * bv[2] + m2), bfloat(p[k] * bv[3] + m3));
+      *(device bfloat4*)(XO + size_t(r) * F + k * D + d0) = out4;
+      v[rr][k][0] = float(out4.x); v[rr][k][1] = float(out4.y);
+      v[rr][k][2] = float(out4.z); v[rr][k][3] = float(out4.w);
     }
   }
   for (int k = 0; k < S; k++) {
     for (int m = 0; m < MIX; m++) {
-      const device float* f = FN + size_t(m) * F + k * D + d0;
-      const float f0 = f[0], f1 = f[1], f2 = f[2], f3 = f[3];
+      const float4 fv = *(const device float4*)(FN + size_t(m) * F + k * D + d0);
       for (int rr = 0; rr < XR; rr++) {
-        const float s = simd_sum(f0 * v[rr][k][0] + f1 * v[rr][k][1] + f2 * v[rr][k][2] + f3 * v[rr][k][3]);
+        const float s = simd_sum(fv.x * v[rr][k][0] + fv.y * v[rr][k][1] + fv.z * v[rr][k][2] + fv.w * v[rr][k][3]);
         if (lane == 0) red[sg][rr][k][m] = s;
       }
     }
@@ -330,10 +347,15 @@ template [[host_name("ds_hc_collapse")]] [[kernel]] decltype(ds_hc_boundary<fals
                            uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float red[32];
   threadgroup float pre_in[S];
+  threadgroup float post_s[S];
+  threadgroup float cm_s[S * S];
   const int topk = topk_rows.x;
   const device bfloat* x = X + size_t(r) * F;
-  const device float* cm = COMB + r * S * S;
-  if (t < uint(S)) pre_in[t] = PRE_IN[r * S + t];
+  if (t < uint(S)) {
+    pre_in[t] = PRE_IN[r * S + t];
+    post_s[t] = POST[r * S + t];
+  }
+  if (t < uint(S * S)) cm_s[t] = COMB[r * S * S + t];
   threadgroup_barrier(mem_flags::mem_threadgroup);
   float ys[5];
   float ss = 0.0f;
@@ -345,8 +367,8 @@ template [[host_name("ds_hc_collapse")]] [[kernel]] decltype(ds_hc_boundary<fals
     float o[S];
     for (int k = 0; k < S; k++) {
       float mm = 0.0f;
-      for (int jj = 0; jj < S; jj++) mm += cm[jj * S + k] * xs[jj];
-      const bfloat ob = bfloat(POST[r * S + k] * b + mm);
+      for (int jj = 0; jj < S; jj++) mm += cm_s[jj * S + k] * xs[jj];
+      const bfloat ob = bfloat(post_s[k] * b + mm);
       XO[size_t(r) * F + k * D + d] = ob;
       o[k] = float(ob);
     }
@@ -472,6 +494,7 @@ struct RowsArgs {
 };
 
 // y = norm(x) * w, rms over n (in place allowed); a threadgroup of 256 a row.
+// 1-read register cache for n <= 5120 (halves x DRAM traffic, 100% bit-exact).
 [[kernel]] void ds_rms(const device bfloat* X [[buffer(0)]], const device bfloat* W [[buffer(1)]],
                        device bfloat* Y [[buffer(2)]], constant RowsArgs& a [[buffer(3)]],
                        uint r [[threadgroup_position_in_grid]], uint t [[thread_position_in_threadgroup]],
@@ -479,6 +502,25 @@ struct RowsArgs {
   threadgroup float red[8];
   const device bfloat* x = X + size_t(r) * a.x_stride;
   float ss = 0.0f;
+  if (a.n <= 5120) {
+    float xv[20];
+    int cnt = 0;
+    for (int i = int(t); i < a.n; i += 256) {
+      const float v = float(x[i]);
+      xv[cnt++] = v;
+      ss += v * v;
+    }
+    ss = simd_sum(ss);
+    if (lane == 0) red[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.0f;
+    for (int k = 0; k < 8; k++) tot += red[k];
+    const float inv = precise::rsqrt(tot / float(a.n) + a.eps);
+    device bfloat* y = Y + size_t(r) * a.y_stride;
+    cnt = 0;
+    for (int i = int(t); i < a.n; i += 256) y[i] = bfloat(float(W[i]) * (xv[cnt++] * inv));
+    return;
+  }
   for (int i = int(t); i < a.n; i += 256) {
     const float v = float(x[i]);
     ss += v * v;

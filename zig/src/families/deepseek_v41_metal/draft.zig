@@ -12,6 +12,8 @@ const moe = @import("moe.zig");
 
 const MarkovArgs = extern struct { vocab: i32, rank: i32, step: i32 };
 const MarkovBatchArgs = extern struct { vocab: i32, rank: i32, step: i32, streams: i32, n_rows: i32, groups: i32 };
+const StageSeg = extern struct { ring: u64, at: i32, chunks: i32 };
+const StageBatchArgs = extern struct { ring: i32, window: i32, picks: i32, scale: f32, each: i32, split_chunks: i32 };
 /// The draft block's filler after its first token (dspark_noise_token_id).
 const noise_token: u32 = 128799;
 
@@ -67,7 +69,7 @@ pub fn draftMany(m: *Model, ds: *st.Scratch, reqs: []const DraftSeg, n: usize) !
     fwd.clearMixes();
     // many streams' rounds in a wide engine: the stages' projections and experts on the tensor units
     const units = fwd.wide and rows >= fwd.wide_draft_rows;
-    const x: Enc = .{ .ep = &e, .cbp = &cb, .m = m, .s = ds, .rows = rows, .base = reqs[0].at + 1, .units = units, .split = units and fwd.split_depth };
+    const x: Enc = .{ .ep = &e, .cbp = &cb, .m = m, .s = ds, .rows = rows, .base = reqs[0].at + 1, .units = units, .split = units and fwd.split_depth, .draft_head8 = true };
     x.pipe("ds_embed");
     x.buf(ds.ids, 0, 0);
     x.tensor(m.weights.embed, 1);
@@ -97,7 +99,7 @@ pub fn draftMany(m: *Model, ds: *st.Scratch, reqs: []const DraftSeg, n: usize) !
             x.buf(ds.markov_part, 0, 4);
             x.args(ma, 5);
             x.buf(ds.markov_sum, 0, 6);
-            x.groups(.{ groups, reqs.len, 1 }, .{ 256, 1, 1 });
+            x.groups(.{ groups, (reqs.len + 15) / 16, 1 }, .{ 256, 1, 1 });
             x.pipe("ds_markov_pick_batch");
             x.buf(ds.markov_part, 0, 0);
             x.buf(ds.draft_ids, 0, 1);
@@ -150,7 +152,46 @@ pub fn stageAttention(x: Enc, l: *const wts.Layer, reqs: []const DraftSeg, stage
     x.kvFinish(s.kv, a.kv_norm, freq, null);
     x.splitNow();
     x.linear(a.wq_b, s.qr, 0, s.q, 0, n);
-    for ([_]bool{ true, false }) |first| for (reqs, 0..) |r, i| {
+    if (x.units and reqs.len >= 2 and x.attendStageBatch(s.q, s.kv, picks, each, a.sink, s.o, freq, reqs, stage)) {
+        // batched NAX stage attention + fused inverse RoPE + FP8
+    } else if (reqs.len >= 2 and reqs.len <= fwd.max_segs and n <= st.split_cap) {
+        var segs_desc: [fwd.max_segs]StageSeg = undefined;
+        var res_ids: [fwd.max_segs]mtl.objc.Id = undefined;
+        var max_chunks: usize = 1;
+        for (reqs, 0..) |r, i| {
+            var v = x;
+            v.rows = each;
+            v.base = r.at + 1;
+            const chunks = v.attnChunks(each, 0, @intCast(r.at));
+            if (chunks > max_chunks) max_chunks = chunks;
+            const ring_buf = r.cache.stage_rings.?[stage];
+            segs_desc[i] = .{ .ring = ring_buf.gpuAddress(), .at = @intCast(r.at), .chunks = @intCast(chunks) };
+            res_ids[i] = ring_buf.id;
+        }
+        const sa = StageBatchArgs{ .ring = st.ring, .window = c.window, .picks = @intCast(each), .scale = 1.0 / @sqrt(@as(f32, c.head_dim)), .each = @intCast(each), .split_chunks = st.split_chunks };
+        x.ep.*.useResources(res_ids[0..reqs.len], mtl.ResourceUsage.read);
+        x.pipe("ds_attend_split_batch");
+        x.buf(s.q, 0, 0);
+        x.buf(s.kv, 0, 1);
+        x.buf(picks, 0, 2);
+        x.buf(s.attn_po, 0, 3);
+        x.buf(s.attn_ml, 0, 4);
+        x.args(sa, 5);
+        x.buf(s.pos, 0, 6);
+        x.buf(freq, 0, 7);
+        x.ep.*.setBytes(std.mem.sliceAsBytes(segs_desc[0..reqs.len]), 8);
+        x.groups(.{ c.heads / 16, max_chunks, n }, .{ 16 * 32, 1, 1 });
+        x.pipe("ds_attend_merge_batch");
+        x.buf(s.attn_po, 0, 0);
+        x.buf(s.attn_ml, 0, 1);
+        x.tensor(a.sink, 2);
+        x.buf(s.o, 0, 3);
+        x.args(sa, 4);
+        x.buf(s.pos, 0, 5);
+        x.buf(freq, 0, 6);
+        x.ep.*.setBytes(std.mem.sliceAsBytes(segs_desc[0..reqs.len]), 7);
+        x.groups(.{ c.heads, n, 1 }, .{ c.head_dim, 1, 1 });
+    } else for ([_]bool{ true, false }) |first| for (reqs, 0..) |r, i| {
         var v = x;
         v.rows = each;
         v.base = r.at + 1;

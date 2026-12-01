@@ -94,6 +94,8 @@ pub const Cache = struct {
     engram_ids: std.ArrayList(i32) = .empty,
     /// Raw token history by position (for TF_DS_RELAX anti-repetition guard).
     emitted: std.ArrayList(u32) = .empty,
+    /// True once DSML token 128825 enters this turn's output (forces exact MoE + exact argmax inside tool blocks).
+    in_dsml: bool = false,
     logits: mtl.Buffer,
     /// With the DSpark head: each stage's window keys of the target's positions (bf16 [ring, 512] by position).
     stage_rings: ?[c.stages]mtl.Buffer = null,

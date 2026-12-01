@@ -1266,31 +1266,162 @@ inline void am_load_tile16(const device uchar* wp, threadgroup uint4* dst) {
       sp += 1;
       bp += 1;
     }
-    auto sA = tA.template slice<64, 32>(step * 64, 0);
-    auto sB = tensor(tile[cur] + tn * PAD, extents<int, 64, 32>(), tstr);
-    op_set.run(sA, sB, part);
+    if (live > 0) {
+      auto sA = tA.template slice<64, 32>(step * 64, 0);
+      auto sB = tensor(tile[cur] + tn * PAD, extents<int, 64, 32>(), tstr);
+      op_set.run(sA, sB, part);
 
-    const threadgroup float* sbp = sb[cur] + tn;
-    const float4 sc0 = *(const threadgroup float4*)(sbp + c0);
-    const float4 sc1 = *(const threadgroup float4*)(sbp + c1);
-    const float4 bs0 = *(const threadgroup float4*)(sbp + 64 + c0);
-    const float4 bs1 = *(const threadgroup float4*)(sbp + 64 + c1);
+      const threadgroup float* sbp = sb[cur] + tn;
+      const float4 sc0 = *(const threadgroup float4*)(sbp + c0);
+      const float4 sc1 = *(const threadgroup float4*)(sbp + c1);
+      const float4 bs0 = *(const threadgroup float4*)(sbp + 64 + c0);
+      const float4 bs1 = *(const threadgroup float4*)(sbp + 64 + c1);
 
-    const float a0v = xab[o0 + step], s0v = xsb[o0 + step];
-    acc[0] += sc0 * (a0v * float4(int4(part[0], part[1], part[2], part[3]))) + bs0 * s0v;
-    acc[2] += sc1 * (a0v * float4(int4(part[8], part[9], part[10], part[11]))) + bs1 * s0v;
+      const float a0v = xab[o0 + step], s0v = xsb[o0 + step];
+      acc[0] += sc0 * (a0v * float4(int4(part[0], part[1], part[2], part[3]))) + bs0 * s0v;
+      acc[2] += sc1 * (a0v * float4(int4(part[8], part[9], part[10], part[11]))) + bs1 * s0v;
 
-    const float a1v = xab[o1 + step], s1v = xsb[o1 + step];
-    acc[1] += sc0 * (a1v * float4(int4(part[4], part[5], part[6], part[7]))) + bs0 * s1v;
-    acc[3] += sc1 * (a1v * float4(int4(part[12], part[13], part[14], part[15]))) + bs1 * s1v;
+      const float a1v = xab[o1 + step], s1v = xsb[o1 + step];
+      acc[1] += sc0 * (a1v * float4(int4(part[4], part[5], part[6], part[7]))) + bs0 * s1v;
+      acc[3] += sc1 * (a1v * float4(int4(part[12], part[13], part[14], part[15]))) + bs1 * s1v;
 
-    const float a2v = xab[o2 + step], s2v = xsb[o2 + step];
-    acc[4] += sc0 * (a2v * float4(int4(part[16], part[17], part[18], part[19]))) + bs0 * s2v;
-    acc[6] += sc1 * (a2v * float4(int4(part[24], part[25], part[26], part[27]))) + bs1 * s2v;
+      const float a2v = xab[o2 + step], s2v = xsb[o2 + step];
+      acc[4] += sc0 * (a2v * float4(int4(part[16], part[17], part[18], part[19]))) + bs0 * s2v;
+      acc[6] += sc1 * (a2v * float4(int4(part[24], part[25], part[26], part[27]))) + bs1 * s2v;
 
-    const float a3v = xab[o3 + step], s3v = xsb[o3 + step];
-    acc[5] += sc0 * (a3v * float4(int4(part[20], part[21], part[22], part[23]))) + bs0 * s3v;
-    acc[7] += sc1 * (a3v * float4(int4(part[28], part[29], part[30], part[31]))) + bs1 * s3v;
+      const float a3v = xab[o3 + step], s3v = xsb[o3 + step];
+      acc[5] += sc0 * (a3v * float4(int4(part[20], part[21], part[22], part[23]))) + bs0 * s3v;
+      acc[7] += sc1 * (a3v * float4(int4(part[28], part[29], part[30], part[31]))) + bs1 * s3v;
+    }
+
+    if (more) threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (live > 0 && live_cols > 0) {
+    device TF_OUT_T* y_base = Y + long(bz) * st.y_batch + long(row + tm) * st.y_row + col + tn;
+    const int rr[4] = {r0, r1, r2, r3};
+    const int cc[2] = {c0, c1};
+    TF_UNROLL
+    for (short g = 0; g < 8; g++) {
+      const int r = rr[(g >= 4 ? 2 : 0) + (g & 1)];
+      const int c = cc[(g >> 1) & 1];
+      if (r < live) {
+        if (c + 4 <= live_cols) {
+          *(device vec<TF_OUT_T, 4>*)(y_base + long(r) * st.y_row + c) = vec<TF_OUT_T, 4>(acc[g]);
+        } else {
+          TF_UNROLL
+          for (short j = 0; j < 4; j++) {
+            if (c + j < live_cols) y_base[long(r) * st.y_row + c + j] = TF_OUT_T(acc[g][j]);
+          }
+        }
+      }
+    }
+  }
+#elif defined(TF_I8) && !defined(TF_FOLD) && !defined(TF_SYM) && !defined(TF_CODED) && TF_GROUP == 64 && TF_QG == 64 && TF_BITS == 8 && !defined(TF_SIMD_FRAGS)
+  // 8-SG BM=128 BN=64 double-buffered matmul2d(32,32,64) for non-symmetric 8-bit g64 affine (LM head).
+  using namespace mpp::tensor_ops;
+  threadgroup int8_t tile[2][64 * PAD];
+  threadgroup float sb[2][128];
+  const int row = int(tg.y) * 128, col = int(tg.x) * 64, bz = int(tg.z);
+  const int rows = min(128, a.rows - row);
+  const int col_limit = min(64, a.n - col);
+  const int tm = int(sg / 2) * 32, tn = int(sg % 2) * 32;
+  const int live = clamp(rows - tm, 0, 32);
+  const int live_cols = clamp(col_limit - tn, 0, 32);
+  const int t = int(sg) * 32 + int(lane);
+  const int KW = st.depth > 0 ? st.depth : a.k;
+  const int k_off = st.depth > 0 ? bz * a.k : 0;
+  const int wr = t / 4, q4 = t & 3, wc = 16 * q4;
+  const long wrow = long(bz) * st.w_batch + col + min(wr, max(col_limit - 1, 0));
+
+  const device uint4* wq = (const device uint4*)((const device uchar*)W + wrow * KW + k_off + wc);
+  const device bfloat* sp = S + wrow * (KW / 64) + k_off / 64;
+  const device bfloat* bp = B + wrow * (KW / 64) + k_off / 64;
+  threadgroup uint4* mine0 = (threadgroup uint4*)(tile[0] + wr * PAD + wc);
+  threadgroup uint4* mine1 = (threadgroup uint4*)(tile[1] + wr * PAD + wc);
+
+  *mine0 = (*wq) ^ uint4(0x80808080u);
+  if (q4 == 0) {
+    const float s0 = float(sp[0]);
+    sb[0][wr] = s0;
+    sb[0][64 + wr] = float(bp[0]) + 128.0f * s0;
+  }
+  wq += 4;
+  sp += 1;
+  bp += 1;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  constexpr auto d_set = matmul2d_descriptor(32, 32, 64, false, true, true, matmul2d_descriptor::mode::multiply);
+  matmul2d<d_set, execution_simdgroup> op_set;
+  const array<int, 2> tstr{1, PAD};
+  const int sm0 = row + min(tm, max(rows - 1, 0));
+  device int8_t* x_base = (device int8_t*)(X + long(bz) * st.x_batch + long(sm0) * st.x_row);
+  const int groups = a.k / 64;
+  const int ldxs = st.sums_row * groups;
+  const device float* xsb = XS + long(bz) * st.sums_batch * groups + long(sm0) * ldxs;
+  const device float* xab = XA + long(bz) * st.sums_batch * groups + long(sm0) * ldxs;
+
+  tensor<device int8_t, dextents<int, 2>, tensor_inline> tA(x_base, dextents<int, 2>(st.x_row, max(live, 1)));
+  auto tA0 = tA.template slice<64, 32>(0, 0);
+  auto tB0 = tensor(tile[0] + tn * PAD, extents<int, 64, 32>(), tstr);
+  auto part = op_set.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(tA0)>,
+                                                                  metal::remove_addrspace_t<decltype(tB0)>, int32_t>();
+  float4 acc[8];
+  TF_UNROLL
+  for (short i = 0; i < 8; i++) acc[i] = float4(0.0f);
+
+  const int r0 = int(part.get_multidimensional_index(ushort(0))[1]);
+  const int r1 = int(part.get_multidimensional_index(ushort(4))[1]);
+  const int r2 = int(part.get_multidimensional_index(ushort(16))[1]);
+  const int r3 = int(part.get_multidimensional_index(ushort(20))[1]);
+  const int c0 = int(part.get_multidimensional_index(ushort(0))[0]);
+  const int c1 = int(part.get_multidimensional_index(ushort(8))[0]);
+  const int o0 = min(r0, max(live - 1, 0)) * ldxs;
+  const int o1 = min(r1, max(live - 1, 0)) * ldxs;
+  const int o2 = min(r2, max(live - 1, 0)) * ldxs;
+  const int o3 = min(r3, max(live - 1, 0)) * ldxs;
+
+  for (int step = 0; step < groups; step++) {
+    const int cur = step & 1, nxt = cur ^ 1;
+    const bool more = step + 1 < groups;
+    if (more) {
+      *(nxt ? mine1 : mine0) = (*wq) ^ uint4(0x80808080u);
+      if (q4 == 0) {
+        const float sn = float(sp[0]);
+        sb[nxt][wr] = sn;
+        sb[nxt][64 + wr] = float(bp[0]) + 128.0f * sn;
+      }
+      wq += 4;
+      sp += 1;
+      bp += 1;
+    }
+    if (live > 0) {
+      auto sA = tA.template slice<64, 32>(step * 64, 0);
+      auto sB = tensor(tile[cur] + tn * PAD, extents<int, 64, 32>(), tstr);
+      op_set.run(sA, sB, part);
+
+      const threadgroup float* sbp = sb[cur] + tn;
+      const float4 sc0 = *(const threadgroup float4*)(sbp + c0);
+      const float4 sc1 = *(const threadgroup float4*)(sbp + c1);
+      const float4 bs0 = *(const threadgroup float4*)(sbp + 64 + c0);
+      const float4 bs1 = *(const threadgroup float4*)(sbp + 64 + c1);
+
+      const float a0v = xab[o0 + step], s0v = xsb[o0 + step];
+      acc[0] += sc0 * (a0v * float4(int4(part[0], part[1], part[2], part[3]))) + bs0 * s0v;
+      acc[2] += sc1 * (a0v * float4(int4(part[8], part[9], part[10], part[11]))) + bs1 * s0v;
+
+      const float a1v = xab[o1 + step], s1v = xsb[o1 + step];
+      acc[1] += sc0 * (a1v * float4(int4(part[4], part[5], part[6], part[7]))) + bs0 * s1v;
+      acc[3] += sc1 * (a1v * float4(int4(part[12], part[13], part[14], part[15]))) + bs1 * s1v;
+
+      const float a2v = xab[o2 + step], s2v = xsb[o2 + step];
+      acc[4] += sc0 * (a2v * float4(int4(part[16], part[17], part[18], part[19]))) + bs0 * s2v;
+      acc[6] += sc1 * (a2v * float4(int4(part[24], part[25], part[26], part[27]))) + bs1 * s2v;
+
+      const float a3v = xab[o3 + step], s3v = xsb[o3 + step];
+      acc[5] += sc0 * (a3v * float4(int4(part[20], part[21], part[22], part[23]))) + bs0 * s3v;
+      acc[7] += sc1 * (a3v * float4(int4(part[28], part[29], part[30], part[31]))) + bs1 * s3v;
+    }
 
     if (more) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
@@ -1418,31 +1549,33 @@ inline void am_load_tile16(const device uchar* wp, threadgroup uint4* dst) {
       sp += 1;
       bp += 1;
     }
-    auto sA = tA.template slice<64, 32>(step * 64, 0);
-    auto sB = tensor(tile[cur] + tn * PAD, extents<int, 64, 32>(), tstr);
-    op_set.run(sA, sB, part);
+    if (live > 0) {
+      auto sA = tA.template slice<64, 32>(step * 64, 0);
+      auto sB = tensor(tile[cur] + tn * PAD, extents<int, 64, 32>(), tstr);
+      op_set.run(sA, sB, part);
 
-    const threadgroup float* sbp = sb[cur] + tn;
-    const float4 sc0 = *(const threadgroup float4*)(sbp + c0);
-    const float4 sc1 = *(const threadgroup float4*)(sbp + c1);
-    const float4 bs0 = *(const threadgroup float4*)(sbp + 64 + c0);
-    const float4 bs1 = *(const threadgroup float4*)(sbp + 64 + c1);
+      const threadgroup float* sbp = sb[cur] + tn;
+      const float4 sc0 = *(const threadgroup float4*)(sbp + c0);
+      const float4 sc1 = *(const threadgroup float4*)(sbp + c1);
+      const float4 bs0 = *(const threadgroup float4*)(sbp + 64 + c0);
+      const float4 bs1 = *(const threadgroup float4*)(sbp + 64 + c1);
 
-    const float a0v = xab[o0 + step], s0v = xsb[o0 + step];
-    acc[0] += sc0 * (a0v * float4(int4(part[0], part[1], part[2], part[3]))) + bs0 * s0v;
-    acc[2] += sc1 * (a0v * float4(int4(part[8], part[9], part[10], part[11]))) + bs1 * s0v;
+      const float a0v = xab[o0 + step], s0v = xsb[o0 + step];
+      acc[0] += sc0 * (a0v * float4(int4(part[0], part[1], part[2], part[3]))) + bs0 * s0v;
+      acc[2] += sc1 * (a0v * float4(int4(part[8], part[9], part[10], part[11]))) + bs1 * s0v;
 
-    const float a1v = xab[o1 + step], s1v = xsb[o1 + step];
-    acc[1] += sc0 * (a1v * float4(int4(part[4], part[5], part[6], part[7]))) + bs0 * s1v;
-    acc[3] += sc1 * (a1v * float4(int4(part[12], part[13], part[14], part[15]))) + bs1 * s1v;
+      const float a1v = xab[o1 + step], s1v = xsb[o1 + step];
+      acc[1] += sc0 * (a1v * float4(int4(part[4], part[5], part[6], part[7]))) + bs0 * s1v;
+      acc[3] += sc1 * (a1v * float4(int4(part[12], part[13], part[14], part[15]))) + bs1 * s1v;
 
-    const float a2v = xab[o2 + step], s2v = xsb[o2 + step];
-    acc[4] += sc0 * (a2v * float4(int4(part[16], part[17], part[18], part[19]))) + bs0 * s2v;
-    acc[6] += sc1 * (a2v * float4(int4(part[24], part[25], part[26], part[27]))) + bs1 * s2v;
+      const float a2v = xab[o2 + step], s2v = xsb[o2 + step];
+      acc[4] += sc0 * (a2v * float4(int4(part[16], part[17], part[18], part[19]))) + bs0 * s2v;
+      acc[6] += sc1 * (a2v * float4(int4(part[24], part[25], part[26], part[27]))) + bs1 * s2v;
 
-    const float a3v = xab[o3 + step], s3v = xsb[o3 + step];
-    acc[5] += sc0 * (a3v * float4(int4(part[20], part[21], part[22], part[23]))) + bs0 * s3v;
-    acc[7] += sc1 * (a3v * float4(int4(part[28], part[29], part[30], part[31]))) + bs1 * s3v;
+      const float a3v = xab[o3 + step], s3v = xsb[o3 + step];
+      acc[5] += sc0 * (a3v * float4(int4(part[20], part[21], part[22], part[23]))) + bs0 * s3v;
+      acc[7] += sc1 * (a3v * float4(int4(part[28], part[29], part[30], part[31]))) + bs1 * s3v;
+    }
 
     if (more) threadgroup_barrier(mem_flags::mem_threadgroup);
   }

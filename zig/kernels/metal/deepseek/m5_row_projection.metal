@@ -558,9 +558,37 @@ inline void tf_rp_rows_at_coded(const device uint8_t* w, const device uint8_t* c
   w += lane * (16 * TF_RP_SB(BITS) / 8);
   cd += lane / per_lane;
   const int xl = int(lane) * 16;
-  float col[MB];
   for (int j = 0; j < RPS; j++)
     for (int b = 0; b < MB; b++) acc[b][j] = 0.0f;
+  if (BITS == 14 && MB > 1) {
+    // Low-register streaming FP4 path for grouped multi-slot experts (avoids 64-reg xt[MB][16] spill; bit-exact).
+    for (int k0 = 0; k0 <= FULL; k0 += 512) {
+      if (k0 == FULL && !(FULL < K && int(lane) < (K - FULL) / 16)) break;
+      for (int j = 0; j < RPS; j++) {
+        const uint2 ws = *(const device uint2*)(w + j * KB);
+        const float scale = as_type<float>(uint(cd[j * KG]) << 23);
+        const uint v0 = ws.x, v1 = ws.y;
+        const float4 q0 = float4(TF_FP4[v0 & 15u], TF_FP4[(v0 >> 4) & 15u], TF_FP4[(v0 >> 8) & 15u], TF_FP4[(v0 >> 12) & 15u]);
+        const float4 q1 = float4(TF_FP4[(v0 >> 16) & 15u], TF_FP4[(v0 >> 20) & 15u], TF_FP4[(v0 >> 24) & 15u], TF_FP4[(v0 >> 28) & 15u]);
+        const float4 q2 = float4(TF_FP4[v1 & 15u], TF_FP4[(v1 >> 4) & 15u], TF_FP4[(v1 >> 8) & 15u], TF_FP4[(v1 >> 12) & 15u]);
+        const float4 q3 = float4(TF_FP4[(v1 >> 16) & 15u], TF_FP4[(v1 >> 20) & 15u], TF_FP4[(v1 >> 24) & 15u], TF_FP4[(v1 >> 28) & 15u]);
+        for (int b = 0; b < MB; b++) {
+          const device bfloat4* xv = (const device bfloat4*)(x.x[b] + xl + k0);
+          const float4 x0 = float4(xv[0]), x1 = float4(xv[1]), x2 = float4(xv[2]), x3 = float4(xv[3]);
+          float accum = (x0.x * q0.x + x0.y * q0.y + x0.z * q0.z + x0.w * q0.w);
+          accum += (x1.x * q1.x + x1.y * q1.y + x1.z * q1.z + x1.w * q1.w);
+          accum += (x2.x * q2.x + x2.y * q2.y + x2.z * q2.z + x2.w * q2.w);
+          accum += (x3.x * q3.x + x3.y * q3.y + x3.z * q3.z + x3.w * q3.w);
+          acc[b][j] += scale * accum;
+        }
+      }
+      w += 512 * TF_RP_SB(BITS) / 8; cd += 512 / GS;
+    }
+    for (int j = 0; j < RPS; j++)
+      for (int b = 0; b < MB; b++) acc[b][j] = simd_sum(acc[b][j]);
+    return;
+  }
+  float col[MB];
   for (int k0 = 0; k0 <= FULL; k0 += 512) {
     if (k0 == FULL && !(FULL < K && int(lane) < (K - FULL) / 16)) break;
     float xt[MB][16];

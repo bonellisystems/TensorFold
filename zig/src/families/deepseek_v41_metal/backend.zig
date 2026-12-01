@@ -45,10 +45,14 @@ var long_copies = true;
 var long_after: usize = c.draft_block - 1;
 /// TF_DS_PLOG=path: every tried draft's level, head probability and outcome, a line each (a measurement).
 var plog: ?*std.c.FILE = null;
-/// Lossy opt-in (TF_DS_RELAX=tgap[,norep]): accept drafted token if target max_logit - draft_logit <= tgap
+/// Lossy opt-in (TF_DS_RELAX=tgap[,norep[,solo_only]]): accept drafted token if target max_logit - draft_logit <= tgap
 /// and it does not repeat a 3-gram in the last `norep` tokens or a 2-gram in the last 32 tokens.
 var relax_tgap: f32 = 0.0;
 var relax_norep: usize = 2048;
+var relax_solo_only: bool = false;
+/// DeepSeek-V4.1 DSML marker token (`｜DSML｜`) & special token boundary for DSML_EXACT guard.
+const dsml_token_id: u32 = 128825;
+const special_hi_min: u32 = 128799;
 const shared_runs = [_][2]usize{ .{ 4, 8 }, .{ 4, 12 }, .{ 4, 16 }, .{ 4, 24 }, .{ 8, 32 }, .{ 8, 48 }, .{ 16, 64 }, .{ 16, 96 }, .{ 32, 128 }, .{ 32, 192 }, .{ 64, 256 }, .{ 64, 384 } };
 
 pub const Metal = struct {
@@ -179,21 +183,25 @@ pub const Metal = struct {
             fwd.prune_on = fwd.prune_mink < c.topk or fwd.prune_sing_mink < c.topk;
             if (fwd.prune_on) std.log.info("deepseek_v41: TF_DS_MOE_PRUNE on (lossy): tau={d:.3} mink={d} sing_tau={d:.3} sing_mink={d} row0={d}", .{ fwd.prune_tau, fwd.prune_mink, fwd.prune_sing_tau, fwd.prune_sing_mink, fwd.prune_row0 });
         }
-        if (std.c.getenv("TF_DS_MOE_PRUNE_WIDE")) |v| { // tau,mink,sing_tau,sing_mink (lossy, wide shared-round pruning)
+        if (std.c.getenv("TF_DS_MOE_PRUNE_WIDE")) |v| { // tau,mink,sing_tau,sing_mink[,core_only] (lossy, wide shared-round pruning)
             var it = std.mem.splitScalar(u8, std.mem.span(v), ',');
             fwd.prune_wide_tau = std.fmt.parseFloat(f32, it.next() orelse "0.14") catch 0.14;
             fwd.prune_wide_mink = std.fmt.parseInt(u32, it.next() orelse "4", 10) catch 4;
             fwd.prune_wide_sing_tau = std.fmt.parseFloat(f32, it.next() orelse "0.14") catch 0.14;
             fwd.prune_wide_sing_mink = std.fmt.parseInt(u32, it.next() orelse "4", 10) catch 4;
-            fwd.prune_wide_on = fwd.prune_wide_mink < c.topk or fwd.prune_wide_sing_mink < c.topk;
-            if (fwd.prune_wide_on) std.log.info("deepseek_v41: TF_DS_MOE_PRUNE_WIDE on (lossy): tau={d:.3} mink={d} sing_tau={d:.3} sing_mink={d}", .{ fwd.prune_wide_tau, fwd.prune_wide_mink, fwd.prune_wide_sing_tau, fwd.prune_wide_sing_mink });
+            fwd.prune_wide_core_only = std.fmt.parseInt(u32, it.next() orelse "0", 10) catch 0;
+            fwd.prune_wide_on = fwd.prune_wide_mink < c.topk or fwd.prune_wide_sing_mink < c.topk or fwd.prune_wide_core_only != 0;
+            if (fwd.prune_wide_on) std.log.info("deepseek_v41: TF_DS_MOE_PRUNE_WIDE on (lossy): tau={d:.3} mink={d} sing_tau={d:.3} sing_mink={d} core_only={d}", .{ fwd.prune_wide_tau, fwd.prune_wide_mink, fwd.prune_wide_sing_tau, fwd.prune_wide_sing_mink, fwd.prune_wide_core_only });
         }
-        if (std.c.getenv("TF_DS_RELAX")) |v| { // tgap[,norep] (lossy, Spark relaxed spec verify + anti-repetition)
+        if (std.c.getenv("TF_DS_HEAD8")) |v| fwd.head_int8 = !std.mem.eql(u8, std.mem.span(v), "0");
+        if (std.c.getenv("TF_DS_RELAX")) |v| { // tgap[,norep[,solo_only]] (lossy, Spark relaxed spec verify + anti-repetition)
             var it = std.mem.splitScalar(u8, std.mem.span(v), ',');
             relax_tgap = std.fmt.parseFloat(f32, it.next() orelse "0.0") catch 0.0;
             relax_norep = std.fmt.parseInt(usize, it.next() orelse "2048", 10) catch 2048;
-            if (relax_tgap > 0.0) std.log.info("deepseek_v41: TF_DS_RELAX on (lossy): tgap={d:.3}, norep={d}", .{ relax_tgap, relax_norep });
+            relax_solo_only = (std.fmt.parseInt(u32, it.next() orelse "0", 10) catch 0) != 0;
+            if (relax_tgap > 0.0) std.log.info("deepseek_v41: TF_DS_RELAX on (lossy): tgap={d:.3}, norep={d}, solo_only={}", .{ relax_tgap, relax_norep, relax_solo_only });
         }
+        if (std.c.getenv("TF_DS_DSML_EXACT")) |v| fwd.dsml_exact = !std.mem.eql(u8, std.mem.span(v), "0");
         if (std.c.getenv("TF_DS_WIDE_DRAFT_ROWS")) |v| fwd.wide_draft_rows = std.fmt.parseInt(usize, std.mem.span(v), 10) catch fwd.wide_draft_rows;
         if (std.c.getenv("TF_DS_LONG_AFTER")) |v| long_after = std.fmt.parseInt(usize, std.mem.span(v), 10) catch long_after;
         if (std.c.getenv("TF_DS_NO_LEAN") != null) rowp.lean_pairs = false;
@@ -772,7 +780,7 @@ pub const Metal = struct {
         const slots: usize = 96;
         const rows = slots / c.topk;
         const opts = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
-        const offs = try m.device.buffer(c.experts * 4, opts);
+        const offs = try m.device.buffer((c.experts + 1) * 4, opts);
         defer offs.deinit();
         const order = try m.device.buffer(slots * 4, opts);
         defer order.deinit();
@@ -786,6 +794,7 @@ pub const Metal = struct {
                     before += pk[1];
                 };
             }
+            offs.slice(i32, c.experts + 1)[c.experts] = @intCast(before);
             std.debug.assert(before == slots);
         }
         for (order.slice(i32, slots), 0..) |*v, i| v.* = @intCast(i);
@@ -1153,7 +1162,8 @@ pub const Metal = struct {
         const tile_counts = try m.device.buffer(64, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
         defer tile_counts.deinit();
         // the tiles' sorted rows: repetition r's `n` experts (its own when cold) with `per` rows each, in expert order
-        const offs_all = try m.device.buffer(reps * c.experts * 4, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
+        const offs_stride = c.experts + 1;
+        const offs_all = try m.device.buffer(reps * offs_stride * 4, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
         defer offs_all.deinit();
         const order = try m.device.buffer(32768 * 4, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
         defer order.deinit();
@@ -1171,10 +1181,12 @@ pub const Metal = struct {
             for (0..reps) |r| {
                 const first = if (case.cold) (r * n) % c.experts else 0;
                 var before: usize = 0;
-                for (offs_all.slice(i32, reps * c.experts)[r * c.experts ..][0..c.experts], 0..) |*v, ex| {
+                const row_offs = offs_all.slice(i32, reps * offs_stride)[r * offs_stride ..][0..offs_stride];
+                for (row_offs[0..c.experts], 0..) |*v, ex| {
                     v.* = @intCast(before);
                     if ((ex + c.experts - first) % c.experts < n) before += case.per;
                 }
+                row_offs[c.experts] = @intCast(before);
             }
             var best: f64 = std.math.floatMax(f64);
             rowp.coded = !(case.mode == 1 and (case.op == .w1 or case.op == .w2 or case.op == .w13));
@@ -1266,7 +1278,7 @@ pub const Metal = struct {
                             const p = fold orelse if (fp4) m.kernels.nax_fp4.? else if (by_code) m.kernels.nax_coded[one.bits].? else m.kernels.nax_i8[one.bits] orelse m.kernels.nax[one.bits].?;
                             const int8 = fp4 or m.kernels.nax_i8[one.bits] != null;
                             const slots: u32 = @intCast(n * case.per);
-                            const offs = fwd.Ref{ .buf = offs_all, .off = r * c.experts * 4 };
+                            const offs = fwd.Ref{ .buf = offs_all, .off = r * offs_stride * 4 };
                             const xin = fwd.Ref{ .buf = if (int8) s.xq else if (case.op == .tile_glu) s.normed else s.act };
                             const glu = case.op == .tile_glu;
                             const bm = am.tileRows(slots, c.experts, glu);
@@ -1341,7 +1353,7 @@ pub const Metal = struct {
                         },
                         .sh_w1 => x.linear(dl.moe.shared.w1, s.normed, 0, s.sh_gate, 0, n),
                         // a prompt chunk's attention for n rows over their window and 512 picks
-                        .u_attend => xu.attendTensor(s.q, cache.windows[li], cache.sources[0].latents, s.picks, st.picks, l.attn.sink, s.o),
+                        .u_attend => xu.attendTensor(s.q, cache.windows[li], cache.sources[0].latents, s.picks, st.picks, l.attn.sink, s.o, m.freq(li)),
                         .router_cols => ffn.router(xr, mo.router, n / 6, c.experts),
                         .router_row => xr.gemvRows(mo.router, s.normed, c.hidden, s.router, n / 6, c.experts, c.hidden),
                         .glu => ffn.glu(x, n, true),
@@ -1649,14 +1661,18 @@ pub const Metal = struct {
         const self = cast(ptr);
         const cache = try self.cacheOf(stream);
         if (position != cache.len) return error.InvalidDeepseekPosition;
-        return try pick(self.gpa, cache.logits.slice(u16, c.vocab), stream.sampling, position, &.{});
+        const tok = try pick(self.gpa, cache.logits.slice(u16, c.vocab), stream.sampling, position, &.{});
+        if (tok == dsml_token_id) cache.in_dsml = true;
+        return tok;
     }
 
     fn firstMaskedFn(ptr: *anyopaque, stream: *lanes.Stream, position: u64, mask: []const u32) !u64 {
         const self = cast(ptr);
         const cache = try self.cacheOf(stream);
         if (position != cache.len) return error.InvalidDeepseekPosition;
-        return try pick(self.gpa, cache.logits.slice(u16, c.vocab), stream.sampling, position, mask);
+        const tok = try pick(self.gpa, cache.logits.slice(u16, c.vocab), stream.sampling, position, mask);
+        if (tok == dsml_token_id) cache.in_dsml = true;
+        return tok;
     }
 
     fn queueFn(ptr: *anyopaque, stream: *lanes.Stream, feed: be.Feed, position: u64) !u64 {
@@ -1750,13 +1766,18 @@ pub const Metal = struct {
             const hist = g.cache.emitted.items;
             const win_start = g.cache.len - rows;
             var prefix_ok = true;
+            var stream_dsml = g.cache.in_dsml;
+            const allow_relax = relax_tgap > 0.0 and (!relax_solo_only or windows.len == 1);
             for (o.sampled, w.positions, 0..) |*t, p, r| {
+                if (g.tokens[r] == dsml_token_id) stream_dsml = true;
                 const mask = if (w.masks.len > 0) w.masks[r * mask_words ..][0..mask_words] else &.{};
                 // greedy and unmasked: the forward's own pick (the same token: the greatest logit, the lowest index on ties)
                 var chosen: u32 = if (fwd.gpu_pick and greedy and mask.len == 0 and found[r] < c.vocab) found[r] else try pick(self.gpa, logits[r * c.vocab ..][0..c.vocab], w.stream.sampling, p, mask);
-                if (relax_tgap > 0.0 and prefix_ok and greedy and mask.len == 0 and r + 1 < rows) {
+                if (chosen == dsml_token_id) stream_dsml = true;
+                if (allow_relax and !(fwd.dsml_exact and stream_dsml) and prefix_ok and greedy and mask.len == 0 and r + 1 < rows) {
                     const draft_tok = g.tokens[r + 1];
-                    if (chosen != draft_tok and draft_tok < c.vocab and chosen < c.vocab) {
+                    const is_special = draft_tok <= 1 or draft_tok >= special_hi_min or chosen <= 1 or chosen >= special_hi_min;
+                    if (!is_special and chosen != draft_tok and draft_tok < c.vocab and chosen < c.vocab) {
                         const row_l = logits[r * c.vocab ..][0..c.vocab];
                         const max_l: f32 = @bitCast(@as(u32, row_l[chosen]) << 16);
                         const dft_l: f32 = @bitCast(@as(u32, row_l[draft_tok]) << 16);
@@ -1769,8 +1790,10 @@ pub const Metal = struct {
                     }
                     if (chosen != draft_tok) prefix_ok = false;
                 }
+                if (chosen == dsml_token_id) stream_dsml = true;
                 t.* = chosen;
             }
+            if (stream_dsml) g.cache.in_dsml = true;
             @memcpy(o.drafts, g.tokens[1..rows]);
             g.cache.held_n = 0;
         }

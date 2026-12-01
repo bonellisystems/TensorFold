@@ -9,16 +9,16 @@ struct RouteArgs {
 };
 
 // Routing a threadgroup a row: top-k of sqrt(softplus) + bias (lower id on ties, bias_vl on images), expert order.
+// Double-buffered cross-SG reduction: 1 barrier/iter (3x fewer barriers) + 4-step SIMD reduce instead of serial t==0 scan.
 [[kernel]] void ds_route(const device float* LOGITS [[buffer(0)]], const device float* BIAS [[buffer(1)]],
                          device uint* PICK [[buffer(2)]], device float* WEIGHT [[buffer(3)]],
                          constant RouteArgs& a [[buffer(4)]], const device int* IMG [[buffer(5)]],
                          const device float* BIAS_VL [[buffer(6)]], uint r [[threadgroup_position_in_grid]],
                          uint t [[thread_position_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
                          uint sg [[simdgroup_index_in_threadgroup]], uint nsg [[simdgroups_per_threadgroup]]) {
-  threadgroup float best_v[16];
-  threadgroup int best_i[16];
-  threadgroup int sel[16];
-  threadgroup float w[16];
+  threadgroup float best_v[2][16];
+  threadgroup int best_i[2][16];
+  threadgroup float best_s[2][16];
   const device float* z = LOGITS + size_t(r) * a.experts;
   float score = 0.0f, key = -INFINITY;
   if (int(t) < a.experts) {
@@ -26,49 +26,52 @@ struct RouteArgs {
     score = precise::sqrt(x > 20.0f ? x : precise::log(1.0f + precise::exp(x)));
     key = score + (IMG[r] ? BIAS_VL[t] : BIAS[t]);  // an image span's rows steer by their own bias
   }
+  int s2[16];
+  float w2[16];
+  float sum = 0.0f;
   for (int k = 0; k < a.topk; k++) {
-    // the simdgroup's best (value, then lower id), then the threadgroup's
+    const int cur = k & 1;
     float v = key;
     int id = int(t) < a.experts ? int(t) : 0x7fffffff;
+    float sc = score;
     for (ushort o = 16; o > 0; o >>= 1) {
       const float ov = simd_shuffle_down(v, o);
       const int oi = simd_shuffle_down(id, o);
+      const float os = simd_shuffle_down(sc, o);
       if (ov > v || (ov == v && oi < id)) {
         v = ov;
         id = oi;
+        sc = os;
       }
     }
     if (lane == 0) {
-      best_v[sg] = v;
-      best_i[sg] = id;
+      best_v[cur][sg] = v;
+      best_i[cur][sg] = id;
+      best_s[cur][sg] = sc;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint g = lane & 15u;
+    float bv = g < nsg ? best_v[cur][g] : -INFINITY;
+    int bi = g < nsg ? best_i[cur][g] : 0x7fffffff;
+    float bs = g < nsg ? best_s[cur][g] : 0.0f;
+    for (ushort o = 8; o > 0; o >>= 1) {
+      const float ov = simd_shuffle_xor(bv, o);
+      const int oi = simd_shuffle_xor(bi, o);
+      const float os = simd_shuffle_xor(bs, o);
+      if (ov > bv || (ov == bv && oi < bi)) {
+        bv = ov;
+        bi = oi;
+        bs = os;
+      }
+    }
+    if (int(t) == bi) key = -INFINITY;
     if (t == 0) {
-      float bv = best_v[0];
-      int bi = best_i[0];
-      for (uint g = 1; g < nsg; g++)
-        if (best_v[g] > bv || (best_v[g] == bv && best_i[g] < bi)) {
-          bv = best_v[g];
-          bi = best_i[g];
-        }
-      sel[k] = bi;
+      s2[k] = bi;
+      w2[k] = bs;
+      sum += bs;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (int(t) == sel[k]) {
-      w[k] = score;
-      key = -INFINITY;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   if (t == 0) {
-    int s2[16];
-    float w2[16];
-    float sum = 0.0f;
-    for (int k = 0; k < a.topk; k++) {
-      s2[k] = sel[k];
-      w2[k] = w[k];
-      sum += w[k];
-    }
     for (int k = 0; k < a.topk; k++) w2[k] = w2[k] / (sum + 1e-20f) * a.scale;
     for (int i = 1; i < a.topk; i++)
       for (int j = i; j > 0 && s2[j - 1] > s2[j]; j--) {
@@ -90,22 +93,24 @@ struct RerouteArgs {
   int experts;
   int topk;
   float scale;
-  int keep;   // a row's own first picks, kept
-  int among;  // its ranks the round's core may fill the others from (at most 24)
+  int keep;      // a row's own first picks, kept
+  int among;     // its ranks the round's core may fill the others from (at most 24)
   int rows;
+  int core_only; // 1: drop non-core picks at n >= core_mink (Sparks DSGB10_MOE_PRUNE_WIDE core_only)
+  int core_mink; // minimum picks kept per row when core_only=1
 };
 
 // ds_route's ranking a threadgroup a row, carried to `among` ranks: each rank's expert and score, for ds_route_shared.
+// Double-buffered cross-SG reduction: 1 barrier/iter (24 vs 72) + 4-step SIMD reduce, direct RANK/SCORE write by t==0.
 [[kernel]] void ds_route_rank(const device float* LOGITS [[buffer(0)]], const device float* BIAS [[buffer(1)]],
                               device uint* RANK [[buffer(2)]], device float* SCORE [[buffer(3)]],
                               constant RerouteArgs& a [[buffer(4)]], const device int* IMG [[buffer(5)]],
                               const device float* BIAS_VL [[buffer(6)]], uint r [[threadgroup_position_in_grid]],
                               uint t [[thread_position_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
                               uint sg [[simdgroup_index_in_threadgroup]], uint nsg [[simdgroups_per_threadgroup]]) {
-  threadgroup float best_v[16];
-  threadgroup int best_i[16];
-  threadgroup int sel[24];
-  threadgroup float w[24];
+  threadgroup float best_v[2][16];
+  threadgroup int best_i[2][16];
+  threadgroup float best_s[2][16];
   const device float* z = LOGITS + size_t(r) * a.experts;
   float score = 0.0f, key = -INFINITY;
   if (int(t) < a.experts) {
@@ -114,100 +119,115 @@ struct RerouteArgs {
     key = score + (IMG[r] ? BIAS_VL[t] : BIAS[t]);
   }
   for (int k = 0; k < a.among; k++) {
+    const int cur = k & 1;
     float v = key;
     int id = int(t) < a.experts ? int(t) : 0x7fffffff;
+    float sc = score;
     for (ushort o = 16; o > 0; o >>= 1) {
       const float ov = simd_shuffle_down(v, o);
       const int oi = simd_shuffle_down(id, o);
+      const float os = simd_shuffle_down(sc, o);
       if (ov > v || (ov == v && oi < id)) {
         v = ov;
         id = oi;
+        sc = os;
       }
     }
     if (lane == 0) {
-      best_v[sg] = v;
-      best_i[sg] = id;
+      best_v[cur][sg] = v;
+      best_i[cur][sg] = id;
+      best_s[cur][sg] = sc;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint g = lane & 15u;
+    float bv = g < nsg ? best_v[cur][g] : -INFINITY;
+    int bi = g < nsg ? best_i[cur][g] : 0x7fffffff;
+    float bs = g < nsg ? best_s[cur][g] : 0.0f;
+    for (ushort o = 8; o > 0; o >>= 1) {
+      const float ov = simd_shuffle_xor(bv, o);
+      const int oi = simd_shuffle_xor(bi, o);
+      const float os = simd_shuffle_xor(bs, o);
+      if (ov > bv || (ov == bv && oi < bi)) {
+        bv = ov;
+        bi = oi;
+        bs = os;
+      }
+    }
+    if (int(t) == bi) key = -INFINITY;
     if (t == 0) {
-      float bv = best_v[0];
-      int bi = best_i[0];
-      for (uint g = 1; g < nsg; g++)
-        if (best_v[g] > bv || (best_v[g] == bv && best_i[g] < bi)) {
-          bv = best_v[g];
-          bi = best_i[g];
-        }
-      sel[k] = bi;
+      RANK[r * 24 + k] = uint(bi);
+      SCORE[r * 24 + k] = bs;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (int(t) == sel[k]) {
-      w[k] = score;
-      key = -INFINITY;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-  if (t == 0)
-    for (int k = 0; k < a.among; k++) {
-      RANK[r * 24 + k] = uint(sel[k]);
-      SCORE[r * 24 + k] = w[k];
-    }
 }
 
 // Lossy (TF_DS_REROUTE, a shared round's rows only): a row keeps its first `keep` experts; its other picks prefer the
 // experts some row of the round keeps (the round's core), in the row's own rank order among its first `among`; picks
-// the core does not fill are the row's next by rank. Weights as ds_route's over the chosen scores, expert order.
-// A thread a row.
+// the core does not fill are the row's next by rank (or dropped past `core_mink` when `core_only != 0`).
+// One threadgroup of 256 threads builds the core bitmap once in threadgroup memory (O(rows), bit-exact to per-thread scan).
 [[kernel]] void ds_route_shared(const device uint* RANK [[buffer(0)]], const device float* SCORE [[buffer(1)]],
                                 device uint* PICK [[buffer(2)]], device float* WEIGHT [[buffer(3)]],
-                                constant RerouteArgs& a [[buffer(4)]], uint r [[thread_position_in_grid]]) {
-  if (int(r) >= a.rows) return;
-  uint core[32];
-  for (int i = 0; i < 32; i++) core[i] = 0u;
-  for (int q = 0; q < a.rows; q++)
-    for (int k = 0; k < a.keep; k++) {
-      const uint e = RANK[q * 24 + k];
-      core[(e >> 5) & 31u] |= 1u << (e & 31u);
-    }
-  int s2[16];
-  float w2[16];
-  int n = 0;
-  uint used = 0u;
-  for (int k = 0; k < a.keep; k++) {
-    s2[n] = int(RANK[r * 24 + k]);
-    w2[n] = SCORE[r * 24 + k];
-    n++;
-    used |= 1u << uint(k);
+                                constant RerouteArgs& a [[buffer(4)]], uint t [[thread_position_in_threadgroup]]) {
+  threadgroup atomic_uint core_a[32];
+  if (t < 32u) atomic_store_explicit(&core_a[t], 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int total_keep = a.rows * a.keep;
+  for (int i = int(t); i < total_keep; i += 256) {
+    const int q = i / a.keep;
+    const int k = i % a.keep;
+    const uint e = RANK[q * 24 + k];
+    atomic_fetch_or_explicit(&core_a[(e >> 5) & 31u], 1u << (e & 31u), memory_order_relaxed);
   }
-  for (int k = a.keep; k < a.among && n < a.topk; k++) {
-    const uint e = RANK[r * 24 + k];
-    if ((core[(e >> 5) & 31u] >> (e & 31u)) & 1u) {
-      s2[n] = int(e);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint core[32];
+  for (int i = 0; i < 32; i++) core[i] = atomic_load_explicit(&core_a[i], memory_order_relaxed);
+  const int fill_to = a.core_only ? min(a.topk, max(a.keep, a.core_mink)) : a.topk;
+  for (int r = int(t); r < a.rows; r += 256) {
+    int s2[16];
+    float w2[16];
+    int n = 0;
+    uint used = 0u;
+    for (int k = 0; k < a.keep; k++) {
+      s2[n] = int(RANK[r * 24 + k]);
       w2[n] = SCORE[r * 24 + k];
       n++;
       used |= 1u << uint(k);
     }
-  }
-  for (int k = a.keep; k < a.among && n < a.topk; k++)
-    if (!((used >> uint(k)) & 1u)) {
-      s2[n] = int(RANK[r * 24 + k]);
-      w2[n] = SCORE[r * 24 + k];
-      n++;
+    for (int k = a.keep; k < a.among && n < a.topk; k++) {
+      const uint e = RANK[r * 24 + k];
+      if ((core[(e >> 5) & 31u] >> (e & 31u)) & 1u) {
+        s2[n] = int(e);
+        w2[n] = SCORE[r * 24 + k];
+        n++;
+        used |= 1u << uint(k);
+      }
     }
-  float sum = 0.0f;
-  for (int k = 0; k < a.topk; k++) sum += w2[k];
-  for (int k = 0; k < a.topk; k++) w2[k] = w2[k] / (sum + 1e-20f) * a.scale;
-  for (int i = 1; i < a.topk; i++)
-    for (int j = i; j > 0 && s2[j - 1] > s2[j]; j--) {
-      const int ts = s2[j];
-      s2[j] = s2[j - 1];
-      s2[j - 1] = ts;
-      const float tw = w2[j];
-      w2[j] = w2[j - 1];
-      w2[j - 1] = tw;
+    for (int k = a.keep; k < a.among && n < fill_to; k++)
+      if (!((used >> uint(k)) & 1u)) {
+        s2[n] = int(RANK[r * 24 + k]);
+        w2[n] = SCORE[r * 24 + k];
+        n++;
+      }
+    float sum = 0.0f;
+    for (int k = 0; k < n; k++) sum += w2[k];
+    for (int k = 0; k < n; k++) w2[k] = w2[k] / (sum + 1e-20f) * a.scale;
+    for (int i = 1; i < n; i++)
+      for (int j = i; j > 0 && s2[j - 1] > s2[j]; j--) {
+        const int ts = s2[j];
+        s2[j] = s2[j - 1];
+        s2[j - 1] = ts;
+        const float tw = w2[j];
+        w2[j] = w2[j - 1];
+        w2[j - 1] = tw;
+      }
+    for (int k = 0; k < n; k++) {
+      PICK[r * a.topk + k] = uint(s2[k]);
+      WEIGHT[r * a.topk + k] = w2[k];
     }
-  for (int k = 0; k < a.topk; k++) {
-    PICK[r * a.topk + k] = uint(s2[k]);
-    WEIGHT[r * a.topk + k] = w2[k];
+    for (int k = n; k < a.topk; k++) {
+      PICK[r * a.topk + k] = 0xFFFFFFFFu;
+      WEIGHT[r * a.topk + k] = 0.0f;
+    }
   }
 }
 
@@ -471,6 +491,7 @@ struct GroupArgs { int slots; int experts; int nx1; int nx2; int single; int mos
         tb += (n + a.bm_b - 1) / a.bm_b;
       }
     }
+    OFFS[a.experts] = at;
     // the gathers' threadgroup counts, as their indirect dispatches read them
     TILES[0] = uint(a.cols_a);
     TILES[1] = uint(max(ta, 1)); // none: one tile row that finds no tile
@@ -615,7 +636,9 @@ struct MarkovBatchArgs {
   int groups;
 };
 
-// Batched ds_markov: 1 stream per tg.y in a single dispatch (bit-exact sum order, zero register/barrier overhead, bfloat4 HEAD loads).
+// Wide single-read ds_markov: up to S_BLK=16 streams share one bfloat4 scan of HEAD[vocab, 256] (16x less DRAM traffic, 100% bit-exact FP32 sum order).
+constant constexpr int MARKOV_S_BLK = 16;
+
 [[kernel]] void ds_markov_batch(const device bfloat* LOGITS [[buffer(0)]], const device bfloat* EMB [[buffer(1)]],
                                 const device bfloat* HEAD [[buffer(2)]], const device uint* IDS [[buffer(3)]],
                                 device float2* PART [[buffer(4)]], constant MarkovBatchArgs& a [[buffer(5)]],
@@ -623,59 +646,75 @@ struct MarkovBatchArgs {
                                 uint2 tg [[threadgroup_position_in_grid]], uint2 tpos [[thread_position_in_threadgroup]],
                                 uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
   const uint t = tpos.x;
-  const int si = int(tg.y);
-  threadgroup float e[256];
+  const int s0 = int(tg.y) * MARKOV_S_BLK;
+  const int ns = min(MARKOV_S_BLK, a.streams - s0);
+  threadgroup bfloat eb[MARKOV_S_BLK][256];
   threadgroup float bv[8];
   threadgroup int bi[8];
   threadgroup float bs[8];
-  const uint tok = IDS[size_t(si) * (a.n_rows + 1) + a.step];
-  for (int j = int(t); j < a.rank; j += 256) e[j] = float(EMB[size_t(tok) * a.rank + j]);
+  for (int u = 0; u < MARKOV_S_BLK; u++) {
+    const int si = s0 + (u < ns ? u : 0);
+    const uint tok = IDS[size_t(si) * (a.n_rows + 1) + a.step];
+    for (int j = int(t); j < a.rank; j += 256) eb[u][j] = EMB[size_t(tok) * a.rank + j];
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const int v = int(tg.x) * 256 + int(t);
-  float val = -INFINITY;
-  int id = 0x7fffffff;
+  float bias[MARKOV_S_BLK];
+  for (int u = 0; u < MARKOV_S_BLK; u++) bias[u] = 0.0f;
   if (v < a.vocab) {
     const device bfloat4* h4 = (const device bfloat4*)(HEAD + size_t(v) * a.rank);
-    float bias = 0.0f;
     for (int j = 0; j < a.rank; j += 4) {
       const bfloat4 hv = h4[j / 4];
-      bias += e[j] * float(hv.x);
-      bias += e[j + 1] * float(hv.y);
-      bias += e[j + 2] * float(hv.z);
-      bias += e[j + 3] * float(hv.w);
-    }
-    val = float(LOGITS[size_t(si * a.n_rows + a.step) * a.vocab + v]) + bias;
-    id = v;
-  }
-  const float mine = val;
-  for (ushort o = 16; o > 0; o >>= 1) {
-    const float ov = simd_shuffle_down(val, o);
-    const int oi = simd_shuffle_down(id, o);
-    if (ov > val || (ov == val && oi < id)) {
-      val = ov;
-      id = oi;
+      const float hx = float(hv.x), hy = float(hv.y), hz = float(hv.z), hw = float(hv.w);
+      for (int u = 0; u < MARKOV_S_BLK; u++) {
+        const threadgroup bfloat4* e4 = (const threadgroup bfloat4*)(eb[u]);
+        const bfloat4 ev = e4[j / 4];
+        bias[u] += float(ev.x) * hx;
+        bias[u] += float(ev.y) * hy;
+        bias[u] += float(ev.z) * hz;
+        bias[u] += float(ev.w) * hw;
+      }
     }
   }
-  if (lane == 0) {
-    bv[sg] = val;
-    bi[sg] = id;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  float m = bv[0];
-  int mi = bi[0];
-  for (int k = 1; k < 8; k++)
-    if (bv[k] > m || (bv[k] == m && bi[k] < mi)) {
-      m = bv[k];
-      mi = bi[k];
+  for (int u = 0; u < ns; u++) {
+    const int si = s0 + u;
+    float val = -INFINITY;
+    int id = 0x7fffffff;
+    if (v < a.vocab) {
+      val = float(LOGITS[size_t(si * a.n_rows + a.step) * a.vocab + v]) + bias[u];
+      id = v;
     }
-  const float part = simd_sum(v < a.vocab ? exp(mine - m) : 0.0f);
-  if (lane == 0) bs[sg] = part;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (t == 0) {
-    float sum = 0.0f;
-    for (int k = 0; k < 8; k++) sum += bs[k];
-    PART[size_t(si) * a.groups + tg.x] = float2(m, as_type<float>(mi));
-    SUMS[size_t(si) * a.groups + tg.x] = sum;
+    const float mine = val;
+    for (ushort o = 16; o > 0; o >>= 1) {
+      const float ov = simd_shuffle_down(val, o);
+      const int oi = simd_shuffle_down(id, o);
+      if (ov > val || (ov == val && oi < id)) {
+        val = ov;
+        id = oi;
+      }
+    }
+    if (lane == 0) {
+      bv[sg] = val;
+      bi[sg] = id;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float m = bv[0];
+    int mi = bi[0];
+    for (int k = 1; k < 8; k++)
+      if (bv[k] > m || (bv[k] == m && bi[k] < mi)) {
+        m = bv[k];
+        mi = bi[k];
+      }
+    const float part = simd_sum(v < a.vocab ? exp(mine - m) : 0.0f);
+    if (lane == 0) bs[sg] = part;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t == 0) {
+      float sum = 0.0f;
+      for (int k = 0; k < 8; k++) sum += bs[k];
+      PART[size_t(si) * a.groups + tg.x] = float2(m, as_type<float>(mi));
+      SUMS[size_t(si) * a.groups + tg.x] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
 

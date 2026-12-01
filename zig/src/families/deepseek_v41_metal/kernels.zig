@@ -21,6 +21,7 @@ pub const names = [_][:0]const u8{
     "ds_route_rank",        "ds_route_shared", "ds_gemv_row_bf_f32", "ds_hc_step",          "ds_hc_split",
     "ds_argmax",            "ds_take_rows",    "ds_copy_rows",     "ds_iota",
     "ds_markov_batch",      "ds_markov_pick_batch", "ds_route_prune", "ds_zero_skipped",
+    "ds_attend_split_batch", "ds_attend_merge_batch", "ds_rope_fp8",
 };
 
 /// A prompt chunk's routed experts in int8 (x a 32 columns and the codes as int8, int32 sums); set before loading.
@@ -73,6 +74,12 @@ pub const Kernels = struct {
     nax_d4_f32: ?am.Pipes = null,
     /// A prompt chunk's attention on the tensor units (v41_attend_nax.metal); null without them.
     attend_nax: ?mtl.Pipeline = null,
+    attend_nax_batch: ?mtl.Pipeline = null,
+    /// Metal 4 NAX BF16 GEMM (router & compressor projections, K % 64 == 0).
+    nax_bf_f32_32: ?mtl.Pipeline = null,
+    nax_bf_f32_64: ?mtl.Pipeline = null,
+    nax_bf_bf_32: ?mtl.Pipeline = null,
+    nax_bf_bf_64: ?mtl.Pipeline = null,
     /// A check's kernels: the tensor units' multiply-accumulates alone, bf16 and int8 (TF_DS_LAT).
     nax_peak: [3]?mtl.Pipeline = .{ null, null, null },
     /// A prompt chunk's index scores on the tensor units (v41_index_nax.metal); null without them.
@@ -108,6 +115,11 @@ pub const Kernels = struct {
         if (self.nax_d4) |pipes| for (pipes) |p| p.deinit();
         if (self.nax_d4_f32) |pipes| for (pipes) |p| p.deinit();
         if (self.attend_nax) |p| p.deinit();
+        if (self.attend_nax_batch) |p| p.deinit();
+        if (self.nax_bf_f32_32) |p| p.deinit();
+        if (self.nax_bf_f32_64) |p| p.deinit();
+        if (self.nax_bf_bf_32) |p| p.deinit();
+        if (self.nax_bf_bf_64) |p| p.deinit();
         for (self.nax_peak) |q| if (q) |p| p.deinit();
         if (self.index_nax) |p| p.deinit();
         if (self.tiles) |*t| t.deinit();
@@ -164,6 +176,11 @@ pub fn load(device: mtl.Device, config: *const cfg.Config, block_dense: [2]cfg.W
     out.nax_d4 = null;
     out.nax_d4_f32 = null;
     out.attend_nax = null;
+    out.attend_nax_batch = null;
+    out.nax_bf_f32_32 = null;
+    out.nax_bf_f32_64 = null;
+    out.nax_bf_bf_32 = null;
+    out.nax_bf_bf_64 = null;
     out.index_nax = null;
     if (device.tensorUnits()) {
         const a = std.heap.c_allocator;
@@ -192,9 +209,19 @@ pub fn load(device: mtl.Device, config: *const cfg.Config, block_dense: [2]cfg.W
         const nax_lib = try mtl.Library.fromSource(device, src, mtl.CompileOptions.mlx());
         defer nax_lib.deinit();
         out.attend_nax = try mtl.Pipeline.init(device, nax_lib, "ds_attend_nax", false);
+        out.attend_nax_batch = mtl.Pipeline.init(device, nax_lib, "ds_attend_nax_batch", false) catch null;
+        out.nax_bf_f32_32 = mtl.Pipeline.init(device, nax_lib, "ds_nax_bf_f32_32", false) catch null;
+        out.nax_bf_f32_64 = mtl.Pipeline.init(device, nax_lib, "ds_nax_bf_f32_64", false) catch null;
+        out.nax_bf_bf_32 = mtl.Pipeline.init(device, nax_lib, "ds_nax_bf_bf_32", false) catch null;
+        out.nax_bf_bf_64 = mtl.Pipeline.init(device, nax_lib, "ds_nax_bf_bf_64", false) catch null;
         out.nax_peak = .{ mtl.Pipeline.init(device, nax_lib, "ds_nax_peak_bf", false) catch null, mtl.Pipeline.init(device, nax_lib, "ds_nax_peak_i8", false) catch null, mtl.Pipeline.init(device, nax_lib, "ds_nax_peak_mx", false) catch null };
     }
     errdefer if (out.attend_nax) |p| p.deinit();
+    errdefer if (out.attend_nax_batch) |p| p.deinit();
+    errdefer if (out.nax_bf_f32_32) |p| p.deinit();
+    errdefer if (out.nax_bf_f32_64) |p| p.deinit();
+    errdefer if (out.nax_bf_bf_32) |p| p.deinit();
+    errdefer if (out.nax_bf_bf_64) |p| p.deinit();
     if (device.tensorUnits()) {
         const a = std.heap.c_allocator;
         const src = try frags.source(device, a, sources.deepseek_v41_index_nax);
@@ -229,11 +256,11 @@ pub fn load(device: mtl.Device, config: *const cfg.Config, block_dense: [2]cfg.W
         errdefer for (out.nax_coded) |set| if (set) |pipes| for (pipes) |p| p.deinit();
         for (config.experts) |w| {
             if (w.group != 64 or (w.bits != 2 and w.bits != 3) or out.nax_coded[w.bits] != null) continue;
-            out.nax_coded[w.bits] = try naxLoadAs(device, .{ .bits = w.bits, .group = 64, .glu = .weighted, .int8 = int8_experts, .int8_cols = int8_cols, .coded = true });
+            out.nax_coded[w.bits] = try naxLoadAs(device, .{ .bits = w.bits, .group = 64, .glu = .weighted, .int8 = int8_experts, .int8_cols = int8_cols, .coded = true, .offs_end = true });
         }
         for (widths[3..]) |w| if (w.fp4 and out.nax_fp4 == null) {
-            out.nax_fp4 = try naxLoadAs(device, .{ .bits = 4, .group = 32, .glu = .weighted, .int8 = true, .coded = true, .fp4 = true });
-            if (fold_cols != 0) out.nax_fp4f = try naxLoadAs(device, .{ .bits = 4, .group = 32, .glu = .weighted, .int8 = true, .coded = true, .fp4 = true, .fold = fold_cols });
+            out.nax_fp4 = try naxLoadAs(device, .{ .bits = 4, .group = 32, .glu = .weighted, .int8 = true, .coded = true, .fp4 = true, .offs_end = true });
+            if (fold_cols != 0) out.nax_fp4f = try naxLoadAs(device, .{ .bits = 4, .group = 32, .glu = .weighted, .int8 = true, .coded = true, .fp4 = true, .fold = fold_cols, .offs_end = true });
         };
         if (int8_dense) for (widths[0..3]) |w| if (w.bits == 8 and w.group == 64 and out.nax_d8 == null) {
             out.nax_d8 = try naxLoadAs(device, .{ .bits = 8, .group = 64, .glu = .weighted, .int8 = true, .int8_cols = 64 });
@@ -251,7 +278,7 @@ pub fn load(device: mtl.Device, config: *const cfg.Config, block_dense: [2]cfg.W
 
 /// core/affine_mm at `bits`, group 64, its gather GLU in DeepSeek's route-weighted form (the experts' gate and up).
 fn naxLoad(device: mtl.Device, bits: u8, int8: bool) !am.Pipes {
-    return naxLoadAs(device, .{ .bits = bits, .group = 64, .glu = .weighted, .int8 = int8, .int8_cols = int8_cols });
+    return naxLoadAs(device, .{ .bits = bits, .group = 64, .glu = .weighted, .int8 = int8, .int8_cols = int8_cols, .offs_end = true });
 }
 
 fn naxLoadAs(device: mtl.Device, format: am.Format) !am.Pipes {

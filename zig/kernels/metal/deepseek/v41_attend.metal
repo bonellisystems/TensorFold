@@ -9,6 +9,7 @@ struct AttnArgs {
   int picks;      // compressed picks a row (0: window only)
   float scale;
   int window_end; // >= 0: every row's window ends at this position (a draft block's), else at the row's own
+  int fuse_out;   // unused here (matches v41_attend_nax.metal AttnArgs)
 };
 
 constant constexpr int AH = 8;     // heads a threadgroup
@@ -254,4 +255,141 @@ static void fp8_row(threadgroup bfloat* x, uint t, uint n) {
     x[i] = row[i];
     if (ring > 0) dst[i] = row[i];
   }
+}
+
+struct StageSeg {
+  ulong ring;
+  int at;
+  int chunks;
+};
+
+struct StageBatchArgs {
+  int ring;
+  int window;
+  int picks;
+  float scale;
+  int each;
+  int split_chunks;
+};
+
+// Single-dispatch multi-stream split attention for DSpark stageAttention (replaces 64 per-stream dispatches per stage).
+[[kernel]] void ds_attend_split_batch(const device bfloat* Q [[buffer(0)]], const device bfloat* KV [[buffer(1)]],
+                                      const device int* PICKS [[buffer(2)]], device float* PO [[buffer(3)]],
+                                      device float2* PML [[buffer(4)]], constant StageBatchArgs& a [[buffer(5)]],
+                                      const device int* POS [[buffer(6)]], const device float* FREQ [[buffer(7)]],
+                                      constant StageSeg* SEGS [[buffer(8)]], uint3 tg [[threadgroup_position_in_grid]],
+                                      uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                                      uint3 tpos [[thread_position_in_threadgroup]]) {
+  const uint t = tpos.x;
+  const int h = int(tg.x) * HG + int(sg), chunk = int(tg.y), r = int(tg.z);
+  const int seg_idx = r / a.each;
+  const StageSeg seg = SEGS[seg_idx];
+  if (chunk >= seg.chunks) return;
+  const int pos = seg.at;
+  const int nwin = min(a.window, pos + 1);
+  const int nkeys = nwin + a.picks;
+  const int k0 = chunk * SPLIT, k1 = min(nkeys, k0 + SPLIT);
+  const device bfloat* RING = (const device bfloat*)seg.ring;
+  const device bfloat* COMP = KV + size_t(seg_idx * a.each) * HD;
+  const device int* picks = PICKS + size_t(r) * a.picks;
+  threadgroup bfloat ks[SPLIT][HD];
+  threadgroup float sc[HG][SPLIT];
+  for (int i = int(t); i < SPLIT * (HD / 8); i += HG * 32) {
+    const int kk = i / (HD / 8), c8 = i % (HD / 8), j = k0 + kk;
+    uint4 v = uint4(0);
+    if (j < k1) v = ((const device uint4*)attn_key(RING, COMP, picks, pos, nwin, a.ring, j))[c8];
+    ((threadgroup uint4*)ks[kk])[c8] = v;
+  }
+  float q[16];
+  const device bfloat* qr = Q + (size_t(r) * 64 + h) * HD;
+  for (int i = 0; i < 16; i++) q[i] = float(qr[int(lane) * 16 + i]);
+  if (lane >= uint((HD - 64) / 16)) {
+    for (int p = 0; p < 8; p++) {
+      const float ang = float(POS[r]) * FREQ[(int(lane) - (HD - 64) / 16) * 8 + p];
+      const float cs = precise::cos(ang), sn = precise::sin(ang);
+      const float re = q[2 * p], im = q[2 * p + 1];
+      q[2 * p] = float(bfloat(re * cs - im * sn));
+      q[2 * p + 1] = float(bfloat(re * sn + im * cs));
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int kk = 0; kk < k1 - k0; kk++) {
+    float d = 0.0f;
+    for (int i = 0; i < 16; i++) d += q[i] * float(ks[kk][int(lane) * 16 + i]);
+    d = simd_sum(d);
+    const int j = k0 + kk;
+    const bool valid = j < nwin || picks[j - nwin] >= 0;
+    if (lane == 0) sc[sg][kk] = valid ? d * a.scale : -INFINITY;
+  }
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  float m = -1e30f;
+  for (int j = int(lane); j < k1 - k0; j += 32) m = max(m, sc[sg][j]);
+  m = simd_max(m);
+  float l = 0.0f;
+  for (int j = int(lane); j < k1 - k0; j += 32) {
+    const float p = precise::exp(sc[sg][j] - m);
+    sc[sg][j] = p;
+    l += p;
+  }
+  l = simd_sum(l);
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  float o[16];
+  for (int i = 0; i < 16; i++) o[i] = 0.0f;
+  for (int kk = 0; kk < k1 - k0; kk++) {
+    const float p = sc[sg][kk];
+    for (int i = 0; i < 16; i++) o[i] += p * float(ks[kk][int(lane) * 16 + i]);
+  }
+  const size_t part = (size_t(r) * 64 + h) * a.split_chunks + chunk;
+  for (int i = 0; i < 16; i++) PO[part * HD + int(lane) * 16 + i] = o[i];
+  if (lane == 0) PML[part] = float2(m, l);
+}
+
+// Single-dispatch multi-stream merge attention for DSpark stageAttention.
+[[kernel]] void ds_attend_merge_batch(const device float* PO [[buffer(0)]], const device float2* PML [[buffer(1)]],
+                                      const device float* SINK [[buffer(2)]], device bfloat* O [[buffer(3)]],
+                                      constant StageBatchArgs& a [[buffer(4)]], const device int* POS [[buffer(5)]],
+                                      const device float* FREQ [[buffer(6)]], constant StageSeg* SEGS [[buffer(7)]],
+                                      uint2 tg [[threadgroup_position_in_grid]],
+                                      uint2 tpos [[thread_position_in_threadgroup]]) {
+  const uint t = tpos.x;
+  const int h = int(tg.x), r = int(tg.y);
+  const int chunks = SEGS[r / a.each].chunks;
+  threadgroup bfloat row[HD];
+  threadgroup float scale[(128 + 512 + SPLIT - 1) / SPLIT];
+  threadgroup float2 ml[(128 + 512 + SPLIT - 1) / SPLIT];
+  const size_t base = (size_t(r) * 64 + h) * a.split_chunks;
+  for (int c = int(t); c < chunks; c += HD) ml[c] = PML[base + c];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float m = SINK[h];
+  for (int c = 0; c < chunks; c++) m = max(m, ml[c].x);
+  for (int c = int(t); c < chunks; c += HD) scale[c] = precise::exp(ml[c].x - m);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float denom = precise::exp(SINK[h] - m);
+  for (int c = 0; c < chunks; c++) denom += ml[c].y * scale[c];
+  for (int d = int(t); d < HD; d += HD) {
+    float acc = 0.0f;
+    for (int c = 0; c < chunks; c++) acc += PO[(base + c) * HD + d] * scale[c];
+    row[d] = bfloat(acc / denom);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  rope_row(row, POS[r], FREQ, true, t);
+  fp8_row(row, t, HD);
+  for (int d = int(t); d < HD; d += HD) O[(size_t(r) * 64 + h) * HD + d] = row[d];
+}
+
+// Fused inverse RoPE + FP8 e4m3 QDQ in place on O [rows, 64, 512]: 1 read + 1 write per head (bit-exact).
+[[kernel]] void ds_rope_fp8(device bfloat* O [[buffer(0)]], const device int* POS [[buffer(1)]],
+                            const device float* FREQ [[buffer(2)]], uint2 tg [[threadgroup_position_in_grid]],
+                            uint2 tpos [[thread_position_in_threadgroup]]) {
+  const uint t = tpos.x;
+  const int h = int(tg.x), r = int(tg.y);
+  threadgroup bfloat row[HD];
+  device bfloat* o = O + (size_t(r) * 64 + h) * HD;
+  row[t] = o[t];
+  row[t + 256] = o[t + 256];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  rope_row(row, POS[r], FREQ, true, t);
+  fp8_row(row, t, 256);
+  o[t] = row[t];
+  o[t + 256] = row[t + 256];
 }

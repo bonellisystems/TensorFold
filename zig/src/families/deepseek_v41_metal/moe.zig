@@ -12,7 +12,7 @@ const row = @import("m5_row_projection.zig");
 const am = @import("m5_affine_mm.zig");
 
 const RouteArgs = extern struct { experts: i32, topk: i32, scale: f32 };
-const RerouteArgs = extern struct { experts: i32, topk: i32, scale: f32, keep: i32, among: i32, rows: i32 };
+const RerouteArgs = extern struct { experts: i32, topk: i32, scale: f32, keep: i32, among: i32, rows: i32, core_only: i32 = 0, core_mink: i32 = 2 };
 const PruneArgs = extern struct { rows: i32, topk: i32, experts: i32, mink: i32, sing_mink: i32, row0: i32, tau: f32, sing_tau: f32, scale: f32 };
 const GluArgs = extern struct { width: i32, weighted: i32, limit: f32 };
 const SortArgs = extern struct { slots: i32, experts: i32, few: i32 = 0, bm_a: i32 = 0, cols_a: i32 = 0, bm_b: i32 = 0, cols_b: i32 = 0 };
@@ -57,8 +57,9 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
     x.mixNow(); // the boundary's mixes beside the router, their split beside the routing
     // a shared round re-routed (lossy, TF_DS_REROUTE): ranks first, then each row's picks against the round's core
     const reroute = fwd.reroute_keep > 0 and topk == c.topk and !x.prompts and x.segs.len > 1 and rows >= fwd.reroute_rows and experts <= 1024;
+    const core_only = reroute and fwd.prune_wide_on and fwd.prune_wide_core_only != 0;
     if (reroute) {
-        const ra = RerouteArgs{ .experts = @intCast(experts), .topk = @intCast(topk), .scale = c.route_scale, .keep = @intCast(fwd.reroute_keep), .among = @intCast(@max(topk, @min(fwd.reroute_among, 24))), .rows = @intCast(rows) };
+        const ra = RerouteArgs{ .experts = @intCast(experts), .topk = @intCast(topk), .scale = c.route_scale, .keep = @intCast(fwd.reroute_keep), .among = @intCast(@max(topk, @min(fwd.reroute_among, 24))), .rows = @intCast(rows), .core_only = @intFromBool(core_only), .core_mink = @intCast(fwd.prune_wide_mink) };
         x.pipe("ds_route_rank");
         x.buf(s.router, 0, 0);
         x.tensor(mo.bias, 1);
@@ -74,13 +75,14 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
         x.buf(s.route_pick, 0, 2);
         x.buf(s.route_weight, 0, 3);
         x.args(ra, 4);
-        x.threads(.{ rows, 1, 1 }, .{ @min(rows, 64), 1, 1 });
+        x.groups(.{ 1, 1, 1 }, .{ 256, 1, 1 });
     } else route(x, mo, topk, experts);
-    // Opt-in lossy singleton-aware MoE tail pruning (solo decode or wide shared rounds, never on prompt chunks)
-    const do_prune_solo = fwd.prune_on and !x.units and !x.prompts and topk == c.topk and experts <= 1024;
-    const do_prune_wide = fwd.prune_wide_on and x.units and x.segs.len > 1 and !x.prompts and topk == c.topk and experts <= 1024;
-    const pruned = do_prune_solo or do_prune_wide;
-    if (pruned) {
+    // Opt-in lossy singleton-aware MoE tail pruning (solo decode or wide shared rounds, never on prompt chunks; bypassed inside DSML blocks)
+    const dsml_solo = fwd.dsml_exact and x.segs.len == 1 and x.segs[0].cache.in_dsml;
+    const do_prune_solo = fwd.prune_on and !dsml_solo and !x.units and !x.prompts and topk == c.topk and experts <= 1024;
+    const do_prune_wide = fwd.prune_wide_on and x.units and x.segs.len > 1 and !x.prompts and topk == c.topk and experts <= 1024 and (fwd.prune_wide_tau > 0.0 or fwd.prune_wide_sing_tau > 0.0);
+    const pruned = do_prune_solo or do_prune_wide or core_only;
+    if (do_prune_solo or do_prune_wide) {
         const pa = if (do_prune_solo)
             PruneArgs{ .rows = @intCast(rows), .topk = @intCast(topk), .experts = @intCast(experts), .mink = @intCast(fwd.prune_mink), .sing_mink = @intCast(fwd.prune_sing_mink), .row0 = @intCast(fwd.prune_row0), .tau = fwd.prune_tau, .sing_tau = fwd.prune_sing_tau, .scale = c.route_scale }
         else
@@ -124,7 +126,7 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
     };
     // a wide engine's window too short for the tensor units (a lone stream's, two streams'): the experts two or more of
     // its slots share still go there, beside the rest on the row kernels
-    const small = fwd.wide and fwd.lone_few > 0 and !x.units and !x.prompts and rows > 1 and experts <= 1024 and mo.w1.one.n == mo.w3.one.n and !mo.w1.one.fp4;
+    const small = fwd.wide and fwd.lone_few > 0 and !x.units and !x.prompts and rows > 1 and experts <= 1024 and mo.w1.one.n == mo.w3.one.n;
     const tiles: ?am.Pipes = if (small) x.m.kernels.naxPipes(.{ .bits = mo.w1.one.bits, .group = @intCast(mo.w1.one.group) }) else x.nax(mo.w1.one);
     if (tiles) |p_bf| {
         // the experts' inputs as int8 when that form loaded (kernels.int8_experts), so the MMAs run int8 x int8
@@ -180,7 +182,7 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
         const order = fwd.Ref{ .buf = s.order };
         const xq = fwd.Ref{ .buf = s.xq };
         const xa = fwd.Ref{ .buf = s.xa };
-        if (side) {
+        if (side and !x.split) {
             x.with();
             xs.linear(mo.shared.w2, s.sh_act, 0, s.shared, 0, rows);
         }
@@ -222,7 +224,7 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
             x.args([2]i32{ @intCast(experts), c.hidden }, 2);
             x.threads(.{ c.hidden / 4, slots, 1 }, .{ 64, 1, 1 });
         }
-    } else if (fwd.group_experts and rows > 1 and experts <= 1024 and mo.w1.one.n == mo.w3.one.n) {
+    } else if ((fwd.group_experts or (mo.w1.one.fp4 and rows >= 4)) and rows > 1 and experts <= 1024 and mo.w1.one.n == mo.w3.one.n) {
         // a window's (or several streams') slots grouped by expert: the slots that share one read its weights once
         groupUnits(x, mo, s.route_pick, 0, slots, experts, fwd.group_single, 0);
         x.grouped(mo.w1, slots, s.normed, s.units, s.gate, false);
@@ -259,6 +261,9 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
         x.linear(mo.shared.w3, s.normed, 0, s.up, 0, rows);
         glu(x, rows, false);
         x.linear(mo.shared.w2, s.act, 0, s.shared, 0, rows);
+    } else if (x.split) {
+        // Wide round: run shared.w2 on tensor units (single weight read) instead of row kernels (which re-read 30x at 240 rows)
+        x.linear(mo.shared.w2, s.sh_act, 0, s.shared, 0, rows);
     }
     // the branch, routed rows plus the shared one, is summed where the expand that follows reads it
     fwd.pending_topk = @intCast(topk);
@@ -279,8 +284,23 @@ pub fn route(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) void {
     x.groups(.{ x.rows, 1, 1 }, .{ (experts + 31) / 32 * 32, 1, 1 });
 }
 
-/// A chunk's router logits: `gemv`'s sums, 4 outputs a simdgroup so each input is read once for them.
+/// A chunk's router logits: NAX BF16 GEMM on wide rounds & prompt chunks, else `ds_gemv_cols_bf_f32`.
 pub fn router(x: Enc, w: wts.Tensor, rows: usize, experts: usize) void {
+    if (x.units and fwd.wide and rows >= fwd.nax_rows and experts >= 128) {
+        const use64 = rows >= 256;
+        const pipe_opt = if (use64) x.m.kernels.nax_bf_f32_64 else x.m.kernels.nax_bf_f32_32;
+        if (pipe_opt) |p| {
+            const tile: usize = if (use64) 64 else 32;
+            x.skipAs("ds_gemv_cols_bf_f32");
+            x.ep.*.setPipeline(p);
+            x.buf(x.s.normed, 0, 0);
+            x.tensor(w, 1);
+            x.buf(x.s.router, 0, 2);
+            x.args(fwd.BfGemmArgs{ .rows = @intCast(rows), .n = @intCast(experts), .k = c.hidden, .x_stride = c.hidden, .y_stride = @intCast(experts) }, 3);
+            x.groups(.{ (experts + tile - 1) / tile, (rows + tile - 1) / tile, 1 }, .{ 32, 2, 2 });
+            return;
+        }
+    }
     x.pipe("ds_gemv_cols_bf_f32");
     x.buf(x.s.normed, 0, 0);
     x.tensor(w, 1);

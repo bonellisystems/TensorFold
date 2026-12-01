@@ -115,9 +115,9 @@ pub const Engram = struct {
     /// Rows `first..first + count` of a call into `dsts`: all their pages asked for first (madvise), then dequantized.
     pub fn gatherRows(self: *const Engram, ids: []const i32, first: usize, count: usize, dsts: [c.engram_layers.len][]u16) !void {
         if (count >= 64) {
-            const n_threads: usize = @min(16, count / 32);
-            var threads: [16]std.Thread = undefined;
-            var errs: [16]bool = @splat(false);
+            const n_threads: usize = @min(32, count / 32);
+            var threads: [32]std.Thread = undefined;
+            var errs: [32]bool = @splat(false);
             const each = (count + n_threads - 1) / n_threads;
             var spawned: usize = 0;
             for (0..n_threads) |ti| {

@@ -14,7 +14,45 @@ struct AttnArgs {
   int picks;      // compressed picks a row (0: window only)
   float scale;
   int window_end;
+  int fuse_out;   // 1: fuse inverse RoPE + FP8 e4m3 QDQ directly before storing O (bit-exact)
 };
+
+struct AttnBatchSeg {
+  ulong ring;     // device bfloat* GPU address of stream's window ring
+  ulong comp;     // device bfloat* GPU address of stream's compressed latents (or own stage keys)
+  int first_pos;
+  int r0;
+  int picks_off;  // stream's start row in PICKS (r0 + picks0)
+  int win_end;    // >= 0: fixed window end (draft stage attention); < 0: causal first_pos + local_row
+};
+
+struct BfGemmArgs {
+  int rows;
+  int n;
+  int k;
+  int x_stride;
+  int y_stride;
+};
+
+inline float ds_nax_e4m3_round(float v) {
+  const float a = fabs(v);
+  if (a == 0.0f) return v;
+  float q;
+  if (a < 0.015625f) {
+    q = rint(a * 512.0f) / 512.0f;
+  } else {
+    const int e = ilogb(a);
+    const float step = ldexp(1.0f, e - 3);
+    q = rint(a / step) * step;
+  }
+  return copysign(q, v);
+}
+
+inline float ds_nax_pow2_ceil(float x) {
+  const uint b = as_type<uint>(x);
+  const int e = int((b >> 23) & 0xFF) - 127 + ((b & 0x7FFFFF) != 0 ? 1 : 0);
+  return as_type<float>(uint(e + 127) << 23);
+}
 
 // An accumulator's element e: its column, a key (the M5 layout: this file is built only for GPUs with tensor units).
 inline short p_col(short e, short2 home) { return home.x + TF_COL(e); }
@@ -34,17 +72,13 @@ inline const device bfloat* key_at(const device bfloat* RING, const device bfloa
   return k >= 0 ? COMP + long(k) * HD : RING + long(max(-k - 2, 0)) * HD;
 }
 
-// out [rows, 64, 512]: a threadgroup (4 simdgroups of 128 dims) a (16 heads, row), over its window then its picks.
-[[kernel]] void ds_attend_nax(const device bfloat* Q [[buffer(0)]], const device bfloat* RING [[buffer(1)]],
-                              const device bfloat* COMP [[buffer(2)]], const device int* PICKS [[buffer(3)]],
-                              const device float* SINK [[buffer(4)]], device bfloat* O [[buffer(5)]],
-                              constant AttnArgs& a [[buffer(6)]], uint s [[simdgroup_index_in_threadgroup]],
-                              uint lane [[thread_index_in_simdgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
-  threadgroup float partial[4][32][16];  // each simdgroup's scores by lane (all simdgroups' lanes hold the same cells)
-  threadgroup int keyrow[BLOCK];
-  const int row = int(tg.y), h0 = int(tg.x) * GROUP, d0 = int(s) * SLICE;
-  const int pos = a.first_pos + row, nwin = min(a.window, pos + 1), nkeys = nwin + a.picks;
-  const device int* picks = PICKS + long(row) * a.picks;
+// Core attention body shared by single-stream `ds_attend_nax` and batched `ds_attend_nax_batch`.
+inline void ds_attend_nax_core(const device bfloat* Q, const device bfloat* RING, const device bfloat* COMP,
+                               const device int* picks, const device float* SINK, device bfloat* O,
+                               constant AttnArgs& a, const device float* FREQ, int row, int pos, int h0,
+                               uint s, uint lane, threadgroup float (&partial)[4][32][16], threadgroup int (&keyrow)[BLOCK]) {
+  const int d0 = int(s) * SLICE;
+  const int nwin = min(a.window, pos + 1), nkeys = nwin + a.picks;
   const short2 home = frag_home(ushort(lane));
 #if defined(AT_FAST_EXP)
   constexpr float LOG2E = 1.4426950408889634f;
@@ -52,8 +86,6 @@ inline const device bfloat* key_at(const device bfloat* RING, const device bfloa
 #else
   const float sc_scale = a.scale;
 #endif
-  // The query's fragments are read again at each block of keys, not held across them: 64 fewer live values a lane
-  // (the heads are 512 wide), the same bits, 3% less time at 256 rows (AT_HOLD_Q: held, as before)
 #if defined(AT_HOLD_Q)
   frag<bfloat> q[8];
   TF_UNROLL
@@ -62,7 +94,7 @@ inline const device bfloat* key_at(const device bfloat* RING, const device bfloa
   frag<float> acc[4][2];
   TF_UNROLL
   for (short c = 0; c < 4; c++) acc[c][0] = acc[c][1] = frag<float>(0);
-  float m[2] = {NO_SCORE, NO_SCORE}, l[2] = {0.0f, 0.0f};  // the running max and sum of this lane's two heads
+  float m[2] = {NO_SCORE, NO_SCORE}, l[2] = {0.0f, 0.0f};
   for (int j0 = 0; j0 < nkeys; j0 += BLOCK) {
     if (s == 0) {
       const int j = j0 + int(lane);
@@ -72,7 +104,6 @@ inline const device bfloat* key_at(const device bfloat* RING, const device bfloa
       keyrow[lane] = k;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    // scores over this simdgroup's dims
     frag<float> lo_s = frag<float>(0), hi_s = frag<float>(0);
     const device bfloat* kr[4];
     TF_UNROLL
@@ -101,7 +132,6 @@ inline const device bfloat* key_at(const device bfloat* RING, const device bfloa
       const float v = ((partial[0][lane][i] + partial[1][lane][i]) + partial[2][lane][i]) + partial[3][lane][i];
       sc[i] = keyrow[(i < 8 ? 0 : 16) + p_col(i & 7, home)] != -1 ? v * sc_scale : NO_SCORE;
     }
-    // the online softmax a head at a time (elements 0-3 and 8-11 are this lane's first head, 4-7 and 12-15 its second)
     float factor[2];
     TF_UNROLL
     for (short h = 0; h < 2; h++) {
@@ -116,7 +146,7 @@ inline const device bfloat* key_at(const device bfloat* RING, const device bfloa
 #endif
       m[h] = new_max;
     }
-    frag<bfloat> p1[2], p2[2], p3[2];  // keys 0-15 and 16-31: each probability as three bf16 parts (exact)
+    frag<bfloat> p1[2], p2[2], p3[2];
     float bsum[2] = {0.0f, 0.0f};
     TF_UNROLL
     for (short i = 0; i < 16; i++) {
@@ -149,7 +179,6 @@ inline const device bfloat* key_at(const device bfloat* RING, const device bfloa
           acc[c][1][e] *= factor[e >> 2];
         }
       }
-    // values (the keys again): keys 0-15 then 16-31, each probability part in turn, into this simdgroup's dims
     TF_UNROLL
     for (short kb = 0; kb < 2; kb++) {
       const device bfloat* va = key_at(RING, COMP, keyrow[16 * kb + home.y]) + d0 + home.x;
@@ -159,8 +188,6 @@ inline const device bfloat* key_at(const device bfloat* RING, const device bfloa
         frag<bfloat> v0, v1;
         v0 = frag<bfloat>(*(const device bfloat4*)(va + 32 * c), *(const device bfloat4*)(vb + 32 * c));
         v1 = frag<bfloat>(*(const device bfloat4*)(va + 32 * c + 16), *(const device bfloat4*)(vb + 32 * c + 16));
-        // AT_PARTS 2 or 1: the probabilities' first two bf16 parts (16 bits of each), or the first alone (another
-        // rounding than the three parts' exact products)
         mma_16x32<false, false>(acc[c][0], acc[c][1], p1[kb], v0, v1);
 #if !defined(AT_PARTS) || AT_PARTS >= 2
         mma_16x32<false, false>(acc[c][0], acc[c][1], p2[kb], v0, v1);
@@ -172,7 +199,6 @@ inline const device bfloat* key_at(const device bfloat* RING, const device bfloa
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-  // the sink joins each head's denominator
   float den[2];
   TF_UNROLL
 #if defined(AT_FAST_EXP)
@@ -196,6 +222,86 @@ inline const device bfloat* key_at(const device bfloat* RING, const device bfloa
     }
   }
 }
+
+// out [rows, 64, 512]: a threadgroup (4 simdgroups of 128 dims) a (16 heads, row), over its window then its picks.
+[[kernel]] void ds_attend_nax(const device bfloat* Q [[buffer(0)]], const device bfloat* RING [[buffer(1)]],
+                              const device bfloat* COMP [[buffer(2)]], const device int* PICKS [[buffer(3)]],
+                              const device float* SINK [[buffer(4)]], device bfloat* O [[buffer(5)]],
+                              constant AttnArgs& a [[buffer(6)]], const device float* FREQ [[buffer(7)]],
+                              uint s [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                              uint2 tg [[threadgroup_position_in_grid]]) {
+  threadgroup float partial[4][32][16];
+  threadgroup int keyrow[BLOCK];
+  const int row = int(tg.y), h0 = int(tg.x) * GROUP;
+  const int pos = a.first_pos + row;
+  const device int* picks = PICKS + long(row) * a.picks;
+  ds_attend_nax_core(Q, RING, COMP, picks, SINK, O, a, FREQ, row, pos, h0, s, lane, partial, keyrow);
+}
+
+// Single-dispatch multi-stream NAX attention (replaces 64 per-stream dispatches per layer + separate RoPE + FP8).
+[[kernel]] void ds_attend_nax_batch(const device bfloat* Q [[buffer(0)]], const device int* PICKS [[buffer(1)]],
+                                    const device float* SINK [[buffer(2)]], device bfloat* O [[buffer(3)]],
+                                    constant AttnArgs& a [[buffer(4)]], const device float* FREQ [[buffer(5)]],
+                                    constant AttnBatchSeg* SEGS [[buffer(6)]], constant uchar* ROW_SEG [[buffer(7)]],
+                                    uint s [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                                    uint2 tg [[threadgroup_position_in_grid]]) {
+  threadgroup float partial[4][32][16];
+  threadgroup int keyrow[BLOCK];
+  const int row = int(tg.y), h0 = int(tg.x) * GROUP;
+  const AttnBatchSeg seg = SEGS[ROW_SEG[row]];
+  const int local_row = row - seg.r0;
+  const int pos = seg.win_end >= 0 ? seg.win_end : (seg.first_pos + local_row);
+  const device bfloat* RING = (const device bfloat*)seg.ring;
+  const device bfloat* COMP = (const device bfloat*)seg.comp;
+  const device int* picks = PICKS + long(seg.picks_off + local_row) * a.picks;
+  ds_attend_nax_core(Q, RING, COMP, picks, SINK, O, a, FREQ, row, pos, h0, s, lane, partial, keyrow);
+}
+
+// Metal 4 NAX BF16 GEMM (Y = X W^T, K multiple of 64): replaces 8-row scalar ds_gemv on router & compressors.
+template <typename YT, int BM, int BN>
+[[kernel]] void ds_nax_bf_gemm(const device bfloat* X [[buffer(0)]], const device bfloat* W [[buffer(1)]],
+                               device YT* Y [[buffer(2)]], constant BfGemmArgs& a [[buffer(3)]],
+                               uint sg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
+  using namespace mpp::tensor_ops;
+  constexpr int SM = BM / 2;
+  constexpr int SN = BN / 2;
+  const int r0 = int(tg.y) * BM, c0 = int(tg.x) * BN;
+  const int tm = int(sg / 2) * SM, tn = int(sg % 2) * SN;
+  const int live_m = clamp(a.rows - (r0 + tm), 0, SM);
+  const int live_n = clamp(a.n - (c0 + tn), 0, SN);
+  if (live_m <= 0 || live_n <= 0) return;
+  tensor<device bfloat, dextents<int, 2>, tensor_inline> tA((device bfloat*)(X + long(r0 + tm) * a.x_stride),
+                                                            dextents<int, 2>(a.k, live_m));
+  tensor<device bfloat, dextents<int, 2>, tensor_inline> tB((device bfloat*)(W + long(c0 + tn) * a.k),
+                                                            dextents<int, 2>(a.k, live_n));
+  constexpr auto d_set = matmul2d_descriptor(SM, SN, 64, false, true, true, matmul2d_descriptor::mode::multiply);
+  constexpr auto d_acc = matmul2d_descriptor(SM, SN, 64, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<d_set, execution_simdgroup> op_set;
+  matmul2d<d_acc, execution_simdgroup> op_acc;
+  auto sA0 = tA.template slice<64, SM>(0, 0);
+  auto sB0 = tB.template slice<64, SN>(0, 0);
+  auto acc = op_set.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(sA0)>,
+                                                                metal::remove_addrspace_t<decltype(sB0)>, float>();
+  for (int k = 0; k < a.k; k += 64) {
+    auto sA = tA.template slice<64, SM>(k, 0);
+    auto sB = tB.template slice<64, SN>(k, 0);
+    if (k == 0) op_set.run(sA, sB, acc); else op_acc.run(sA, sB, acc);
+  }
+  device YT* y_base = Y + long(r0 + tm) * a.y_stride + c0 + tn;
+  TF_UNROLL
+  for (ushort i = 0; i < acc.get_capacity(); i++) {
+    if (acc.is_valid_element(i)) {
+      const auto idx = acc.get_multidimensional_index(i);
+      const int rr = int(idx[1]), cc = int(idx[0]);
+      if (rr < live_m && cc < live_n) y_base[long(rr) * a.y_stride + cc] = YT(acc[i]);
+    }
+  }
+}
+
+template [[host_name("ds_nax_bf_f32_32")]] [[kernel]] decltype(ds_nax_bf_gemm<float, 32, 32>) ds_nax_bf_gemm<float, 32, 32>;
+template [[host_name("ds_nax_bf_f32_64")]] [[kernel]] decltype(ds_nax_bf_gemm<float, 64, 64>) ds_nax_bf_gemm<float, 64, 64>;
+template [[host_name("ds_nax_bf_bf_32")]] [[kernel]] decltype(ds_nax_bf_gemm<bfloat, 32, 32>) ds_nax_bf_gemm<bfloat, 32, 32>;
+template [[host_name("ds_nax_bf_bf_64")]] [[kernel]] decltype(ds_nax_bf_gemm<bfloat, 64, 64>) ds_nax_bf_gemm<bfloat, 64, 64>;
 
 // A check (TF_DS_LAT): 16x32x16 multiply-accumulates alone, on values in registers with no loads or barriers between
 // them: the rate the tensor units themselves take, in bf16 (fp32 sums) and in int8 (int32 sums).

@@ -34,6 +34,7 @@ pub fn markSym(w: *Weights) [2]usize {
             mark(&l.moe.shared.w3, l.moe.shared.w3.n, count);
         }
     };
+    one.mark(&w.head, w.head.n, &n);
     for (&w.layers) |*l| one.block(l, &n);
     if (w.stages) |*stages| for (stages) |*st| {
         one.block(&st.block, &n);
