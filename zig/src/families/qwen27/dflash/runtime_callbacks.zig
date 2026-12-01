@@ -142,10 +142,11 @@ fn rowsOf(b: *Backend, x: op.View, first: u32, rows: u32) !op.View {
 fn lattices(ptr: *anyopaque, epoch: u64, h: op.Head, projected: op.View, c: Config, block: u32, out: []op.Lattice) !void {
     const b = backend(ptr);
     _ = try b.encoder(epoch);
-    if (block < 2 or h.logits.rows != out.len * block or out.len > 16) return error.DraftOperatorShape;
+    const max_batch = @import("execution.zig").max_batch;
+    if (block < 2 or h.logits.rows != out.len * block or out.len > max_batch) return error.DraftOperatorShape;
     // top-k takes one stream's rows a call (at most 16), all before the frame's one wait
-    var heads: [16]op.Head = undefined;
-    var picks: [16]op.View = undefined;
+    var heads: [max_batch]op.Head = undefined;
+    var picks: [max_batch]op.View = undefined;
     for (heads[0..out.len], picks[0..out.len], 0..) |*hs, *pick, s| {
         const first: u32 = @intCast(s * block + 1); // a stream's anchor row drafts nothing
         hs.* = .{ .logits = try rowsOf(b, h.logits, first, block - 1), .token_ids = h.token_ids };

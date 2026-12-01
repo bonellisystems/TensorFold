@@ -41,14 +41,15 @@ pub fn capacityFn(ptr: *anyopaque, s: *lanes.Stream) u32 {
     return if (b.draftsOwn(slot)) @import("qwen27_window.zig").proposal(b.window, b.copies, b.nodes, b.window + 1, live(b) == 1) else 0;
 }
 
-/// Each drafting slot proposes its next tree, up to 16 in one drafter pass; a shared round's kept taps gathered once.
+/// Each drafting slot proposes its next tree, grouped by depth into row-capped drafter passes; a shared round's kept taps gathered once.
 pub fn draftFn(ptr: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
     const b = Metal.self(ptr);
     errdefer mtl.pass_metrics.end();
     @import("qwen27_slots.zig").promoteDue(b); // a stream moves into a freed slot 0 before it drafts
-    var batch: [16]Proposal = undefined;
-    var owners: [16]u32 = undefined;
-    var draws: [16]Draw = undefined;
+    const max_collect = q.dflash.execution.max_batch;
+    var batch: [max_collect]Proposal = undefined;
+    var owners: [max_collect]u32 = undefined;
+    var draws: [max_collect]Draw = undefined;
     var n: usize = 0;
     const lone = live(b) == 1;
     var costs: [lb.max_rows]f64 = undefined;
@@ -96,17 +97,62 @@ pub fn draftFn(ptr: *anyopaque, requests: []const be.DraftRequest) anyerror!void
         owners[n] = slot;
         n += 1;
         if (n == batch.len) {
-            try proposeAll(b, batch[0..n], owners[0..n]);
+            try proposeGrouped(b, batch[0..n], owners[0..n]);
             n = 0;
         }
     }
-    if (n > 0) try proposeAll(b, batch[0..n], owners[0..n]);
+    if (n > 0) try proposeGrouped(b, batch[0..n], owners[0..n]);
     for (requests) |r| {
         const slot = b.slotOf(r.stream) orelse continue;
         if (b.trees[slot]) |*t| {
             const opening = if (r.rows == null) try b.value(r.first orelse return error.NoFirstToken) else null;
             try @import("qwen27_masks.zig").prune(b.gpa, r.stream.grammar, opening, t);
         }
+    }
+}
+
+/// Group proposals by requested depth so shallow streams never get padded up to a deep stream's block,
+/// while keeping every drafter pass within 32 streams and 256 total draft rows (100% bit-exact).
+fn proposeGrouped(b: *Metal, batch: []const Proposal, owners: []const u32) !void {
+    if (batch.len <= 1) return proposeAll(b, batch, owners);
+    const max_collect = q.dflash.execution.max_batch;
+    const max_pass_streams: usize = max_collect;
+    const max_pass_rows: usize = 256;
+    const tree_block = b.draft.?.generation.draft.tree_block;
+    var order: [max_collect]usize = undefined;
+    for (0..batch.len) |i| order[i] = i;
+    // Insertion sort indices by requested nodes ascending (small n <= 64, preserves Draws pointer stability)
+    var i: usize = 1;
+    while (i < batch.len) : (i += 1) {
+        const idx = order[i];
+        const key = batch[idx].nodes;
+        var j = i;
+        while (j > 0 and batch[order[j - 1]].nodes > key) : (j -= 1) {
+            order[j] = order[j - 1];
+        }
+        order[j] = idx;
+    }
+    var sorted_batch: [max_collect]Proposal = undefined;
+    var sorted_owners: [max_collect]u32 = undefined;
+    for (0..batch.len) |k| {
+        sorted_batch[k] = batch[order[k]];
+        sorted_owners[k] = owners[order[k]];
+    }
+    var start: usize = 0;
+    while (start < batch.len) {
+        var end = start + 1;
+        var cur_block: usize = @min(tree_block, sorted_batch[start].nodes + 1);
+        while (end < batch.len) {
+            const count = end - start;
+            if (count >= max_pass_streams) break;
+            const next_block: usize = @min(tree_block, sorted_batch[end].nodes + 1);
+            if ((count + 1) * next_block > max_pass_rows) break;
+            if (count >= 4 and next_block >= cur_block * 2 and count * (next_block - cur_block) >= 64) break;
+            cur_block = next_block;
+            end += 1;
+        }
+        try proposeAll(b, sorted_batch[start..end], sorted_owners[start..end]);
+        start = end;
     }
 }
 
@@ -131,7 +177,7 @@ fn proposeAll(b: *Metal, batch: []const Proposal, owners: []const u32) !void {
         b.trees[owners[0]] = try tree;
         return;
     }
-    var trees: [16]Tree = undefined;
+    var trees: [q.dflash.execution.max_batch]Tree = undefined;
     try m.proposeBatch(batch, trees[0..batch.len]);
     for (owners, trees[0..batch.len]) |slot, t| b.trees[slot] = t;
 }

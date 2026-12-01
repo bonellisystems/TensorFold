@@ -379,7 +379,11 @@ pub const Kernels = struct {
                             k.mm_cache = .{ .enc = e, .x = x, .rows = rows, .k = p.k };
                         }
                         m5am.bindScales(e, xar);
-                        m5am.denseBatch(e, pipes, xqr, sr, qr, yr, rows, 1, strides);
+                        if (rows >= 128) {
+                            m5am.denseBatch128(e, pipes, xqr, sr, qr, yr, rows, 1, strides);
+                        } else {
+                            m5am.denseBatch(e, pipes, xqr, sr, qr, yr, rows, 1, strides);
+                        }
                     } else {
                         if (!cached) {
                             e.barrier();

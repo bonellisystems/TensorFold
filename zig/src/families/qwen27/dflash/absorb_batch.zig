@@ -2,7 +2,7 @@
 const std = @import("std");
 
 /// The most rows one stacked absorb takes; a larger round keeps the per-stream absorb.
-pub const max_rows = 256;
+pub const max_rows = 512;
 
 /// A stream's rows [first, first + rows) of the stacked pass.
 pub const Span = struct { stream: u32, first: u32, rows: u32 };
@@ -28,9 +28,9 @@ test "qwen27 window: absorb batch plan keeps stream order and uneven rows" {
     try std.testing.expectEqualSlices(Span, &.{ .{ .stream = 0, .first = 0, .rows = 3 }, .{ .stream = 2, .first = 3, .rows = 1 }, .{ .stream = 3, .first = 4, .rows = 5 } }, spans);
 }
 
-test "qwen27 window: absorb batch plan declines one stream and more than 256 rows" {
+test "qwen27 window: absorb batch plan declines one stream and more than max_rows" {
     var out: [4]Span = undefined;
     try std.testing.expectEqual(@as(?[]const Span, null), plan(&.{ 0, 7, 0, 0 }, &out));
-    try std.testing.expectEqual(@as(?[]const Span, null), plan(&.{ 200, 57 }, &out));
-    try std.testing.expectEqual(@as(usize, 2), plan(&.{ 200, 56 }, &out).?.len);
+    try std.testing.expectEqual(@as(?[]const Span, null), plan(&.{ 400, 113 }, &out));
+    try std.testing.expectEqual(@as(usize, 2), plan(&.{ 400, 112 }, &out).?.len);
 }

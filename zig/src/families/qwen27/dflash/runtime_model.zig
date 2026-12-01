@@ -207,14 +207,15 @@ pub const Model = struct {
     pub fn loneSelection(nodes: u32) selector.Options {
         return .{ .nodes = nodes, .children = 16 };
     }
-    /// Trees for 2 to 16 streams from one frame: each stream's new taps into its own caches, then one block pass.
+    /// Trees for 2 to 64 streams from one frame: each stream's new taps into its own caches, then one block pass.
     pub fn proposeBatch(m: *Model, entries: []const Proposal, out: []selector.Tree) !void {
+        const max_batch = execution.max_batch;
         const n = entries.len;
-        if (n < 2 or n > 16 or out.len != n or m.tree_block < 2) return error.BadDraftOptions;
+        if (n < 2 or n > max_batch or out.len != n or m.tree_block < 2) return error.BadDraftOptions;
         const c = m.graph.config;
-        var streams: [16]execution.Stream = undefined;
-        var caches: [16][]Cache = undefined;
-        var news: [16]?Fresh = @splat(null);
+        var streams: [max_batch]execution.Stream = undefined;
+        var caches: [max_batch][]Cache = undefined;
+        var news: [max_batch]?Fresh = @splat(null);
         for (entries, 0..) |en, k| {
             if (en.pending >= c.vocab or en.nodes == 0 or en.nodes > max_nodes) return error.BadDraftOptions;
             if (en.context) |x| try m.swap(x);
@@ -238,17 +239,17 @@ pub const Model = struct {
         const ops = m.backend.ops();
         const frame = try ops.vtable.begin(ops.ptr);
         defer ops.vtable.release(ops.ptr, frame);
-        var absorbs: [16]?execution.Absorb = @splat(null);
-        var positions: [16][128]u64 = undefined;
+        var absorbs: [max_batch]?execution.Absorb = @splat(null);
+        var positions: [max_batch][128]u64 = undefined;
         const stride = @as(usize, c.ringWidth()) * 2;
         for (news[0..n], absorbs[0..n], 0..) |f, *a, k| if (f) |x| {
             for (positions[k][0..x.rows], 0..) |*p, i| p.* = x.first + i;
             a.* = .{ .taps = try m.backend.frame.add(.{ .buf = x.ring, .off = @as(usize, x.slot) * stride }, x.rows, c.ringWidth(), c.ringWidth(), .bf16), .positions = positions[k][0..x.rows] };
         };
-        var spans: [16]absorb_batch.Span = undefined;
+        var spans: [max_batch]absorb_batch.Span = undefined;
         var stacked_positions: [absorb_batch.max_rows]u64 = undefined;
         const stacked = if (m.absorb_batch) try m.stackAbsorbs(news[0..n], &spans, &stacked_positions) else null;
-        var lattices: [16]op.Lattice = undefined;
+        var lattices: [max_batch]op.Lattice = undefined;
         try execution.absorbBlocks(ops, &m.graph, m.preparation, frame, absorbs[0..n], stacked, streams[0..n], block, lattices[0..n]);
         if (stacked) |s| {
             m.absorb_batches += 1;
@@ -276,8 +277,8 @@ pub const Model = struct {
         }
     }
     /// The streams' new taps copied into one frame view, in stream order; null keeps the per-stream absorb.
-    fn stackAbsorbs(m: *Model, news: []const ?Fresh, spans: *[16]absorb_batch.Span, positions: *[absorb_batch.max_rows]u64) !?execution.Stacked {
-        var counts: [16]u32 = @splat(0);
+    fn stackAbsorbs(m: *Model, news: []const ?Fresh, spans: *[execution.max_batch]absorb_batch.Span, positions: *[absorb_batch.max_rows]u64) !?execution.Stacked {
+        var counts: [execution.max_batch]u32 = @splat(0);
         for (news, 0..) |f, k| if (f) |x| {
             counts[k] = x.rows;
         };
