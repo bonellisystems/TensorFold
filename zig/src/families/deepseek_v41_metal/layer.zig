@@ -46,7 +46,10 @@ fn attention(x: Enc, layer: usize, l: *const wts.Layer) !void {
     x.linearPair(a.wq_a, a.wkv, s.normed, 0, s.qr, s.kv, rows);
     x.mixNow(); // the boundary's mixes beside the projections, their split beside the norms
     x.rms(s.qr, 0, a.q_norm, s.qr, 0, rows, c.q_rank);
-    for (x.segs) |g| { // each stream's keys to its own ring: side by side
+    if (x.segs.len > 1 and x.segs.len <= @import("forward.zig").max_segs) {
+        x.with();
+        x.kvFinishBatch(s.kv, a.kv_norm, freq, layer, null);
+    } else for (x.segs) |g| { // each stream's keys to its own ring: side by side
         x.with();
         x.of(g).kvFinish(s.kv, a.kv_norm, freq, g.cache.windows[layer]);
     }

@@ -75,6 +75,7 @@ pub const LaneHost = struct {
     admissions: u64 = 0, // jobs admitted so far: each job's `seq`
     memory_lanes: ?usize = null, // lanes the backend had memory for at its last LaneMemory, until a job ends
     warm_quiet: u64 = 0, // ns a warm pass waits for other work before its first chunk (0: none), set by its family
+    burst_wait_ms: u32 = 0, // idle burst coalesce wait (ms) before admitting a solo batchable request (0: off)
     disk: rows_host.Disk = .{}, // the Mac app's questions about kept states, and the disk writer's quiet
     unread_limits: @import("lane_host_backlog.zig").Limits = .{}, // how far a streamed reply's reader may fall behind
     scores: scoring.Queue = .{}, // decisions' label scores waiting for the engine thread (lane_host_score.zig)

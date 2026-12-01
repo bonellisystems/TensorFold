@@ -10,6 +10,9 @@ const Enc = fwd.Enc;
 const Buffer = mtl.Buffer;
 
 const PoolArgs = extern struct { first: i32, ring: i32 };
+const CopyArgs = extern struct { width: i32, ring: i32 };
+const FillPicksArgs = extern struct { rows: i32, ratio: i32, picks: i32 };
+const BatchScoreArgs = extern struct { rows: i32, groups: i32, ratio: i32 };
 const ScoreArgs = extern struct { rows: i32, groups: i32, ratio: i32, first_pos: i32, stride: i32 };
 const KeptArgs = extern struct { rows: i32, groups: i32, ratio: i32, first_pos: i32, block: i32, kept: i32 };
 const BlockArgs = extern struct { rows: i32, groups: i32, block: i32, first_pos: i32, ratio: i32, stride: i32 };
@@ -21,7 +24,7 @@ fn join(x: Enc, first: *bool) void {
 }
 
 /// A KV source's compressor: completed groups pooled or projected, normed, index keys, RoPE'd, fp4 into each cache.
-/// Each step runs for every stream side by side (a stream's rows, groups and caches are its own).
+/// Multi-stream calls compact completed groups across streams into single batched dispatches (100% bit-exact).
 pub fn compress(x: Enc, si: usize, ratio: usize, cp: wts.Compressor, ix: wts.Indexer, freq: Buffer) !void {
     const s = x.s;
     const rows = x.rows;
@@ -31,6 +34,9 @@ pub fn compress(x: Enc, si: usize, ratio: usize, cp: wts.Compressor, ix: wts.Ind
         x.gemv(true, cp.wgate.?, s.normed, 0, c.hidden, s.cscore, 0, rows, c.head_dim, c.hidden, c.head_dim);
     } else {
         x.gemv(false, cp.wkv, s.normed, 0, c.hidden, s.latent, 0, rows, c.head_dim, c.hidden, c.head_dim);
+    }
+    if (x.segs.len > 1 and x.segs.len <= fwd.max_segs) {
+        return compressBatch(x, si, ratio, cp, ix, freq);
     }
     const hd = c.head_dim * 2;
     const kd = c.index_dim * 2;
@@ -115,12 +121,126 @@ pub fn compress(x: Enc, si: usize, ratio: usize, cp: wts.Compressor, ix: wts.Ind
     }
 }
 
+/// Batched multi-stream compressor tail: 1 dispatch per step across all streams (replaces 6*N + 3*N tiny dispatches).
+fn compressBatch(x: Enc, si: usize, ratio: usize, cp: wts.Compressor, ix: wts.Indexer, freq: Buffer) !void {
+    const s = x.s;
+    const rows = x.rows;
+    const n_segs = x.segs.len;
+    const gpos = s.gpos[si].slice(i32, rows);
+    const gidx = s.gidx[si].slice(i32, rows);
+    const gseg = s.gseg[si].slice(u8, rows);
+    var total_groups: usize = 0;
+    for (x.segs, 0..) |g, seg_i| {
+        const v = x.of(g);
+        const span = fwd.completed(v.base, v.rows, ratio);
+        if (span[1] > g.cache.sources[si].groups) return error.DeepseekCacheFull;
+        const n = span[1] - span[0];
+        for (0..n) |j| {
+            const grp = span[0] + j;
+            gidx[total_groups] = @intCast(grp);
+            gpos[total_groups] = @intCast(grp * ratio);
+            gseg[total_groups] = @intCast(seg_i);
+            total_groups += 1;
+        }
+    }
+    if (ratio > 1) {
+        var kv_ptrs: [fwd.max_segs]u64 = undefined;
+        var sc_ptrs: [fwd.max_segs]u64 = undefined;
+        var kv_ids: [fwd.max_segs]mtl.objc.Id = undefined;
+        var sc_ids: [fwd.max_segs]mtl.objc.Id = undefined;
+        for (x.segs, 0..) |g, i| {
+            const pk = g.cache.proj_kv[si].?;
+            const ps = g.cache.proj_score[si].?;
+            kv_ptrs[i] = pk.gpuAddress();
+            sc_ptrs[i] = ps.gpuAddress();
+            kv_ids[i] = pk.id;
+            sc_ids[i] = ps.id;
+        }
+        x.ep.*.useResources(kv_ids[0..n_segs], mtl.ResourceUsage.read | mtl.ResourceUsage.write);
+        x.ep.*.useResources(sc_ids[0..n_segs], mtl.ResourceUsage.read | mtl.ResourceUsage.write);
+        x.pipe("ds_put_rows_f32_batch");
+        x.buf(s.cproj, 0, 0);
+        x.buf(s.pos, 0, 1);
+        x.ep.*.setBytes(std.mem.sliceAsBytes(kv_ptrs[0..n_segs]), 2);
+        x.buf(s.row_seg, 0, 3);
+        x.args(CopyArgs{ .width = c.head_dim, .ring = st.ring }, 4);
+        x.threads(.{ c.head_dim, rows, 1 }, .{ 256, 1, 1 });
+        x.with();
+        x.pipe("ds_put_rows_f32_batch");
+        x.buf(s.cscore, 0, 0);
+        x.buf(s.pos, 0, 1);
+        x.ep.*.setBytes(std.mem.sliceAsBytes(sc_ptrs[0..n_segs]), 2);
+        x.buf(s.row_seg, 0, 3);
+        x.args(CopyArgs{ .width = c.head_dim, .ring = st.ring }, 4);
+        x.threads(.{ c.head_dim, rows, 1 }, .{ 256, 1, 1 });
+        if (total_groups == 0) return;
+        x.pipe("ds_pool2_batch");
+        x.ep.*.setBytes(std.mem.sliceAsBytes(kv_ptrs[0..n_segs]), 0);
+        x.ep.*.setBytes(std.mem.sliceAsBytes(sc_ptrs[0..n_segs]), 1);
+        x.buf(s.gidx[si], 0, 2);
+        x.buf(s.gseg[si], 0, 3);
+        x.buf(s.latent, 0, 4);
+        x.args(@as(i32, st.ring), 5);
+        x.threads(.{ c.head_dim, total_groups, 1 }, .{ 256, 1, 1 });
+    }
+    if (total_groups == 0) return;
+    x.rms(s.latent, 0, cp.norm, s.latent, 0, total_groups, c.head_dim);
+    x.gemv(false, ix.wk.?, s.latent, 0, c.head_dim, s.ik, 0, total_groups, c.index_dim, c.head_dim, c.index_dim);
+    x.rms(s.ik, 0, ix.k_norm.?, s.ik, 0, total_groups, c.index_dim);
+    x.with();
+    x.rope(s.latent, total_groups, 1, c.head_dim, s.gpos[si], freq, false);
+    x.rope(s.ik, total_groups, 1, c.index_dim, s.gpos[si], freq, false);
+    x.with();
+    x.fp4(s.latent, total_groups, c.head_dim, true);
+    var lat_ptrs: [fwd.max_segs]u64 = undefined;
+    var key_ptrs: [fwd.max_segs]u64 = undefined;
+    var lat_ids: [fwd.max_segs]mtl.objc.Id = undefined;
+    var key_ids: [fwd.max_segs]mtl.objc.Id = undefined;
+    for (x.segs, 0..) |g, i| {
+        const src = &g.cache.sources[si];
+        lat_ptrs[i] = src.latents.gpuAddress();
+        key_ptrs[i] = src.keys.gpuAddress();
+        lat_ids[i] = src.latents.id;
+        key_ids[i] = src.keys.id;
+    }
+    x.ep.*.useResources(lat_ids[0..n_segs], mtl.ResourceUsage.write);
+    x.ep.*.useResources(key_ids[0..n_segs], mtl.ResourceUsage.write);
+    x.fp4(s.ik, total_groups, c.index_dim, false);
+    x.with();
+    x.pipe("ds_put_rows_batch");
+    x.buf(s.latent, 0, 0);
+    x.buf(s.gidx[si], 0, 1);
+    x.ep.*.setBytes(std.mem.sliceAsBytes(lat_ptrs[0..n_segs]), 2);
+    x.buf(s.gseg[si], 0, 3);
+    x.args(CopyArgs{ .width = c.head_dim, .ring = 0 }, 4);
+    x.threads(.{ c.head_dim, total_groups, 1 }, .{ 256, 1, 1 });
+    x.pipe("ds_put_rows_batch");
+    x.buf(s.ik, 0, 0);
+    x.buf(s.gidx[si], 0, 1);
+    x.ep.*.setBytes(std.mem.sliceAsBytes(key_ptrs[0..n_segs]), 2);
+    x.buf(s.gseg[si], 0, 3);
+    x.args(CopyArgs{ .width = c.index_dim, .ring = 0 }, 4);
+    x.threads(.{ c.index_dim, total_groups, 1 }, .{ c.index_dim, 1, 1 });
+}
+
 /// An index source's picks: scores over visible keys, each row's 512 best in key order. Several streams' windows
 /// take each step side by side, each stream's scores in its own stretch of the buffer; rows that do not fit together
 /// (a prompt chunk's) go in slices.
 pub fn index(x: Enc, si: usize, layer: usize, ratio: usize, ix: wts.Indexer, freq: Buffer) !void {
     const s = x.s;
     const rows = x.rows;
+    // Bit-exact short-context fast path: when every stream has <= 512 keys, top-k is simply 0..vis-1, -1...
+    const all_short = for (x.segs) |g| {
+        if ((g.cache.len + g.tokens.len) / ratio > st.picks) break false;
+    } else true;
+    if (all_short) {
+        x.pipe("ds_fill_picks");
+        x.buf(s.pos, 0, 0);
+        x.buf(s.picks, 0, 1);
+        x.args(FillPicksArgs{ .rows = @intCast(rows), .ratio = @intCast(ratio), .picks = st.picks }, 2);
+        x.threads(.{ st.picks, rows, 1 }, .{ 256, 1, 1 });
+        return;
+    }
     x.linear(ix.wq_b, s.qr, 0, s.iq, 0, rows);
     x.with();
     x.gemv(false, ix.weights_proj, s.normed, 0, c.hidden, s.iw, 0, rows, c.index_heads, c.hidden, c.index_heads);
@@ -132,16 +252,49 @@ pub fn index(x: Enc, si: usize, layer: usize, ratio: usize, ix: wts.Indexer, fre
     x.threads(.{ rows * c.index_heads, 1, 1 }, .{ 256, 1, 1 });
     x.fp4(s.iq, rows, c.index_heads * c.index_dim, false);
     // each stream's stretch of the scores (bf16 [rows, keys]) and of the block maxima (f32 [rows, keys / 8 + 1])
+    const kept_cap = c.candidate_blocks * c.candidate_block;
+    var max_groups: usize = 0;
+    for (x.segs) |g| {
+        const v = x.of(g);
+        max_groups = @max(max_groups, (v.base + v.rows) / ratio);
+    }
+    // Single-dispatch multi-stream batched indexer for mid-context (512 < max_groups <= 16384): 100% bit-exact.
+    if (x.segs.len > 1 and x.segs.len <= fwd.max_segs and max_groups <= kept_cap and rows * max_groups * 2 <= s.score_bytes) {
+        var key_ptrs: [fwd.max_segs]u64 = undefined;
+        var key_ids: [fwd.max_segs]mtl.objc.Id = undefined;
+        for (x.segs, 0..) |g, i| {
+            const kb = g.cache.sources[si].keys;
+            key_ptrs[i] = kb.gpuAddress();
+            key_ids[i] = kb.id;
+        }
+        x.ep.*.useResources(key_ids[0..x.segs.len], mtl.ResourceUsage.read);
+        x.pipe("ds_index_scores_batch");
+        x.buf(s.iq, 0, 0);
+        x.buf(s.iw, 0, 1);
+        x.ep.*.setBytes(std.mem.sliceAsBytes(key_ptrs[0..x.segs.len]), 2);
+        x.buf(s.row_seg, 0, 3);
+        x.buf(s.pos, 0, 4);
+        x.buf(s.scores, 0, 5);
+        x.args(BatchScoreArgs{ .rows = @intCast(rows), .groups = @intCast(max_groups), .ratio = @intCast(ratio) }, 6);
+        x.threads(.{ rows * 32, (max_groups + 15) / 16, 1 }, .{ @as(usize, @min(rows, 8)) * 32, 1, 1 });
+        x.pipe("ds_topk_bf");
+        x.buf(s.scores, 0, 0);
+        x.buf(s.picks, 0, 1);
+        x.args(TopkArgs{ .n = @intCast(max_groups), .k = st.picks, .stride = @intCast(max_groups) }, 2);
+        x.groups(.{ rows, 1, 1 }, .{ 1024, 1, 1 });
+        return;
+    }
     var at: [fwd.max_segs][2]usize = undefined;
     var scores: usize = 0;
     var blocks: usize = 0;
     for (x.segs, at[0..x.segs.len]) |g, *o| {
         const v = x.of(g);
         const groups = (v.base + v.rows) / ratio;
-        const keys = if (layer > c.candidate_source) c.candidate_blocks * c.candidate_block else groups;
+        const keys = if (groups <= st.picks) 0 else if (layer > c.candidate_source and groups > kept_cap) kept_cap else groups;
+        const blk_keys = if (layer == c.candidate_source and groups > kept_cap) groups else 0;
         o.* = .{ scores, blocks };
         scores += std.mem.alignForward(usize, v.rows * keys * 2, 16);
-        blocks += std.mem.alignForward(usize, v.rows * (keys / c.candidate_block + 1) * 4, 16);
+        blocks += if (blk_keys > 0) std.mem.alignForward(usize, v.rows * (blk_keys / c.candidate_block + 1) * 4, 16) else 0;
     }
     if (x.segs.len < 2 or scores > s.score_bytes or blocks > s.blocks.length()) {
         for (x.segs) |g| {
@@ -167,20 +320,22 @@ fn indexOne(x: Enc, src: *const st.Source, layer: usize, ratio: usize, at: [2]us
     const s = x.s;
     const rows = x.rows;
     const groups = (x.base + rows) / ratio;
-    if (groups == 0) {
+    const kept_cap = c.candidate_blocks * c.candidate_block;
+    if (groups <= st.picks) {
         if (step != 0) return;
-        x.pipe("ds_topk_bf");
-        x.buf(s.scores, at[0], 0);
+        x.pipe("ds_fill_picks");
+        x.at(s.pos, 4, 0);
         x.at(s.picks, st.picks * 4, 1);
-        x.args(TopkArgs{ .n = 0, .k = st.picks, .stride = 1 }, 2);
+        x.args(FillPicksArgs{ .rows = @intCast(rows), .ratio = @intCast(ratio), .picks = st.picks }, 2);
         if (whole) |w| join(w, first);
-        x.groups(.{ rows, 1, 1 }, .{ 1024, 1, 1 });
+        x.threads(.{ st.picks, rows, 1 }, .{ 256, 1, 1 });
         return;
     }
-    if (layer > c.candidate_source) return indexKept(x, src, groups, ratio, at, step, whole, first);
+    if (layer > c.candidate_source and groups > kept_cap) return indexKept(x, src, groups, ratio, at, step, whole, first);
     std.debug.assert(s.score_bytes > 0);
     if (whole == null and step != 0) return; // in slices: every step of a slice at step 0
     const slice = if (whole != null) rows else @max(1, @min(rows, s.score_bytes / 2 / groups));
+    const need_keep = layer == c.candidate_source and groups > kept_cap;
     var r0: usize = 0;
     while (r0 < rows) : (r0 += slice) {
         const n = @min(slice, rows - r0);
@@ -207,7 +362,7 @@ fn indexOne(x: Enc, src: *const st.Source, layer: usize, ratio: usize, at: [2]us
                 x.threads(.{ row_tiles * 32, (groups + tile[1] - 1) / tile[1], 1 }, .{ @as(usize, @min(row_tiles, 8)) * 32, 1, 1 });
             }
         }
-        if (layer == c.candidate_source and (whole == null or step == 1)) {
+        if (need_keep and (whole == null or step == 1)) {
             x.pipe("ds_block_max");
             x.buf(s.scores, at[0], 0);
             x.buf(s.blocks, at[1], 1);
@@ -215,7 +370,7 @@ fn indexOne(x: Enc, src: *const st.Source, layer: usize, ratio: usize, at: [2]us
             if (whole) |w| join(w, first);
             x.threads(.{ nb, n, 1 }, .{ @min(nb, 256), 1, 1 });
         }
-        if (layer == c.candidate_source and (whole == null or step == 2)) {
+        if (need_keep and (whole == null or step == 2)) {
             x.pipe("ds_topk");
             x.buf(s.blocks, at[1], 0);
             x.buf(s.keep, r * c.candidate_blocks * 4, 1);

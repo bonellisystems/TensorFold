@@ -38,7 +38,7 @@ fn addNoted(e: *Engine, s: *Stream, hook: ?be.Committed, done: ?*bool) !void {
 pub const Reach = enum { rule, head };
 
 /// Streams a backend prefills in one pass at most.
-pub const max_together = 64;
+pub const max_together = 128;
 
 /// `add` for several streams, in one pass when the backend takes them; `errs[i]`: its error; `done[i]`: its prompt ran.
 pub fn addStreams(e: *Engine, ss: []const *Stream, errs: []?anyerror, done: []bool) void {

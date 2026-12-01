@@ -73,11 +73,16 @@ inline const device bfloat* key_at(const device bfloat* RING, const device bfloa
 }
 
 // Core attention body shared by single-stream `ds_attend_nax` and batched `ds_attend_nax_batch`.
+// 8 simdgroups (256 threads) handle 32 heads (2 x 16-head subgroups x 4 x 128-dim slices) per TG,
+// sharing `keyrow` and L1 cache across both head subgroups (2x less L2/DRAM K/V reads, 100% bit-exact).
 inline void ds_attend_nax_core(const device bfloat* Q, const device bfloat* RING, const device bfloat* COMP,
                                const device int* picks, const device float* SINK, device bfloat* O,
-                               constant AttnArgs& a, const device float* FREQ, int row, int pos, int h0,
-                               uint s, uint lane, threadgroup float (&partial)[4][32][16], threadgroup int (&keyrow)[BLOCK]) {
-  const int d0 = int(s) * SLICE;
+                               constant AttnArgs& a, const device float* FREQ, int row, int pos, int h0_32,
+                               uint s, uint lane, threadgroup float (&partial)[2][4][32][16], threadgroup int (&keyrow)[BLOCK]) {
+  const uint sh = s >> 2;
+  const uint sd = s & 3u;
+  const int h0 = h0_32 + int(sh) * GROUP;
+  const int d0 = int(sd) * SLICE;
   const int nwin = min(a.window, pos + 1), nkeys = nwin + a.picks;
   const short2 home = frag_home(ushort(lane));
 #if defined(AT_FAST_EXP)
@@ -104,6 +109,7 @@ inline void ds_attend_nax_core(const device bfloat* Q, const device bfloat* RING
       keyrow[lane] = k;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (keyrow[0] == -1) break;
     frag<float> lo_s = frag<float>(0), hi_s = frag<float>(0);
     const device bfloat* kr[4];
     TF_UNROLL
@@ -122,14 +128,14 @@ inline void ds_attend_nax_core(const device bfloat* Q, const device bfloat* RING
     }
     TF_UNROLL
     for (short e = 0; e < 8; e++) {
-      partial[s][lane][e] = lo_s[e];
-      partial[s][lane][8 + e] = hi_s[e];
+      partial[sh][sd][lane][e] = lo_s[e];
+      partial[sh][sd][lane][8 + e] = hi_s[e];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float sc[16];
     TF_UNROLL
     for (short i = 0; i < 16; i++) {
-      const float v = ((partial[0][lane][i] + partial[1][lane][i]) + partial[2][lane][i]) + partial[3][lane][i];
+      const float v = ((partial[sh][0][lane][i] + partial[sh][1][lane][i]) + partial[sh][2][lane][i]) + partial[sh][3][lane][i];
       sc[i] = keyrow[(i < 8 ? 0 : 16) + p_col(i & 7, home)] != -1 ? v * sc_scale : NO_SCORE;
     }
     float factor[2];
@@ -223,31 +229,31 @@ inline void ds_attend_nax_core(const device bfloat* Q, const device bfloat* RING
   }
 }
 
-// out [rows, 64, 512]: a threadgroup (4 simdgroups of 128 dims) a (16 heads, row), over its window then its picks.
+// out [rows, 64, 512]: a threadgroup (8 simdgroups = 2 x 16 heads x 4 x 128 dims) a (32 heads, row), over its window then its picks.
 [[kernel]] void ds_attend_nax(const device bfloat* Q [[buffer(0)]], const device bfloat* RING [[buffer(1)]],
                               const device bfloat* COMP [[buffer(2)]], const device int* PICKS [[buffer(3)]],
                               const device float* SINK [[buffer(4)]], device bfloat* O [[buffer(5)]],
                               constant AttnArgs& a [[buffer(6)]], const device float* FREQ [[buffer(7)]],
                               uint s [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
                               uint2 tg [[threadgroup_position_in_grid]]) {
-  threadgroup float partial[4][32][16];
+  threadgroup float partial[2][4][32][16];
   threadgroup int keyrow[BLOCK];
-  const int row = int(tg.y), h0 = int(tg.x) * GROUP;
+  const int row = int(tg.y), h0 = int(tg.x) * 32;
   const int pos = a.first_pos + row;
   const device int* picks = PICKS + long(row) * a.picks;
   ds_attend_nax_core(Q, RING, COMP, picks, SINK, O, a, FREQ, row, pos, h0, s, lane, partial, keyrow);
 }
 
-// Single-dispatch multi-stream NAX attention (replaces 64 per-stream dispatches per layer + separate RoPE + FP8).
+// Single-dispatch multi-stream NAX attention (replaces 64-128 per-stream dispatches per layer + separate RoPE + FP8).
 [[kernel]] void ds_attend_nax_batch(const device bfloat* Q [[buffer(0)]], const device int* PICKS [[buffer(1)]],
                                     const device float* SINK [[buffer(2)]], device bfloat* O [[buffer(3)]],
                                     constant AttnArgs& a [[buffer(4)]], const device float* FREQ [[buffer(5)]],
-                                    constant AttnBatchSeg* SEGS [[buffer(6)]], constant uchar* ROW_SEG [[buffer(7)]],
+                                    const device AttnBatchSeg* SEGS [[buffer(6)]], const device uchar* ROW_SEG [[buffer(7)]],
                                     uint s [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
                                     uint2 tg [[threadgroup_position_in_grid]]) {
-  threadgroup float partial[4][32][16];
+  threadgroup float partial[2][4][32][16];
   threadgroup int keyrow[BLOCK];
-  const int row = int(tg.y), h0 = int(tg.x) * GROUP;
+  const int row = int(tg.y), h0 = int(tg.x) * 32;
   const AttnBatchSeg seg = SEGS[ROW_SEG[row]];
   const int local_row = row - seg.r0;
   const int pos = seg.win_end >= 0 ? seg.win_end : (seg.first_pos + local_row);

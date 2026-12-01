@@ -22,6 +22,8 @@ pub const names = [_][:0]const u8{
     "ds_argmax",            "ds_take_rows",    "ds_copy_rows",     "ds_iota",
     "ds_markov_batch",      "ds_markov_pick_batch", "ds_route_prune", "ds_zero_skipped",
     "ds_attend_split_batch", "ds_attend_merge_batch", "ds_rope_fp8",
+    "ds_fill_picks",        "ds_kv_finish_batch",   "ds_put_rows_batch", "ds_put_rows_f32_batch",
+    "ds_pool2_batch",       "ds_index_scores_batch",
 };
 
 /// A prompt chunk's routed experts in int8 (x a 32 columns and the codes as int8, int32 sums); set before loading.
@@ -139,7 +141,11 @@ pub fn checkTwins(self: *Kernels, device: mtl.Device, mats: []const row.Weights)
     for (mats) |w| {
         if (!tiled(w)) continue;
         const m = row.simd_bits.Matrix{ .w = w.w, .w_off = w.w_off, .scales = w.scales, .s_off = w.s_off, .biases = w.biases, .b_off = w.b_off };
-        if (try row.simd_bits.twinExact(t, device, w.bits, m, w.n, w.k)) continue;
+        if (try row.simd_bits.twinExact(t, device, w.bits, m, w.n, w.k)) {
+            // Pre-warm RT=2 (9..15 rows) tile pipeline at load so live bursts/drains never compile shaders.
+            _ = row.simd_bits.call(t, w.bits, w.n, w.k, 10, w.n, false) catch {};
+            continue;
+        }
         std.log.warn("deepseek_v41: the scalar twin differs from the tiles at [{d}, {d}] of {d} bits; windows keep the row kernels", .{ w.n, w.k, w.bits });
         t.deinit();
         self.tiles = null;

@@ -6,8 +6,10 @@ const opts = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
 
 /// Window ring rows a layer: the 128-key window behind the longest call's rows.
 pub const ring = 4096;
-/// Rows a forward takes at most (a prompt chunk).
+/// Rows a single-stream forward takes at most (a prompt chunk).
 pub const max_rows = ring - c.window;
+/// Total rows a multi-prompt burst (`manyPrompts`) takes in one pass across streams.
+pub const max_batch_rows = 8192;
 /// Compressed picks a row: the indexer's top-k.
 pub const picks = c.index_topk;
 /// Rows that take the split attention (decode, windows, drafts), and its 16-key chunks a row.
@@ -154,6 +156,8 @@ pub const Prepared = struct { cache: *Cache, base: usize, n: usize, hash: u64, s
 pub const Scratch = struct {
     memory: Storage,
     rows: usize,
+    /// Logit rows held by `logits` (`<= rows`: `.all` decode windows & `.lasts` bursts need far fewer than `max_batch_rows`).
+    logit_rows: usize,
     /// The bytes of `scores`: score_budget, or 0 in the draft head's scratch (it runs no indexer).
     score_bytes: usize,
     ids: mtl.Buffer,
@@ -221,9 +225,14 @@ pub const Scratch = struct {
     engram_set: u8,
     /// A chunk gathered ahead into the other set (forward.runChunk), or null.
     prepared: ?Prepared,
-    /// Groups this call completes, a buffer a source (host-written as it encodes): positions and cache rows.
+    /// Groups this call completes, a buffer a source (host-written as it encodes): positions, cache rows, stream ids.
     gpos: [c.kv_sources.len]mtl.Buffer,
     gidx: [c.kv_sources.len]mtl.Buffer,
+    gseg: [c.kv_sources.len]mtl.Buffer,
+    /// Stream index (u8) for each scratch row, filled once per multi-stream forward or draft round.
+    row_seg: mtl.Buffer,
+    /// Per-layer batched attention segment descriptors ([c.layers][max_segs]AttnBatchSeg, 32 B each).
+    attn_segs: mtl.Buffer,
     engram_kv: mtl.Buffer,
     logits: mtl.Buffer,
     /// DSpark: target layers' stream means and conditioning rows; a draft call's ids, own-key picks, argmax parts.
@@ -258,6 +267,7 @@ pub const Scratch = struct {
         out.memory = .{ .gpa = gpa, .device = device };
         errdefer out.memory.deinit();
         out.rows = rows;
+        out.logit_rows = @min(rows, max_rows);
         out.score_bytes = score_bytes;
         const m = &out.memory;
         const slots = rows * c.topk;
@@ -320,12 +330,15 @@ pub const Scratch = struct {
         };
         out.engram_set = 0;
         out.prepared = null;
-        for (&out.gpos, &out.gidx) |*p, *g| {
+        for (&out.gpos, &out.gidx, &out.gseg) |*p, *g, *gs| {
             p.* = try m.alloc(rows * 4);
             g.* = try m.alloc(rows * 4);
+            gs.* = try m.alloc(rows);
         }
+        out.row_seg = try m.alloc(rows);
+        out.attn_segs = try m.alloc(c.layers * @import("forward.zig").max_segs * 32);
         out.engram_kv = try m.alloc(rows * (c.hc + 1) * c.hidden * 2);
-        out.logits = try m.alloc(rows * c.vocab * 2);
+        out.logits = try m.alloc(out.logit_rows * c.vocab * 2);
         out.mh = try m.alloc(rows * c.draft_targets.len * c.hidden * 2);
         out.img = try m.alloc(rows * 4);
         out.img_code = try m.alloc(rows * 4);

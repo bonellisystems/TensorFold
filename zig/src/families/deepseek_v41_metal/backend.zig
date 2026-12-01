@@ -18,7 +18,7 @@ const rowp = @import("m5_row_projection.zig");
 /// TF_DS_PASSES: each prompt chunk's rows and ms, logged.
 var log_passes = false;
 /// `chunk`: a lone stream's prompt rows a call (the scratch); `shared_chunk`: its rows a call beside other streams.
-pub const Options = struct { capacity: usize, chunk: usize = 1024, shared_chunk: usize = 1024 };
+pub const Options = struct { capacity: usize, chunk: usize = 1024, shared_chunk: usize = 1024, lanes: usize = max_streams };
 
 /// The widest window: the pending row and the head's drafts (seven a pass at most).
 pub const window_rows = 1 + c.draft_rows;
@@ -29,7 +29,7 @@ pub const wide_window = 64;
 /// Window widths timed at load past the head's own (the costs between them are read off these).
 const copy_widths = [_]usize{ 12, exact_window, 16, 24, 32, 48, wide_window };
 /// Streams a shared forward takes at most.
-pub const max_streams = 64;
+pub const max_streams = 128;
 /// Shared forwards timed at load: streams and their total rows, split evenly over the streams.
 /// Prompts of at most this many tokens go several in one pass when they arrive together (TF_DS_NO_BATCH_PROMPTS: off).
 const many_rows = 1024;
@@ -53,12 +53,13 @@ var relax_solo_only: bool = false;
 /// DeepSeek-V4.1 DSML marker token (`｜DSML｜`) & special token boundary for DSML_EXACT guard.
 const dsml_token_id: u32 = 128825;
 const special_hi_min: u32 = 128799;
-const shared_runs = [_][2]usize{ .{ 4, 8 }, .{ 4, 12 }, .{ 4, 16 }, .{ 4, 24 }, .{ 8, 32 }, .{ 8, 48 }, .{ 16, 64 }, .{ 16, 96 }, .{ 32, 128 }, .{ 32, 192 }, .{ 64, 256 }, .{ 64, 384 } };
+const shared_runs = [_][2]usize{ .{ 4, 8 }, .{ 4, 12 }, .{ 4, 16 }, .{ 4, 24 }, .{ 8, 32 }, .{ 8, 48 }, .{ 16, 64 }, .{ 16, 96 }, .{ 32, 128 }, .{ 32, 192 }, .{ 64, 256 }, .{ 64, 384 }, .{ 96, 384 }, .{ 96, 576 }, .{ 128, 512 } };
 
 pub const Metal = struct {
     gpa: std.mem.Allocator,
     model: *Model,
     options: Options,
+    max_lanes: usize,
     scratch: st.Scratch,
     /// The draft head's own scratch (a draft round runs between a window and the next).
     drafts: ?st.Scratch,
@@ -67,6 +68,7 @@ pub const Metal = struct {
     costs: [window_rows + copy_widths.len]lanes.config.Cost = undefined,
     costs_n: usize = 0,
     shared: [shared_runs.len]lanes.config.Cost = undefined,
+    shared_n: usize = 0,
     draft_ms: f64 = 0,
     /// Prompt passes under way, a chunk a `prefillStepFn` call.
     fills: std.AutoHashMapUnmanaged(*lanes.Stream, Fill) = .empty,
@@ -111,7 +113,9 @@ pub const Metal = struct {
     pub fn init(gpa: std.mem.Allocator, model: *Model, options: Options) !*Metal {
         const out = try gpa.create(Metal);
         errdefer gpa.destroy(out);
-        out.* = .{ .gpa = gpa, .model = model, .options = options, .scratch = try st.Scratch.init(gpa, model.device, @min(options.chunk, st.max_rows)), .drafts = null };
+        const max_lanes: usize = @max(@as(usize, 1), @min(options.lanes, max_streams));
+        const scratch_rows = if (options.chunk >= st.max_rows) st.max_batch_rows else options.chunk;
+        out.* = .{ .gpa = gpa, .model = model, .options = options, .max_lanes = max_lanes, .scratch = try st.Scratch.init(gpa, model.device, scratch_rows), .drafts = null };
         errdefer out.scratch.deinit();
         if (std.c.getenv("TF_DS_GROUP")) |v| {
             fwd.group_experts = true;
@@ -202,13 +206,16 @@ pub const Metal = struct {
             if (relax_tgap > 0.0) std.log.info("deepseek_v41: TF_DS_RELAX on (lossy): tgap={d:.3}, norep={d}, solo_only={}", .{ relax_tgap, relax_norep, relax_solo_only });
         }
         if (std.c.getenv("TF_DS_DSML_EXACT")) |v| fwd.dsml_exact = !std.mem.eql(u8, std.mem.span(v), "0");
+        if (std.c.getenv("TF_DS_DENSE128_MIN")) |v| fwd.dense128_min = std.fmt.parseInt(usize, std.mem.span(v), 10) catch fwd.dense128_min;
+        if (std.c.getenv("TF_DS_ATTEND_NAX_MIN")) |v| fwd.attend_nax_min = std.fmt.parseInt(usize, std.mem.span(v), 10) catch fwd.attend_nax_min;
         if (std.c.getenv("TF_DS_WIDE_DRAFT_ROWS")) |v| fwd.wide_draft_rows = std.fmt.parseInt(usize, std.mem.span(v), 10) catch fwd.wide_draft_rows;
         if (std.c.getenv("TF_DS_LONG_AFTER")) |v| long_after = std.fmt.parseInt(usize, std.mem.span(v), 10) catch long_after;
         if (std.c.getenv("TF_DS_NO_LEAN") != null) rowp.lean_pairs = false;
         if (std.c.getenv("TF_DS_HYBRID_SINGLE")) |v| fwd.hybrid_single = std.fmt.parseInt(i32, std.mem.span(v), 10) catch 0;
         if (std.c.getenv("TF_DS_SPLIT_STEP_US")) |v| fwd.step_us = std.fmt.parseFloat(f64, std.mem.span(v)) catch fwd.step_us;
         if (model.weights.stages != null) {
-            out.drafts = try st.Scratch.initDraft(gpa, model.device, max_streams * c.draft_rows);
+            out.drafts = try st.Scratch.initDraft(gpa, model.device, @max(@as(usize, 16), max_lanes) * c.draft_rows);
+            errdefer if (out.drafts) |*d| d.deinit();
             try out.time();
         }
         return out;
@@ -256,9 +263,9 @@ pub const Metal = struct {
             .mtp_step_ms = self.draft_ms / c.draft_block,
             .plain_guard = if (std.c.getenv("TF_DS_PLAIN_GUARD")) |v| v[0] != '0' else false,
             .hidden_rows = true,
-            .batch_rows = max_streams * window_rows,
-            .max_streams = max_streams,
-            .shared_costs = &self.shared,
+            .batch_rows = @intCast(self.max_lanes * window_rows),
+            .max_streams = @intCast(self.max_lanes),
+            .shared_costs = self.shared[0..self.shared_n],
             .draft_streams = true, // a shared round's streams draft in one batch (forward.draftMany)
             .draft_probabilities = conf_mode != 0,
             .streams_exact = true,
@@ -315,19 +322,36 @@ pub const Metal = struct {
             long = @min(long, now() - t0);
         }
         std.log.info("deepseek_v41: a draft round of {d} rows {d:.1} ms, of {d} rows {d:.1} ms", .{ c.draft_block, best, c.draft_rows, long });
+        const n_caches = @max(16, self.max_lanes);
         var more: [max_streams - 1]st.Cache = undefined;
         var made: usize = 0;
         defer for (more[0..made]) |*m| m.deinit();
-        for (&more) |*m| {
+        for (more[0 .. n_caches - 1]) |*m| {
             m.* = try st.Cache.initWith(self.gpa, self.model.device, 512, true);
             made += 1;
-            try fwd.run(self.model, &self.scratch, m, &ids, .last, null);
+        }
+        {
+            const per_pass = @max(1, @min(16, self.scratch.rows / ids.len));
+            var k0: usize = 0;
+            while (k0 < made) {
+                const k1 = @min(made, k0 + per_pass);
+                if (k1 - k0 >= 2) {
+                    var psegs: [16]fwd.Seg = undefined;
+                    for (k0..k1, 0..) |ki, j| psegs[j] = .{ .cache = &more[ki], .tokens = &ids, .r0 = j * ids.len };
+                    try fwd.manyPrompts(self.model, &self.scratch, psegs[0 .. k1 - k0]);
+                } else {
+                    try fwd.run(self.model, &self.scratch, &more[k0], &ids, .last, null);
+                }
+                k0 = k1;
+            }
         }
         var caches: [max_streams]*st.Cache = undefined;
         caches[0] = &cache;
-        for (caches[1..], &more) |*cc, *m| cc.* = m;
-        for (&self.shared, shared_runs) |*cost, run| {
+        for (caches[1..n_caches], more[0 .. n_caches - 1]) |*cc, *m| cc.* = m;
+        self.shared_n = 0;
+        for (shared_runs) |run| {
             const n = run[0];
+            if (n > n_caches) continue;
             const each = run[1] / n;
             var segs: [max_streams]fwd.Seg = undefined;
             for (segs[0..n], caches[0..n], 0..) |*g, cc, k| g.* = .{ .cache = cc, .tokens = ids[(k * 7) % 240 ..][0..each], .r0 = k * each }; // each stream its own tokens (its own experts)
@@ -339,14 +363,16 @@ pub const Metal = struct {
                 for (caches[0..n]) |cc| cc.len = base;
             }
             const went_wide = fwd.wide and n >= fwd.wide_streams and run[1] >= fwd.wide_rows;
-            cost.* = .{ .width = @intCast(run[1]), .ms = if (went_wide) best * fwd.wide_real else best };
+            self.shared[self.shared_n] = .{ .width = @intCast(run[1]), .ms = if (went_wide) best * fwd.wide_real else best };
+            self.shared_n += 1;
             if (self.stat.on) std.log.info("deepseek_v41: a shared round of {d} streams, {d} rows: {d:.1} ms{s}", .{ n, run[1], best, if (went_wide) " (wide)" else "" });
         }
         { // every stream's draft round in one batch
             var outs: [max_streams][c.draft_rows]u32 = undefined;
             var dr: [max_streams]fwd.DraftSeg = undefined;
-            for (&dr, caches, &outs) |*d, cc, *o| d.* = .{ .cache = cc, .token = ids[0], .at = base - 1, .out = o };
-            for ([_]usize{ 4, 8, 16, max_streams }) |n| {
+            for (dr[0..n_caches], caches[0..n_caches], outs[0..n_caches]) |*d, cc, *o| d.* = .{ .cache = cc, .token = ids[0], .at = base - 1, .out = o };
+            for ([_]usize{ 4, 8, 16, 64, 96, 128 }) |n| {
+                if (n > n_caches) continue;
                 best = std.math.floatMax(f64);
                 for (0..3) |_| {
                     const t0 = now();
@@ -358,7 +384,14 @@ pub const Metal = struct {
         }
         std.log.info("deepseek_v41: window ms by width 1 {d:.1}, 2 {d:.1}, 4 {d:.1}, 6 {d:.1}, {d} {d:.1}; a draft round {d:.1} ms", .{ self.costs[0].ms, self.costs[1].ms, self.costs[3].ms, self.costs[5].ms, window_rows, self.costs[window_rows - 1].ms, self.draft_ms });
         for (self.costs[window_rows..self.costs_n]) |cost| std.log.info("deepseek_v41: a window of {d} rows (copied drafts): {d:.1} ms", .{ cost.width, cost.ms });
-        for (self.shared, shared_runs) |cost, run| std.log.info("deepseek_v41: shared forward, {d} streams {d} rows: {d:.1} ms", .{ run[0], run[1], cost.ms });
+        {
+            var si: usize = 0;
+            for (shared_runs) |run| {
+                if (run[0] > n_caches) continue;
+                std.log.info("deepseek_v41: shared forward, {d} streams {d} rows: {d:.1} ms", .{ run[0], run[1], self.shared[si].ms });
+                si += 1;
+            }
+        }
         if (std.c.getenv("TF_DS_ABLATE") != null) { // a window's ms without each kernel's dispatches (what each costs)
             const keys = [_][]const u8{ "indexed", "rows", "ds_route", "ds_swiglu", "ds_gemv_bf_f32", "ds_gemv_bf_bf", "ds_hc_boundary", "ds_hc_expand_mix", "ds_hc_mix_part", "ds_hc_collapse", "ds_hc_expand", "ds_attend_split", "ds_attend_merge", "ds_kv_finish", "ds_rms", "ds_rope", "ds_fp8_qdq", "ds_fp4_qdq", "ds_put_rows", "ds_put_rows_f32", "ds_pool2", "ds_index_scores_1x8", "ds_index_scores_2x16", "ds_index_scores_kept", "ds_kept_keys", "ds_block_max", "ds_topk", "ds_topk_bf", "ds_engram", "ds_embed", "ds_stream_mean", "ds_scale" };
             for ([_]usize{ 1, 6 }) |w| {
@@ -702,7 +735,7 @@ pub const Metal = struct {
             }
         }
         if (std.c.getenv("TF_DS_PROFILE_CHUNK") != null) { // a lone prompt chunk by section, at depth one chunk
-            const n = self.scratch.rows;
+            const n = @min(self.scratch.rows, st.max_rows);
             var big = try st.Cache.initWith(self.gpa, self.model.device, 3 * n, true);
             defer big.deinit();
             const toks = try self.gpa.alloc(u32, 3 * n);
@@ -1484,7 +1517,8 @@ pub const Metal = struct {
         const ids = stream.prompt();
         const fill = self.fills.getPtr(stream) orelse try self.begin(stream);
         // a lone stream takes the widest chunk; beside other streams (they decode between chunks) the shared one
-        const step = if (self.caches.count() == 1) self.scratch.rows else @min(self.scratch.rows, self.options.shared_chunk);
+        const max_one = @min(self.scratch.rows, st.max_rows);
+        const step = if (self.caches.count() == 1) max_one else @min(max_one, self.options.shared_chunk);
         const end = cut(stream, fill.at, step, step > self.options.shared_chunk);
         const after = cut(stream, end, step, step > self.options.shared_chunk);
         const vis: ?*const fwd.Vis = if (fill.vis) |*v| v else null;
@@ -1495,7 +1529,7 @@ pub const Metal = struct {
         // over a tail of the rows since they last did (`fwd.runTail`); a short span gains nothing and goes whole
         const kept = stream.reuse.hook != null and std.mem.indexOfScalar(u32, stream.reuse.marks, @intCast(end)) != null;
         const whole = end == ids.len or kept;
-        const tail = fwd.tail_decoder and vis == null and self.scratch.rows >= st.tailRows(st.dec_first) and
+        const tail = fwd.tail_decoder and vis == null and max_one >= st.tailRows(st.dec_first) and
             (fill.dec_at != fill.at or !whole or end - fill.dec_at > fwd.tail_min);
         if (tail) {
             if (fill.carry == null) fill.carry = try self.takeCarry();

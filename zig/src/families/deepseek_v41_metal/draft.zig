@@ -26,7 +26,9 @@ pub fn condition(x: Enc) void {
     for (stages, 0..) |*stage, k| {
         const a = &stage.block.attn;
         x.linear(a.wkv, s.mainx, 0, s.kv, 0, x.rows);
-        for (x.segs, 0..) |g, i| { // each stream's keys to its own ring: side by side
+        if (x.segs.len > 1 and x.segs.len <= fwd.max_segs) {
+            x.kvFinishBatch(s.kv, a.kv_norm, x.m.freq(c.layers + k), 0, k);
+        } else for (x.segs, 0..) |g, i| { // each stream's keys to its own ring: side by side
             if (i > 0) x.with();
             x.of(g).kvFinish(s.kv, a.kv_norm, x.m.freq(c.layers + k), g.cache.stage_rings.?[k]);
         }
@@ -53,7 +55,9 @@ pub fn draftMany(m: *Model, ds: *st.Scratch, reqs: []const DraftSeg, n: usize) !
     const ids = ds.ids.slice(u32, rows);
     const pos = ds.pos.slice(i32, rows);
     const chain = ds.draft_ids.slice(u32, reqs.len * (n + 1));
+    const row_seg = ds.row_seg.slice(u8, rows);
     for (reqs, 0..) |r, i| {
+        @memset(row_seg[i * n ..][0..n], @intCast(i));
         ids[i * n] = r.token;
         for (ids[i * n + 1 ..][0 .. n - 1]) |*v| v.* = noise_token;
         for (pos[i * n ..][0..n], 0..) |*p, k| p.* = @intCast(r.at + 1 + k);

@@ -67,7 +67,8 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
     h.model = model;
     const chunk = 1024; // a prompt pass's rows a call beside other streams (the lane host's step and the prompt cache's save points)
     const lone_chunk = q.state.max_rows; // a lone stream's rows a call (the scratch): more rows share each expert's weights
-    h.metal = try q.backend.Metal.init(gpa, model, .{ .capacity = window, .chunk = lone_chunk, .shared_chunk = chunk });
+    const req_lanes: usize = @max(@as(usize, 1), @min(@as(usize, o.lanes), q.backend.max_streams));
+    h.metal = try q.backend.Metal.init(gpa, model, .{ .capacity = window, .chunk = lone_chunk, .shared_chunk = chunk, .lanes = req_lanes });
     errdefer h.metal.deinit();
     const rows: u32 = if (h.metal.drafts != null) q.backend.window_rows else 1;
     // windows of copied drafts go wider than the head's own (backend.widest)
@@ -87,7 +88,8 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
         offer = .{ .ctx = h, .prepare = prepareImage, .image_token = image_token, .markers = &h.markers, .image_tokens = v.image_tokens, .max_images = v.max_images, .explain = q.image.decoderProblem };
     }
     // up to backend.max_streams streams: their windows share a forward, and a new prompt goes in a chunk between their rounds
-    h.host = api.LaneHost.init(gpa, io, &h.core, .{ .lanes = @max(1, @min(o.lanes, q.backend.max_streams)), .context_window = @intCast(window), .prefill_step = chunk, .decode_share = 0.5, .structures = true, .answer_limit = true, .vision = offer });
+    h.host = api.LaneHost.init(gpa, io, &h.core, .{ .lanes = @intCast(req_lanes), .context_window = @intCast(window), .prefill_step = chunk, .decode_share = 0.5, .structures = true, .answer_limit = true, .vision = offer });
+    h.host.burst_wait_ms = if (std.c.getenv("TF_DS_BURST_WAIT_MS")) |v| std.fmt.parseInt(u32, std.mem.span(v), 10) catch 3 else 3;
     h.cache = null;
     var why: []const u8 = "";
     const dev = model.device;

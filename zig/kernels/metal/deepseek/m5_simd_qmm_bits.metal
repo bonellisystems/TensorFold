@@ -274,6 +274,114 @@ template <int BITS, int S, int NR, int XB, int RS>
     }
 }
 
+// Block-diagonal grouped simdgroup-matrix projection (wo_a): tg.z = group (0..G-1), 3..15 rows per weight read.
+struct TfSqwWoaArgs { int K, N, R, G; float one; };
+
+template <int BITS, int S, int NT, int RT>
+[[kernel]] void tf_sqw_woa(const device uint4* X [[buffer(0)]],
+                           const device uchar* W [[buffer(1)]],
+                           const device bfloat* SC [[buffer(2)]],
+                           const device bfloat* BI [[buffer(3)]],
+                           constant TfSqwWoaArgs& a [[buffer(4)]],
+                           device bfloat* OUT [[buffer(5)]],
+                           uint sgi [[simdgroup_index_in_threadgroup]],
+                           uint sgs [[simdgroups_per_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]],
+                           uint3 tg [[threadgroup_position_in_grid]]) {
+  const int K = a.K, N = a.N, R = a.R, KG = K / 64, SGS = int(sgs);
+  const int grp = int(tg.z);
+  const float one = a.one;
+  const int sg = int(sgi);
+  const int qid = int(lane) / 4;
+  const int fm = (qid & 4) + ((int(lane) / 2) % 4);
+  const int fn = (qid & 2) * 2 + (int(lane) % 2) * 2;
+  const int nb = int(tg.x) * (8 * NT);
+  const int rb = int(tg.y) * (8 * RT);
+  threadgroup float red[S > 1 ? S * RT * NT * 64 : 1];
+  const size_t RB = size_t(K) * BITS / 8;
+  const size_t x_row_stride = size_t(a.G) * (K / 8);
+  const size_t x_grp_off = size_t(grp) * (K / 8);
+  const device uchar* Wg = W + size_t(grp) * size_t(N) * RB;
+  const device bfloat* SCg = SC + size_t(grp) * size_t(N) * KG;
+  const device bfloat* BIg = BI + size_t(grp) * size_t(N) * KG;
+  int wrow[NT];
+  for (int t = 0; t < NT; t++) wrow[t] = min(nb + 8 * t + fm, N - 1);
+  int xr0[RT], xr1[RT];
+  for (int rt = 0; rt < RT; rt++) {
+    xr0[rt] = min(rb + 8 * rt + fn, R - 1);
+    xr1[rt] = min(rb + 8 * rt + fn + 1, R - 1);
+  }
+  for (int c = sg; c < S; c += SGS) {
+    float acc[RT][NT][2];
+    for (int rt = 0; rt < RT; rt++)
+      for (int t = 0; t < NT; t++) { acc[rt][t][0] = 0.0f; acc[rt][t][1] = 0.0f; }
+    for (int g = c; g < KG; g += S) {
+      uint wv[NT][(BITS + 1) / 2 + 1];
+      for (int t = 0; t < NT; t++) tf_sqw_load<BITS>(Wg + size_t(wrow[t]) * RB + g * (8 * BITS) + (fn / 2) * (2 * BITS), wv[t]);
+      uint4 xa[RT], xb[RT];
+      float xs0[RT], xs1[RT];
+      for (int rt = 0; rt < RT; rt++) {
+        xa[rt] = X[size_t(xr0[rt]) * x_row_stride + x_grp_off + 8 * g + fm];
+        xb[rt] = X[size_t(xr1[rt]) * x_row_stride + x_grp_off + 8 * g + fm];
+        float v = tf_sqw_sum8(xa[rt], one), u = tf_sqw_sum8(xb[rt], one);
+        v = fma(simd_shuffle_xor(v, ushort(2)), one, v); u = fma(simd_shuffle_xor(u, ushort(2)), one, u);
+        v = fma(simd_shuffle_xor(v, ushort(4)), one, v); u = fma(simd_shuffle_xor(u, ushort(4)), one, u);
+        v = fma(simd_shuffle_xor(v, ushort(16)), one, v); u = fma(simd_shuffle_xor(u, ushort(16)), one, u);
+        xs0[rt] = v; xs1[rt] = u;
+      }
+      simdgroup_matrix<float, 8, 8> P[RT][NT];
+      for (int rt = 0; rt < RT; rt++)
+        for (int t = 0; t < NT; t++) P[rt][t] = simdgroup_matrix<float, 8, 8>(0.0f);
+      #pragma clang loop unroll(full)
+      for (int s = 0; s < 8; s++) {
+        const float ps = BITS == 4 ? tf_sqw_pre(s) : 1.0f;
+        simdgroup_matrix<float, 8, 8> bm[RT];
+        for (int rt = 0; rt < RT; rt++) {
+          bm[rt].thread_elements()[0] = BITS == 4 ? tf_sqw_bf8(xa[rt], s) * ps : tf_sqw_bf8(xa[rt], s);
+          bm[rt].thread_elements()[1] = BITS == 4 ? tf_sqw_bf8(xb[rt], s) * ps : tf_sqw_bf8(xb[rt], s);
+        }
+        for (int t = 0; t < NT; t++) {
+          simdgroup_matrix<float, 8, 8> am;
+          if (BITS == 4) {
+            const uint mask = 0xFu << (4 * s);
+            am.thread_elements()[0] = float(wv[t][0] & mask);
+            am.thread_elements()[1] = float(wv[t][1] & mask);
+          } else {
+            am.thread_elements()[0] = tf_sqw_code<BITS>(wv[t], s);
+            am.thread_elements()[1] = tf_sqw_code<BITS>(wv[t], 8 + s);
+          }
+          for (int rt = 0; rt < RT; rt++) simdgroup_multiply_accumulate(P[rt][t], am, bm[rt], P[rt][t]);
+        }
+      }
+      for (int t = 0; t < NT; t++) {
+        const float sc = float(SCg[size_t(wrow[t]) * KG + g]);
+        const float bi = float(BIg[size_t(wrow[t]) * KG + g]);
+        for (int rt = 0; rt < RT; rt++) {
+          acc[rt][t][0] = fma(bi, xs0[rt], fma(sc, P[rt][t].thread_elements()[0], acc[rt][t][0]));
+          acc[rt][t][1] = fma(bi, xs1[rt], fma(sc, P[rt][t].thread_elements()[1], acc[rt][t][1]));
+        }
+      }
+    }
+    for (int rt = 0; rt < RT; rt++)
+      for (int t = 0; t < NT; t++)
+        for (int e = 0; e < 2; e++) red[((c * RT + rt) * NT + t) * 64 + int(lane) * 2 + e] = acc[rt][t][e];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int idx = sg * 32 + int(lane); idx < RT * NT * 64; idx += SGS * 32) {
+    float v[S];
+    for (int k = 0; k < S; k++) v[k] = red[k * (RT * NT * 64) + idx];
+    for (int w = 1; w < S; w *= 2)
+      for (int k = 0; k + w < S; k += 2 * w) v[k] = fma(v[k + w], one, v[k]);
+    const int rt = idx / (NT * 64), t = (idx / 64) % NT, l = (idx % 64) / 2, e = idx % 2;
+    const int lq = l / 4;
+    const int row = rb + 8 * rt + (lq & 2) * 2 + (l % 2) * 2 + e, n = nb + 8 * t + (lq & 4) + ((l / 2) % 4);
+    if (row < R && n < N) OUT[(size_t(row) * a.G + grp) * N + n] = bfloat(v[0]);
+  }
+}
+
+#define TF_SQW_WOA(B, S, NT, RT) template [[host_name("tf_sqw_woa_q" #B "_" #S "_" #NT "_" #RT)]] [[kernel]] decltype(tf_sqw_woa<B, S, NT, RT>) tf_sqw_woa<B, S, NT, RT>;
+TF_SQW_WOA(4, 8, 4, 1) TF_SQW_WOA(4, 8, 4, 2) TF_SQW_WOA(8, 8, 4, 1) TF_SQW_WOA(8, 8, 4, 2)
+
 #define TF_SQW(B, S, NT, RT) template [[host_name("tf_sqw_mma_q" #B "_" #S "_" #NT "_" #RT)]] [[kernel]] decltype(tf_sqw_mma<B, S, NT, RT>) tf_sqw_mma<B, S, NT, RT>;
 #define TF_SQW_BITS(B) \
   TF_SQW(B, 8, 1, 1) TF_SQW(B, 8, 2, 1) TF_SQW(B, 8, 4, 1) TF_SQW(B, 8, 1, 2) TF_SQW(B, 8, 2, 2) TF_SQW(B, 8, 4, 2) \

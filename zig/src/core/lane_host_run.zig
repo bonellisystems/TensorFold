@@ -36,6 +36,26 @@ fn loop(comptime memory: bool, h: *LaneHost) void {
         scoring.answer(h);
         learn.refuse(h);
         if (memory) memory_host.answerOneInFlight(h);
+        if (h.burst_wait_ms > 0 and h.core.activeCount() == 0 and h.filling.items.len == 0 and h.core.batchesPrompts() and h.info_.lanes >= 2) {
+            const cap = @min(h.info_.lanes, @import("lanes").Engine.max_together);
+            const initial_ns: i64 = @as(i64, h.burst_wait_ms) * std.time.ns_per_ms;
+            const step_ns: i64 = 3 * std.time.ns_per_ms;
+            const max_ns: i64 = @max(initial_ns * 8, 25 * std.time.ns_per_ms);
+            const start = std.Io.Clock.awake.now(h.io);
+            h.lock();
+            var prev = h.queued.items.len;
+            while (prev > 0 and prev < cap and !h.closing.load(.acquire)) {
+                const elapsed = start.durationTo(std.Io.Clock.awake.now(h.io)).toNanoseconds();
+                if (elapsed >= max_ns) break;
+                const wait_ns = @min(if (prev == 1) initial_ns else step_ns, max_ns - elapsed);
+                const until: std.Io.Timeout = .{ .deadline = .fromNow(h.io, .{ .raw = .fromNanoseconds(@intCast(wait_ns)), .clock = .awake }) };
+                const timed_out = if (h.wake.waitTimeout(h.io, &h.mutex, until)) false else |e| e == error.Timeout;
+                const cur = h.queued.items.len;
+                if (timed_out and cur == prev) break;
+                prev = cur;
+            }
+            h.unlock();
+        }
         while (h.admitOne()) {}
         fill.run(h);
         h.core.sweep() catch |err| {

@@ -785,3 +785,38 @@ struct PoolArgs {
   const float v = KV[size_t(p0) * HD + d] * (e0 / sum) + KV[size_t(p1) * HD + d] * (e1 / sum);
   OUT[size_t(g.y) * HD + d] = bfloat(v);
 }
+
+// Single-dispatch multi-stream scatter puts and pool2 for compress() (100% bit-exact).
+[[kernel]] void ds_put_rows_batch(const device bfloat* SRC [[buffer(0)]], const device int* POS [[buffer(1)]],
+                                  constant ulong* DSTS [[buffer(2)]], const device uchar* ROW_SEG [[buffer(3)]],
+                                  constant CopyArgs& a [[buffer(4)]], uint2 g [[thread_position_in_grid]]) {
+  const int p = POS[g.y];
+  const int at = a.ring > 0 ? p % a.ring : p;
+  device bfloat* DST = (device bfloat*)DSTS[ROW_SEG[g.y]];
+  DST[size_t(at) * a.width + g.x] = SRC[size_t(g.y) * a.width + g.x];
+}
+
+[[kernel]] void ds_put_rows_f32_batch(const device float* SRC [[buffer(0)]], const device int* POS [[buffer(1)]],
+                                      constant ulong* DSTS [[buffer(2)]], const device uchar* ROW_SEG [[buffer(3)]],
+                                      constant CopyArgs& a [[buffer(4)]], uint2 g [[thread_position_in_grid]]) {
+  const int p = POS[g.y];
+  device float* DST = (device float*)DSTS[ROW_SEG[g.y]];
+  DST[size_t(p % a.ring) * a.width + g.x] = SRC[size_t(g.y) * a.width + g.x];
+}
+
+[[kernel]] void ds_pool2_batch(constant ulong* KVS [[buffer(0)]], constant ulong* SCS [[buffer(1)]],
+                               const device int* GIDX [[buffer(2)]], const device uchar* GSEG [[buffer(3)]],
+                               device bfloat* OUT [[buffer(4)]], constant int& ring [[buffer(5)]],
+                               uint2 g [[thread_position_in_grid]]) {
+  const int d = int(g.x), k = int(g.y);
+  const int seg = int(GSEG[k]), grp = GIDX[k];
+  const device float* KV = (const device float*)KVS[seg];
+  const device float* SC = (const device float*)SCS[seg];
+  const int p0 = (2 * grp) % ring, p1 = (2 * grp + 1) % ring;
+  const float s0 = SC[size_t(p0) * HD + d], s1 = SC[size_t(p1) * HD + d];
+  const float m = max(s0, s1);
+  const float e0 = precise::exp(s0 - m), e1 = precise::exp(s1 - m);
+  const float sum = e0 + e1;
+  const float v = KV[size_t(p0) * HD + d] * (e0 / sum) + KV[size_t(p1) * HD + d] * (e1 / sum);
+  OUT[size_t(k) * HD + d] = bfloat(v);
+}

@@ -257,6 +257,40 @@ static void fp8_row(threadgroup bfloat* x, uint t, uint n) {
   }
 }
 
+// Single-dispatch multi-stream ds_kv_finish (replaces 64-128 per-stream dispatches per layer & draft stage; bit-exact).
+[[kernel]] void ds_kv_finish_batch(device bfloat* KV [[buffer(0)]], const device bfloat* W [[buffer(1)]],
+                                   const device int* POS [[buffer(2)]], const device float* FREQ [[buffer(3)]],
+                                   constant ulong* RINGS [[buffer(4)]], const device uchar* ROW_SEG [[buffer(5)]],
+                                   constant float2& a [[buffer(6)]], uint r [[threadgroup_position_in_grid]],
+                                   uint t [[thread_position_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                                   uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float red[8];
+  threadgroup bfloat row[HD];
+  device bfloat* x = KV + size_t(r) * HD;
+  float ss = 0.0f;
+  for (int i = int(t); i < HD; i += 256) {
+    const float v = float(x[i]);
+    ss += v * v;
+  }
+  ss = simd_sum(ss);
+  if (lane == 0) red[sg] = ss;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float tot = 0.0f;
+  for (int k = 0; k < 8; k++) tot += red[k];
+  const float inv = precise::rsqrt(tot / float(HD) + a.x);
+  for (int i = int(t); i < HD; i += 256) row[i] = bfloat(float(W[i]) * (float(x[i]) * inv));
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  rope_row(row, POS[r], FREQ, false, t);
+  fp8_row(row, t, 256);
+  const int ring = int(a.y);
+  device bfloat* RING = (device bfloat*)RINGS[ROW_SEG[r]];
+  device bfloat* dst = RING + size_t(POS[r] % ring) * HD;
+  for (int i = int(t); i < HD; i += 256) {
+    x[i] = row[i];
+    dst[i] = row[i];
+  }
+}
+
 struct StageSeg {
   ulong ring;
   int at;

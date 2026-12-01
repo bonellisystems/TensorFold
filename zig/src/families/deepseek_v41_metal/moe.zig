@@ -147,9 +147,12 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
         // a wide round's experts with few slots go to the row kernels (the ALUs), beside the tensor units' tiles
         const few: u32 = if (small) fwd.lone_few else if (fwd.hybrid > 0 and x.few and mo.w1.one.n == mo.w3.one.n) fwd.hybrid else 0;
         const pk: u32 = @as(u32, @intCast(experts)) | few << 16;
-        // the gathers' tiles counted by the sort's scan: their dispatches take exactly the tiles there are
-        const bm_a = am.tileRowsFor(@intCast(slots), @intCast(experts), true, folded and mo.w1.one.k % 256 == 0);
-        const bm_b = am.tileRowsFor(@intCast(slots), @intCast(experts), false, folded and mo.w2.one.k % 256 == 0);
+        // the gathers' tiles counted by the sort's scan: their dispatches take exactly the tiles there are.
+        // Under OEA rerouting (`reroute`), slots concentrate ~3x denser into the 24 core experts, so BM=64 pays
+        // from ~2,048 slots (342+ rows: 64s 384r, 80s, 96s) while keeping BM=32 for sparser rounds and BM=128 for prefill.
+        const eff_experts: u32 = if (reroute and slots >= 2048 and folded) @intCast(@max(1, experts / 4)) else @intCast(experts);
+        const bm_a = am.tileRowsFor(@intCast(slots), eff_experts, true, folded and !reroute and mo.w1.one.k % 256 == 0);
+        const bm_b = am.tileRowsFor(@intCast(slots), eff_experts, false, folded and !reroute and mo.w2.one.k % 256 == 0);
         const sort = SortArgs{ .slots = @intCast(slots), .experts = @intCast(experts), .few = @intCast(few), .bm_a = @intCast(bm_a), .cols_a = @intCast(mo.w1.one.n / 32), .bm_b = @intCast(bm_b), .cols_b = @intCast(mo.w2.one.n / 64) };
         const counted = fwd.counted_tiles;
         std.debug.assert(experts <= 1024);
@@ -287,7 +290,7 @@ pub fn route(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) void {
 /// A chunk's router logits: NAX BF16 GEMM on wide rounds & prompt chunks, else `ds_gemv_cols_bf_f32`.
 pub fn router(x: Enc, w: wts.Tensor, rows: usize, experts: usize) void {
     if (x.units and fwd.wide and rows >= fwd.nax_rows and experts >= 128) {
-        const use64 = rows >= 256;
+        const use64 = ((experts + 63) / 64) * ((rows + 63) / 64) >= 160;
         const pipe_opt = if (use64) x.m.kernels.nax_bf_f32_64 else x.m.kernels.nax_bf_f32_32;
         if (pipe_opt) |p| {
             const tile: usize = if (use64) 64 else 32;

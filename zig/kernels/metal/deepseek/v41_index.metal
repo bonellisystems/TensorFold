@@ -246,3 +246,66 @@ template <typename T>
 
 template [[host_name("ds_topk")]] [[kernel]] decltype(ds_topk<float>) ds_topk<float>;
 template [[host_name("ds_topk_bf")]] [[kernel]] decltype(ds_topk<bfloat>) ds_topk<bfloat>;
+
+struct FillPicksArgs {
+  int rows;
+  int ratio;
+  int picks;
+};
+
+// Bit-exact short-context indexer fast path: when every row has <= picks visible keys, top-k is simply 0..vis-1, -1...
+[[kernel]] void ds_fill_picks(const device int* POS [[buffer(0)]], device int* PICKS [[buffer(1)]],
+                              constant FillPicksArgs& a [[buffer(2)]], uint2 g [[thread_position_in_grid]]) {
+  const int i = int(g.x), r = int(g.y);
+  if (i >= a.picks || r >= a.rows) return;
+  const int vis = (POS[r] + 1) / a.ratio;
+  PICKS[size_t(r) * a.picks + i] = i < vis ? i : -1;
+}
+
+struct BatchScoreArgs {
+  int rows;
+  int groups;   // max_groups across batch (also SCORE row stride)
+  int ratio;
+};
+
+// Single-dispatch multi-stream indexer scoring (1-row by 16-key tiles, bit-exact with ds_index_scores).
+[[kernel]] void ds_index_scores_batch(const device bfloat* Q [[buffer(0)]], const device bfloat* WT [[buffer(1)]],
+                                      constant ulong* KEYS [[buffer(2)]], const device uchar* ROW_SEG [[buffer(3)]],
+                                      const device int* POS [[buffer(4)]], device bfloat* SCORE [[buffer(5)]],
+                                      constant BatchScoreArgs& a [[buffer(6)]], uint2 g [[thread_position_in_grid]],
+                                      uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  constexpr int T = 16;
+  threadgroup bfloat terms[8][T][IH + 2];
+  const int r = int(g.x) / 32, t0 = int(g.y) * T, h = int(lane);
+  if (r >= a.rows || t0 >= a.groups) return;
+  const int vis = (POS[r] + 1) / a.ratio;
+  const int tn = min(T, a.groups - t0);
+  if (t0 >= vis) {
+    if (h < tn) SCORE[size_t(r) * a.groups + t0 + h] = bfloat(-INFINITY);
+    return;
+  }
+  const int live = min(tn, vis - t0);
+  const device bfloat* K = (const device bfloat*)KEYS[ROW_SEG[r]];
+  const device bfloat4* q = (const device bfloat4*)(Q + (size_t(r) * IH + h) * ID);
+  const device bfloat4* k = (const device bfloat4*)(K + size_t(t0) * ID);
+  float dot[T];
+  for (int j = 0; j < T; j++) dot[j] = 0.0f;
+  for (int c = 0; c < ID / 4; c++) {
+    const float4 qv = float4(q[c]);
+    for (int j = 0; j < T; j++) {
+      const float4 kv = float4(k[min(j, live - 1) * (ID / 4) + c]);
+      for (int e = 0; e < 4; e++) dot[j] += qv[e] * kv[e];
+    }
+  }
+  const float w = float(WT[r * IH + h]);
+  for (int j = 0; j < T; j++) terms[sg][j][h] = bfloat(max(bf_round(dot[j]), 0.0f) * w);
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  if (h >= tn) return;
+  if (h >= live) {
+    SCORE[size_t(r) * a.groups + t0 + h] = bfloat(-INFINITY);
+    return;
+  }
+  float total = 0.0f;
+  for (int l = 0; l < IH; l++) total += float(terms[sg][h][l]);
+  SCORE[size_t(r) * a.groups + t0 + h] = bfloat(total);
+}

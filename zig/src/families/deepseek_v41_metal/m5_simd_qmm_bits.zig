@@ -10,6 +10,7 @@ const s_values = [_]u32{ 8, 16, 32 };
 const nt_values = [_]u32{ 1, 2, 4 };
 
 pub const Args = extern struct { k: i32, n: i32, r: i32, ld: i32, one: f32 = 1.0 };
+pub const WoaArgs = extern struct { k: i32, n: i32, r: i32, g: i32, one: f32 = 1.0 };
 
 /// Pipelines built on first use from one library.
 pub const Pipelines = struct {
@@ -17,17 +18,34 @@ pub const Pipelines = struct {
     lib: mtl.Library,
     built: [bit_widths.len][s_values.len][nt_values.len][2]?mtl.Pipeline = @splat(@splat(@splat(@splat(null)))),
     scalar: [bit_widths.len][s_values.len][2][simd.max_scalar_rows]?mtl.Pipeline = @splat(@splat(@splat(@splat(null)))),
+    woa: [2][2]?mtl.Pipeline = @splat(@splat(null)),
 
     pub fn load(device: mtl.Device) !Pipelines {
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
-        return .{ .device = device, .lib = try mtl.Library.fromSource(device, sources.m5_simd_qmm_bits, mtl.CompileOptions.mlx()) };
+        var p: Pipelines = .{ .device = device, .lib = try mtl.Library.fromSource(device, sources.m5_simd_qmm_bits, mtl.CompileOptions.mlx()) };
+        // Pre-warm wo_a simdgroup-matrix pipelines (RT=1 & RT=2) so live requests never stall on shader compilation.
+        for ([_]u8{ 4, 8 }) |bits| for ([_]u32{ 1, 2 }) |rt| {
+            _ = p.getWoa(bits, rt) catch {};
+        };
+        return p;
     }
 
     pub fn deinit(p: *Pipelines) void {
         for (p.built) |a| for (a) |b| for (b) |c| for (c) |x| if (x) |y| y.deinit();
         for (p.scalar) |a| for (a) |b| for (b) |c| for (c) |x| if (x) |y| y.deinit();
+        for (p.woa) |a| for (a) |x| if (x) |y| y.deinit();
         p.lib.deinit();
+    }
+
+    fn getWoa(p: *Pipelines, bits: u8, rt: u32) !mtl.Pipeline {
+        const bi: usize = if (bits == 4) 0 else if (bits == 8) 1 else return error.UnsupportedSimdBits;
+        const slot = &p.woa[bi][rt - 1];
+        if (slot.*) |x| return x;
+        var name: [48]u8 = undefined;
+        const z = try std.fmt.bufPrint(&name, "tf_sqw_woa_q{d}_8_4_{d}\x00", .{ bits, rt });
+        slot.* = try mtl.Pipeline.init(p.device, p.lib, name[0 .. z.len - 1 :0], false);
+        return slot.*.?;
     }
 
     fn get(p: *Pipelines, bits: u8, s: u32, nt: u32, rt: u32) !mtl.Pipeline {
@@ -84,6 +102,34 @@ pub fn call(p: *Pipelines, bits: u8, n: usize, k: usize, rows: usize, ld: usize,
 pub const Matrix = struct { w: mtl.Buffer, w_off: usize = 0, scales: mtl.Buffer, s_off: usize = 0, biases: mtl.Buffer, b_off: usize = 0 };
 
 pub fn encode(e: mtl.ComputeEncoder, c: Call, m: Matrix, x: mtl.Buffer, x_off: usize, y: mtl.Buffer, y_off: usize) void {
+    e.setPipeline(c.pipeline);
+    e.setBuffer(x, x_off, 0);
+    e.setBuffer(m.w, m.w_off, 1);
+    e.setBuffer(m.scales, m.s_off, 2);
+    e.setBuffer(m.biases, m.b_off, 3);
+    e.setValue(c.args, 4);
+    e.setBuffer(y, y_off, 5);
+    e.dispatchGroups(c.groups, .{ .width = c.threads });
+}
+
+pub const WoaCall = struct { pipeline: mtl.Pipeline, args: WoaArgs, groups: mtl.Size, threads: usize };
+
+/// Block-diagonal grouped wo_a projection on 8x8 simdgroup-matrix tiles (3..15 rows).
+pub fn callWoa(p: *Pipelines, bits: u8, n: usize, k: usize, rows: usize, g: usize) !WoaCall {
+    if (n == 0 or n % 32 != 0 or k == 0 or k % 64 != 0 or rows == 0 or g == 0) return error.UnsupportedSimdShape;
+    const rt: u32 = @min(2, @as(u32, @intCast((rows + 7) / 8)));
+    const pipeline = try p.getWoa(bits, rt);
+    const sgs: usize = @min(8, pipeline.maxThreads() / 32);
+    if (sgs == 0) return error.SimdThreads;
+    return .{
+        .pipeline = pipeline,
+        .args = .{ .k = @intCast(k), .n = @intCast(n), .r = @intCast(rows), .g = @intCast(g) },
+        .groups = .{ .width = (n + 31) / 32, .height = (rows + 8 * rt - 1) / (8 * rt), .depth = g },
+        .threads = sgs * 32,
+    };
+}
+
+pub fn encodeWoa(e: mtl.ComputeEncoder, c: WoaCall, m: Matrix, x: mtl.Buffer, x_off: usize, y: mtl.Buffer, y_off: usize) void {
     e.setPipeline(c.pipeline);
     e.setBuffer(x, x_off, 0);
     e.setBuffer(m.w, m.w_off, 1);
