@@ -1,5 +1,12 @@
 // int8 forms of affine_mm.metal's tile pieces (TF_I8), inlined there below AmRows: x and the codes as int8, int32 sums.
 
+#if TF_BITS == 4
+// A word's low sixteen bits as four codes, a byte each (code j from bits 4j).
+inline uint am_spread4(uint h) {
+  const uint x = (h | (h << 8)) & 0x00ff00ffu;
+  return (x | (x << 4)) & 0x0f0f0f0fu;
+}
+#endif
 #if defined(TF_FP4)
 // Four fp4 e2m1 codes (a byte each: sign, two exponent bits, a mantissa bit) as their values in halves, int8, all
 // four in one word's arithmetic: the low three bits m are the value itself up to 4, and past it (the exponent's high
@@ -10,12 +17,6 @@ inline uint am_fp4(uint x) {
   const uint mag = (x & 0x07070707u) + (((x & 0x03030303u) + (both << 1)) & big);
   const uint neg = ((x >> 3) & 0x01010101u) * 255u;
   return ((mag | 0x80808080u) - ((mag << 1) & neg)) ^ 0x80808080u;
-}
-
-// A word's low sixteen bits as four codes, a byte each (code j from bits 4j).
-inline uint am_spread4(uint h) {
-  const uint x = (h | (h << 8)) & 0x00ff00ffu;
-  return (x | (x << 4)) & 0x0f0f0f0fu;
 }
 #endif
 
@@ -40,24 +41,35 @@ inline void am_codes(thread const Codes& c, threadgroup int8_t* out) {
     }
   }
 #elif TF_BITS == 8
-  TF_UNROLL
-  for (short i = 0; i < 8; i++) o[i] = c.v[i / 4][i % 4] ^ 0x80808080u; // q - 128 as int8: the top bit flipped
+  threadgroup uint4* o4 = (threadgroup uint4*)out;
+  o4[0] = c.v[0] ^ uint4(0x80808080u);
+  o4[1] = c.v[1] ^ uint4(0x80808080u);
 #elif TF_BITS == 4
+  threadgroup uint4* o4 = (threadgroup uint4*)out;
+  uint4 r0, r1;
   TF_UNROLL
   for (short i = 0; i < 4; i++) {
     const uint w = c.v[0][i];
-    const uint lo = w & 0x0f0f0f0fu, hi = (w >> 4) & 0x0f0f0f0fu; // byte j: codes 2j (low nibble) and 2j + 1
 #if defined(TF_FOLD)
-    o[2 * i] = (am_fp4(am_spread4(w & 0xffffu)) & keep) << uint(over);
-    o[2 * i + 1] = (am_fp4(am_spread4(w >> 16)) & keep) << uint(over);
+    const uint a = (am_fp4(am_spread4(w & 0xffffu)) & keep) << uint(over);
+    const uint b = (am_fp4(am_spread4(w >> 16)) & keep) << uint(over);
 #elif defined(TF_FP4) // fp4 e2m1 codes: each as its value in halves (0, 1, 2, 3, 4, 6, 8, 12, signed), an int8
-    o[2 * i] = am_fp4(am_spread4(w & 0xffffu));
-    o[2 * i + 1] = am_fp4(am_spread4(w >> 16));
+    const uint a = am_fp4(am_spread4(w & 0xffffu));
+    const uint b = am_fp4(am_spread4(w >> 16));
 #else
-    o[2 * i] = (lo & 0xffu) | ((hi & 0xffu) << 8) | (((lo >> 8) & 0xffu) << 16) | (((hi >> 8) & 0xffu) << 24);
-    o[2 * i + 1] = ((lo >> 16) & 0xffu) | (((hi >> 16) & 0xffu) << 8) | ((lo >> 24) << 16) | ((hi >> 24) << 24);
+    const uint a = am_spread4(w & 0xffffu);
+    const uint b = am_spread4(w >> 16);
 #endif
+    if (i < 2) {
+      r0[2 * i] = a;
+      r0[2 * i + 1] = b;
+    } else {
+      r1[2 * (i - 2)] = a;
+      r1[2 * (i - 2) + 1] = b;
+    }
   }
+  o4[0] = r0;
+  o4[1] = r1;
 #elif TF_BITS == 3
   TF_UNROLL
   for (short i = 0; i < 8; i++) { // codes 4i..4i+3: twelve bits of the stream, spread to four bytes in two steps
@@ -316,12 +328,13 @@ inline void am_step_sym(thread frag<float> (&acc)[TM][2], thread frag<AM_ACC> (&
                                    device float* XA [[buffer(8)]], uint2 gid [[thread_position_in_grid]]) {
   const int b = int(gid.x), r = int(gid.y), blocks = a.k / TF_QF;
   if (b >= blocks || r >= a.rows) return;
-  const device bfloat* x = X + long(r) * (a.n > 0 ? a.n : a.k) + b * TF_QF;
-  float top = 0.0f;
-  for (int i = 0; i < TF_QF; i++) top = max(top, fabs(float(x[i])));
+  const device bfloat4* xv = (const device bfloat4*)(X + long(r) * (a.n > 0 ? a.n : a.k) + b * TF_QF);
+  float4 top4 = float4(0.0f);
+  for (int i = 0; i < TF_QF / 4; i++) top4 = max(top4, fabs(float4(xv[i])));
+  const float top = max(max(top4.x, top4.y), max(top4.z, top4.w));
   const float inv = top > 0.0f ? 127.0f / top : 0.0f;
-  device int8_t* q = XQ + long(r) * a.k + b * TF_QF;
-  for (int i = 0; i < TF_QF; i++) q[i] = int8_t(clamp(rint(float(x[i]) * inv), -127.0f, 127.0f));
+  device char4* qv = (device char4*)(XQ + long(r) * a.k + b * TF_QF);
+  for (int i = 0; i < TF_QF / 4; i++) qv[i] = char4(clamp(rint(float4(xv[i]) * inv), -127.0f, 127.0f));
   XA[long(r) * blocks + b] = top / 127.0f;
 }
 #else
@@ -332,9 +345,14 @@ inline void am_step_sym(thread frag<float> (&acc)[TM][2], thread frag<AM_ACC> (&
   const int g = int(gid.x), r = int(gid.y), groups = a.k / TF_GROUP;
   if (g >= groups || r >= a.rows) return;
   const device bfloat* x = X + long(r) * (a.n > 0 ? a.n : a.k) + g * TF_GROUP;
+  const device bfloat4* xv = (const device bfloat4*)x;
   float sum = 0.0f;
-  for (int i = 0; i < TF_GROUP; i++) {
-    sum += float(x[i]);
+  for (int i = 0; i < TF_GROUP / 4; i++) {
+    const float4 v = float4(xv[i]);
+    sum += v.x;
+    sum += v.y;
+    sum += v.z;
+    sum += v.w;
   }
   XS[long(r) * groups + g] = sum;
   for (int h = 0; h < TF_GROUP / TF_QG; h++) {
@@ -343,11 +361,13 @@ inline void am_step_sym(thread frag<float> (&acc)[TM][2], thread frag<AM_ACC> (&
     const int w0 = (g * TF_GROUP + TF_QG * h) / AM_X_QW * AM_X_QW - g * TF_GROUP;
     for (int i = w0; i < w0 + AM_X_QW && g * TF_GROUP + i < a.k; i++) top = max(top, fabs(float(x[i])));
 #else
-    for (int i = TF_QG * h; i < TF_QG * (h + 1); i++) top = max(top, fabs(float(x[i])));
+    float4 top4 = float4(0.0f);
+    for (int i = (TF_QG / 4) * h; i < (TF_QG / 4) * (h + 1); i++) top4 = max(top4, fabs(float4(xv[i])));
+    top = max(max(top4.x, top4.y), max(top4.z, top4.w));
 #endif
     const float inv = top > 0.0f ? 127.0f / top : 0.0f;
-    device int8_t* q = XQ + long(r) * a.k + g * TF_GROUP;
-    for (int i = TF_QG * h; i < TF_QG * (h + 1); i++) q[i] = int8_t(clamp(rint(float(x[i]) * inv), -127.0f, 127.0f));
+    device char4* qv = (device char4*)(XQ + long(r) * a.k + g * TF_GROUP);
+    for (int i = (TF_QG / 4) * h; i < (TF_QG / 4) * (h + 1); i++) qv[i] = char4(clamp(rint(float4(xv[i]) * inv), -127.0f, 127.0f));
     XA[(long(r) * groups + g) * (TF_GROUP / TF_QG) + h] = top / 127.0f;
   }
 }

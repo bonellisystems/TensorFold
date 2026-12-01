@@ -48,11 +48,18 @@ pub fn source(device: mtl.Device, a: std.mem.Allocator, f: Format) ![]u8 {
     return std.fmt.allocPrint(a, head, .{ f.bits, f.group, out, glu, int8, if (f.coded) "#define TF_CODED 1\n" else "", if (f.fp4) "#define TF_FP4 1\n" else "", fold, if (f.sym) "#define TF_SYM 1\n#define TF_QF 256\n" else "", if (f.offs_end) "#define TF_OFFS_END 1\n" else "", body });
 }
 
-/// Entry points: row sums, the dense matmul, gathers by tile height, scattering gathers, the experts' gate and up through a pair order into SwiGLU.
-pub const names = [8][:0]const u8{ "tf_affine_row_sums", "tf_affine_mm", "tf_affine_gather_32", "tf_affine_gather_64", "tf_affine_gather_scatter_32", "tf_affine_gather_scatter_64", "tf_affine_gather_glu_32", "tf_affine_gather_glu_64" };
+/// Entry points: row sums, the dense matmul, gathers by tile height, scattering gathers, the experts' gate and up through a pair order into SwiGLU, plus 8-simdgroup BM=128 variants.
+pub const names = [12][:0]const u8{
+    "tf_affine_row_sums",           "tf_affine_mm",
+    "tf_affine_gather_32",          "tf_affine_gather_64",
+    "tf_affine_gather_scatter_32",  "tf_affine_gather_scatter_64",
+    "tf_affine_gather_glu_32",      "tf_affine_gather_glu_64",
+    "tf_affine_mm_128",             "tf_affine_gather_128",
+    "tf_affine_gather_scatter_128", "tf_affine_gather_glu_128",
+};
 
 /// A format's pipelines, in `names` order.
-pub const Pipes = [8]mtl.Pipeline;
+pub const Pipes = [12]mtl.Pipeline;
 
 pub const Args = extern struct { rows: i32, n: i32, k: i32, experts: i32 };
 
@@ -116,6 +123,28 @@ pub fn denseBatch(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, q:
     e.dispatchGroups(mtl.Size.of(n / 64, (rows + 63) / 64, batch), mtl.Size.of(32, 2, 2));
 }
 
+/// y [rows, n] = x [rows, q.k] W^T on 8-simdgroup BM=128 tiles (for TF_SYM 8-bit symmetric dense projections).
+pub fn dense128(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, q: anytype, y: anytype, rows: u32) void {
+    const n = std.mem.alignForward(u32, q.n, 64);
+    denseBatch128(e, p, x, sums, q, y, rows, 1, .{ .x_row = @intCast(q.k), .y_row = @intCast(n) });
+}
+
+/// `batch` dense products on 8-simdgroup BM=128 tiles (TF_SYM 8-bit symmetric dense projections).
+pub fn denseBatch128(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, q: anytype, y: anytype, rows: u32, batch: u32, s: Strides) void {
+    const n = std.mem.alignForward(u32, q.n, 64);
+    const eff_n: u32 = if (s.y_row > 0 and s.y_row < @as(i32, @intCast(n))) q.n else n;
+    e.setPipeline(p[8]);
+    bind(e, 0, x);
+    bind(e, 1, q.w);
+    bind(e, 2, q.s);
+    bind(e, 3, q.b);
+    bind(e, 4, sums);
+    e.setValue(Args{ .rows = @intCast(rows), .n = @intCast(eff_n), .k = @intCast(q.k), .experts = 0 }, 5);
+    bind(e, 6, y);
+    e.setValue(s, 7);
+    e.dispatchGroups(mtl.Size.of(n / 64, (rows + 127) / 128, batch), mtl.Size.of(32, 4, 2));
+}
+
 /// `dense` with the depth in `segs` equal stretches, a threadgroup a (tile, stretch): each stretch's sums as fp32
 /// [segs, rows, n] into `parts` for a pass to add (`p` a float-output format's). A tile's depth loop is its latency:
 /// stretched over threadgroups, a few rows' projection takes the GPU's width instead of 80 steps in a row.
@@ -150,13 +179,19 @@ pub fn gatherTo(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, q: a
 /// dispatch runs: exactly the tiles there are (the plain form dispatches the most there could be: an empty tile row
 /// costs about 0.55 us). null: the plain form.
 pub fn gatherToCounted(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, q: anytype, offsets: anytype, y: anytype, dst: anytype, rows: u32, experts_packed: u32, counted: anytype) void {
+    const experts = experts_packed & 0xffff;
+    gatherToCountedBm(e, p, x, sums, q, offsets, y, dst, rows, experts_packed, counted, tileRows(rows, experts, false));
+}
+
+pub fn gatherToCountedBm(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, q: anytype, offsets: anytype, y: anytype, dst: anytype, rows: u32, experts_packed: u32, counted: anytype, bm: u32) void {
     std.debug.assert(q.n % 64 == 0 and q.k % 64 == 0);
     const pk = experts_packed; // from bit 16: a row count at or under which an expert has no tiles (am_tile)
     const few = pk >> 16;
     const experts = pk & 0xffff;
-    const bm: u32 = tileRows(rows, experts, false);
     const scatter = @TypeOf(dst) != @TypeOf(null);
-    e.setPipeline(p[@as(usize, if (bm == 64) 3 else 2) + if (scatter) 2 else 0]);
+    const pipe_idx: usize = if (bm == 128) (if (scatter) 10 else 9) else (@as(usize, if (bm == 64) 3 else 2) + if (scatter) @as(usize, 2) else 0);
+    const tg = if (bm == 128) mtl.Size.of(32, 4, 2) else mtl.Size.of(32, 2, 2);
+    e.setPipeline(p[pipe_idx]);
     if (scatter) bind(e, 8, dst);
     bind(e, 0, x);
     bind(e, 1, q.w);
@@ -167,23 +202,31 @@ pub fn gatherToCounted(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytyp
     bind(e, 6, y);
     bind(e, 7, offsets);
     if (@TypeOf(counted) != @TypeOf(null)) {
-        e.dispatchIndirect(counted.buf, counted.off, mtl.Size.of(32, 2, 2));
+        e.dispatchIndirect(counted.buf, counted.off, tg);
         return;
     }
     const tiles = @min(rows / (few + 1), (rows + bm - 1) / bm + experts - 1); // each expert's last tile may be partial
-    e.dispatchGroups(mtl.Size.of(q.n / 64, tiles, 1), mtl.Size.of(32, 2, 2));
+    e.dispatchGroups(mtl.Size.of(q.n / 64, tiles, 1), tg);
 }
 
 /// The rows a tile of `gatherTo` (`glu` false) or `gatherGlu` takes for `rows` over `experts`: what a caller that
 /// counts the tiles itself (`counted`) divides each expert's rows by.
 pub fn tileRows(rows: u32, experts: u32, glu: bool) u32 {
-    return if (rows / experts < @as(u32, if (glu) glu_rows_64 else to_rows_64)) 32 else 64;
+    return tileRowsFor(rows, experts, glu, false);
 }
 
-/// The mean rows an expert from which the gathers take 64-row tiles (below: 32-row ones, less of each expert's last
-/// tile wasted), for the GLU pair and for the plain gathers.
+/// `tileRows` with 8-simdgroup BM=128 tiles enabled when `allow_128` is true (folded FP4 experts).
+pub fn tileRowsFor(rows: u32, experts: u32, glu: bool, allow_128: bool) u32 {
+    const mean = rows / experts;
+    if (allow_128 and mean >= @as(u32, if (glu) glu_rows_128 else to_rows_128)) return 128;
+    return if (mean < @as(u32, if (glu) glu_rows_64 else to_rows_64)) 32 else 64;
+}
+
+/// The mean rows an expert from which the gathers take 64-row (or 128-row) tiles, for the GLU pair and plain gathers.
 pub var glu_rows_64: u32 = 200;
 pub var to_rows_64: u32 = 64;
+pub var glu_rows_128: u32 = std.math.maxInt(u32);
+pub var to_rows_128: u32 = std.math.maxInt(u32);
 
 /// act = SwiGLU(x W_gate^T, x W_up^T) clipped at `limit` for expert-sorted pairs (`offsets`), pair i on x's row order[i] / topk.
 pub fn gatherGlu(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, gate: anytype, up: anytype, offsets: anytype, order: anytype, act: anytype, rows: u32, experts_packed: u32, topk: u32, limit: f32) void {
@@ -192,12 +235,18 @@ pub fn gatherGlu(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, gat
 
 /// `gatherGlu` with its threadgroup counts from `counted` (as `gatherToCounted`).
 pub fn gatherGluCounted(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, gate: anytype, up: anytype, offsets: anytype, order: anytype, act: anytype, rows: u32, experts_packed: u32, topk: u32, limit: f32, counted: anytype) void {
+    const experts = experts_packed & 0xffff;
+    gatherGluCountedBm(e, p, x, sums, gate, up, offsets, order, act, rows, experts_packed, topk, limit, counted, tileRows(rows, experts, true));
+}
+
+pub fn gatherGluCountedBm(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, gate: anytype, up: anytype, offsets: anytype, order: anytype, act: anytype, rows: u32, experts_packed: u32, topk: u32, limit: f32, counted: anytype, bm: u32) void {
     std.debug.assert(gate.n % 32 == 0 and gate.k % 64 == 0 and gate.n == up.n and gate.k == up.k);
     const pk = experts_packed;
     const few = pk >> 16;
     const experts = pk & 0xffff;
-    const bm: u32 = tileRows(rows, experts, true);
-    e.setPipeline(p[if (bm == 64) 7 else 6]);
+    const pipe_idx: usize = if (bm == 128) 11 else if (bm == 64) 7 else 6;
+    const tg = if (bm == 128) mtl.Size.of(32, 4, 2) else mtl.Size.of(32, 2, 2);
+    e.setPipeline(p[pipe_idx]);
     bind(e, 0, x);
     bind(e, 1, gate.w);
     bind(e, 2, gate.s);
@@ -212,11 +261,11 @@ pub fn gatherGluCounted(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anyty
     bind(e, 11, up.b);
     e.setValue([2]f32{ @floatFromInt(topk), limit }, 12);
     if (@TypeOf(counted) != @TypeOf(null)) {
-        e.dispatchIndirect(counted.buf, counted.off, mtl.Size.of(32, 2, 2));
+        e.dispatchIndirect(counted.buf, counted.off, tg);
         return;
     }
     const tiles = @min(rows / (few + 1), (rows + bm - 1) / bm + experts - 1); // each expert's last tile may be partial
-    e.dispatchGroups(mtl.Size.of(gate.n / 32, tiles, 1), mtl.Size.of(32, 2, 2));
+    e.dispatchGroups(mtl.Size.of(gate.n / 32, tiles, 1), tg);
 }
 
 /// `gatherGlu` in a `.weighted` format: each sorted pair's activations times its route weight (`weights`, fp32 [rows]).
@@ -228,6 +277,11 @@ pub fn gatherGluWeighted(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anyt
 pub fn gatherGluWeightedCounted(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, gate: anytype, up: anytype, offsets: anytype, order: anytype, weights: anytype, act: anytype, rows: u32, experts: u32, topk: u32, limit: f32, counted: anytype) void {
     bind(e, 13, weights);
     gatherGluCounted(e, p, x, sums, gate, up, offsets, order, act, rows, experts, topk, limit, counted);
+}
+
+pub fn gatherGluWeightedCountedBm(e: mtl.ComputeEncoder, p: Pipes, x: anytype, sums: anytype, gate: anytype, up: anytype, offsets: anytype, order: anytype, weights: anytype, act: anytype, rows: u32, experts: u32, topk: u32, limit: f32, counted: anytype, bm: u32) void {
+    bind(e, 13, weights);
+    gatherGluCountedBm(e, p, x, sums, gate, up, offsets, order, act, rows, experts, topk, limit, counted, bm);
 }
 
 /// The code at bit `at` of a little-endian bit stream (MLX's packing at every width).

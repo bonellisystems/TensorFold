@@ -456,10 +456,18 @@ pub const Enc = struct {
                 am.quantRows(self.ep.*, q8, cols8(wa), xr, sums, xq, xa, @intCast(rows), @intCast(wa.k));
                 self.fence();
                 am.bindScales(self.ep.*, xa);
-                am.dense(self.ep.*, q8, xq, sums, matrix(wa), Ref{ .buf = ya }, @intCast(rows));
+                if (rows >= 512 and (if (wa.sym) wa.k % 256 == 0 else wa.bits == 4 and wa.group == 64 and wa.n >= 2048 and wa.k % 64 == 0)) {
+                    am.dense128(self.ep.*, q8, xq, sums, matrix(wa), Ref{ .buf = ya }, @intCast(rows));
+                } else {
+                    am.dense(self.ep.*, q8, xq, sums, matrix(wa), Ref{ .buf = ya }, @intCast(rows));
+                }
                 self.with();
                 self.fence();
-                am.dense(self.ep.*, q8, xq, sums, matrix(wb), Ref{ .buf = yb }, @intCast(rows));
+                if (rows >= 512 and (if (wb.sym) wb.k % 256 == 0 else wb.bits == 4 and wb.group == 64 and wb.n >= 2048 and wb.k % 64 == 0)) {
+                    am.dense128(self.ep.*, q8, xq, sums, matrix(wb), Ref{ .buf = yb }, @intCast(rows));
+                } else {
+                    am.dense(self.ep.*, q8, xq, sums, matrix(wb), Ref{ .buf = yb }, @intCast(rows));
+                }
                 return;
             };
         };
@@ -498,7 +506,11 @@ pub const Enc = struct {
             if (p8) |q8| am.quantRows(self.ep.*, q8, cols8(w), xr, sums, xq, xa, @intCast(rows), @intCast(w.k)) else am.rowSums(self.ep.*, p, @intCast(w.group), xr, sums, @intCast(rows), @intCast(w.k));
             self.fence();
             if (p8 != null) am.bindScales(self.ep.*, xa);
-            am.dense(self.ep.*, p8 orelse p, if (p8 != null) xq else xr, sums, matrix(w), Ref{ .buf = y, .off = y_off }, @intCast(rows));
+            if (p8 != null and rows >= 512 and (if (w.sym) w.k % 256 == 0 else w.bits == 4 and w.group == 64 and w.n >= 2048 and w.k % 64 == 0)) {
+                am.dense128(self.ep.*, p8.?, xq, sums, matrix(w), Ref{ .buf = y, .off = y_off }, @intCast(rows));
+            } else {
+                am.dense(self.ep.*, p8 orelse p, if (p8 != null) xq else xr, sums, matrix(w), Ref{ .buf = y, .off = y_off }, @intCast(rows));
+            }
             return;
         };
         skipping = skips("rows");
@@ -627,7 +639,11 @@ pub const Enc = struct {
                     }
                     self.fence();
                     if (p8 != null) am.bindScales(self.ep.*, Ref{ .buf = s.da });
-                    am.denseBatch(self.ep.*, p8 orelse p, if (p8 != null) xq else xr, sums, matrix(x.one), Ref{ .buf = s.oa }, @intCast(rows), c.o_groups, .{ .x_row = g * c.group_in, .y_row = g * c.o_rank, .sums_row = g, .x_batch = c.group_in, .y_batch = c.o_rank, .sums_batch = 1, .w_batch = c.o_rank });
+                    if (p8 != null and rows >= 512 and (if (x.one.sym) c.group_in % 256 == 0 else x.one.bits == 4 and x.one.group == 64 and c.group_in % 64 == 0)) {
+                        am.denseBatch128(self.ep.*, p8.?, xq, sums, matrix(x.one), Ref{ .buf = s.oa }, @intCast(rows), c.o_groups, .{ .x_row = g * c.group_in, .y_row = g * c.o_rank, .sums_row = g, .x_batch = c.group_in, .y_batch = c.o_rank, .sums_batch = 1, .w_batch = c.o_rank });
+                    } else {
+                        am.denseBatch(self.ep.*, p8 orelse p, if (p8 != null) xq else xr, sums, matrix(x.one), Ref{ .buf = s.oa }, @intCast(rows), c.o_groups, .{ .x_row = g * c.group_in, .y_row = g * c.o_rank, .sums_row = g, .x_batch = c.group_in, .y_batch = c.o_rank, .sums_batch = 1, .w_batch = c.o_rank });
+                    }
                     return;
                 };
                 if (!x.one.fp4 and x.one.sum == .f32 and (x.one.bits == 4 or x.one.bits == 8) and x.one.n % 4 == 0) {
@@ -1165,7 +1181,18 @@ fn runSegs(m: *Model, s: *st.Scratch, segs: []const Seg, head: Head, dump: ?Dump
                 x.groups(.{ rows, 1, 1 }, .{ 1024, 1, 1 });
             }
         },
-        .lasts => for (segs, 0..) |g, i| x.linear(w.head, s.normed, (g.r0 + g.tokens.len - 1) * c.hidden * 2, s.logits, i * c.vocab * 2, 1),
+        .lasts => if (segs.len > 1 and wide) {
+            // Single-read batched LM head for multi-prompt bursts (gathers each stream's last normed row into dead s.x)
+            var last_idx: [max_segs]i32 = undefined;
+            for (segs, 0..) |g, i| last_idx[i] = @intCast(g.r0 + g.tokens.len - 1);
+            x.pipe("ds_take_rows");
+            x.buf(s.normed, 0, 0);
+            x.ep.*.setBytes(std.mem.sliceAsBytes(last_idx[0..segs.len]), 1);
+            x.buf(s.x, 0, 2);
+            x.args(CopyArgs{ .width = c.hidden, .ring = 0 }, 3);
+            x.threads(.{ c.hidden, segs.len, 1 }, .{ 256, 1, 1 });
+            x.linear(w.head, s.x, 0, s.logits, 0, segs.len);
+        } else for (segs, 0..) |g, i| x.linear(w.head, s.normed, (g.r0 + g.tokens.len - 1) * c.hidden * 2, s.logits, i * c.vocab * 2, 1),
     }
     e.end();
     var t_commit: std.c.timespec = undefined;

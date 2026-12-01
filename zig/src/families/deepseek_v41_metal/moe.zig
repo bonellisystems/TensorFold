@@ -146,7 +146,9 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
         const few: u32 = if (small) fwd.lone_few else if (fwd.hybrid > 0 and x.few and mo.w1.one.n == mo.w3.one.n) fwd.hybrid else 0;
         const pk: u32 = @as(u32, @intCast(experts)) | few << 16;
         // the gathers' tiles counted by the sort's scan: their dispatches take exactly the tiles there are
-        const sort = SortArgs{ .slots = @intCast(slots), .experts = @intCast(experts), .few = @intCast(few), .bm_a = @intCast(am.tileRows(@intCast(slots), @intCast(experts), true)), .cols_a = @intCast(mo.w1.one.n / 32), .bm_b = @intCast(am.tileRows(@intCast(slots), @intCast(experts), false)), .cols_b = @intCast(mo.w2.one.n / 64) };
+        const bm_a = am.tileRowsFor(@intCast(slots), @intCast(experts), true, folded and mo.w1.one.k % 256 == 0);
+        const bm_b = am.tileRowsFor(@intCast(slots), @intCast(experts), false, folded and mo.w2.one.k % 256 == 0);
+        const sort = SortArgs{ .slots = @intCast(slots), .experts = @intCast(experts), .few = @intCast(few), .bm_a = @intCast(bm_a), .cols_a = @intCast(mo.w1.one.n / 32), .bm_b = @intCast(bm_b), .cols_b = @intCast(mo.w2.one.n / 64) };
         const counted = fwd.counted_tiles;
         std.debug.assert(experts <= 1024);
         x.pipe("ds_sort_count");
@@ -189,8 +191,8 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
         x.fence();
         if (int8) am.bindScales(e, xa);
         if (counted) {
-            am.gatherGluWeightedCounted(e, p, if (int8) xq else normed, sums, fwd.matrixFor(mo.w1, by_code, folded), fwd.matrixFor(mo.w3, by_code, folded), offs, order, fwd.Ref{ .buf = s.wsort }, act, @intCast(slots), pk, @intCast(topk), c.swiglu_limit, fwd.Ref{ .buf = s.tile_counts });
-        } else am.gatherGluWeighted(e, p, if (int8) xq else normed, sums, fwd.matrixFor(mo.w1, by_code, folded), fwd.matrixFor(mo.w3, by_code, folded), offs, order, fwd.Ref{ .buf = s.wsort }, act, @intCast(slots), pk, @intCast(topk), c.swiglu_limit);
+            am.gatherGluWeightedCountedBm(e, p, if (int8) xq else normed, sums, fwd.matrixFor(mo.w1, by_code, folded), fwd.matrixFor(mo.w3, by_code, folded), offs, order, fwd.Ref{ .buf = s.wsort }, act, @intCast(slots), pk, @intCast(topk), c.swiglu_limit, fwd.Ref{ .buf = s.tile_counts }, bm_a);
+        } else am.gatherGluWeightedCountedBm(e, p, if (int8) xq else normed, sums, fwd.matrixFor(mo.w1, by_code, folded), fwd.matrixFor(mo.w3, by_code, folded), offs, order, fwd.Ref{ .buf = s.wsort }, act, @intCast(slots), pk, @intCast(topk), c.swiglu_limit, null, bm_a);
         if (few > 0) {
             x.with();
             x.grouped(mo.w1, slots, s.normed, s.units, s.gate, false);
@@ -206,8 +208,8 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
         x.fence();
         if (int8) am.bindScales(e, xa);
         if (counted) {
-            am.gatherToCounted(e, p, if (int8) xq else act, sums, fwd.matrixFor(mo.w2, by_code, folded), offs, fwd.Ref{ .buf = s.experts }, order, @intCast(slots), pk, fwd.Ref{ .buf = s.tile_counts, .off = 12 });
-        } else am.gatherTo(e, p, if (int8) xq else act, sums, fwd.matrixFor(mo.w2, by_code, folded), offs, fwd.Ref{ .buf = s.experts }, order, @intCast(slots), pk);
+            am.gatherToCountedBm(e, p, if (int8) xq else act, sums, fwd.matrixFor(mo.w2, by_code, folded), offs, fwd.Ref{ .buf = s.experts }, order, @intCast(slots), pk, fwd.Ref{ .buf = s.tile_counts, .off = 12 }, bm_b);
+        } else am.gatherToCountedBm(e, p, if (int8) xq else act, sums, fwd.matrixFor(mo.w2, by_code, folded), offs, fwd.Ref{ .buf = s.experts }, order, @intCast(slots), pk, null, bm_b);
         if (few > 0) {
             x.with();
             x.grouped(mo.w2, slots, s.gate, s.units, s.experts, true);

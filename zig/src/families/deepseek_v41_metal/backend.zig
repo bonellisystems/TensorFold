@@ -135,12 +135,16 @@ pub const Metal = struct {
         if (model.kernels.nax_fp4f != null and model.weights.layers[0].moe.w1.fold != null) {
             am.glu_rows_64 = 24;
             am.to_rows_64 = 24;
+            am.glu_rows_128 = 36;
+            am.to_rows_128 = 36;
         }
-        // TF_DS_TILE_ROWS=glu,plain: the mean rows an expert from which the gathers take 64-row tiles (200,64; folded 24,24)
+        // TF_DS_TILE_ROWS=glu,plain[,glu128,plain128]: the mean rows an expert from which gathers take 64- or 128-row tiles
         if (std.c.getenv("TF_DS_TILE_ROWS")) |v| {
             var it = std.mem.tokenizeScalar(u8, std.mem.span(v), ',');
             if (it.next()) |t| am.glu_rows_64 = std.fmt.parseInt(u32, t, 10) catch am.glu_rows_64;
             if (it.next()) |t| am.to_rows_64 = std.fmt.parseInt(u32, t, 10) catch am.to_rows_64;
+            if (it.next()) |t| am.glu_rows_128 = std.fmt.parseInt(u32, t, 10) catch am.glu_rows_128;
+            if (it.next()) |t| am.to_rows_128 = std.fmt.parseInt(u32, t, 10) catch am.to_rows_128;
         }
         if (std.c.getenv("TF_DS_NO_LONG") != null) long_drafts = false;
         if (std.c.getenv("TF_DS_NO_LONG_COPIES") != null) long_copies = false;
