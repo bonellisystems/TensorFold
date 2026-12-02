@@ -42,6 +42,7 @@ const RowsArgs = extern struct { n: i32, x_stride: i32, y_stride: i32, eps: f32 
 pub const GemvArgs = extern struct { rows: i32, n: i32, k: i32, group_n: i32, x_stride: i32, y_stride: i32 };
 const RopeArgs = extern struct { heads: i32, stride: i32, offset: i32, inverse: i32 };
 const CopyArgs = extern struct { width: i32, ring: i32 };
+const RingCopyArgs = extern struct { start_pos: i32, count: i32, src_ring: i32, dst_ring: i32 };
 const AttnArgs = extern struct { first_pos: i32, ring: i32, window: i32, picks: i32, scale: f32, window_end: i32 = -1, fuse_out: i32 = 0 };
 const AttnBatchSeg = extern struct { ring: u64, comp: u64, first_pos: i32, r0: i32, picks_off: i32, win_end: i32 = -1 };
 pub const BfGemmArgs = extern struct { rows: i32, n: i32, k: i32, x_stride: i32, y_stride: i32 };
@@ -80,6 +81,8 @@ pub fn matrix(w: row.Weights) Matrix {
 pub var profile: ?*[sections.len]f64 = null;
 /// Seconds a call spends encoding (to its commit), on the GPU, and in all, summed over calls when set.
 pub var timing: ?*[3]f64 = null;
+/// Last `runSegs` breakdown in ms (host engram, GPU command buffer, ahead.prepare) for TF_DS_PASSES diagnostics.
+pub var last_pass_ms: [3]f64 = .{ 0, 0, 0 };
 /// TF_DS_CAPTURE (with TF_DS_LOGITS): what each block's dense projections read over the file's tokens, a file a
 /// layer, a call's rows of each in turn (bf16): the attention's normed input [hidden], wq_b's [q_rank], wo_a's
 /// [heads * head_dim], wo_b's [o_groups * o_rank], the MoE's normed input [hidden], the shared expert's w2's
@@ -155,7 +158,7 @@ pub var group_single: i32 = 0; // 1: every slot alone (a check); 2: pairs and si
 /// The same for a wide round's experts on the row kernels (`hybrid`).
 pub var hybrid_single: i32 = 0;
 /// Rows under which a wide shared round's shared expert stays on the row kernels, beside the routed experts.
-pub var side_rows: usize = 512;
+pub var side_rows: usize = 1024;
 /// A check (TF_DS_DUMMY): this many extra trivial dispatches, each behind its own barrier, a layer: what a stage costs.
 pub var dummy_stages: usize = 0;
 /// Barriers and dispatches a forward encodes, counted when `profile` or `timing` is set.
@@ -656,8 +659,36 @@ pub const Enc = struct {
         }
     }
 
+    /// Determine fused epilogue mode for `ds_attend_nax` / `ds_attend_nax_batch` feeding `wo_a`:
+    /// 0 = solo (<nax_rows): pre-RoPEd Q, raw O + separate ds_rope_fp8 (spreads across all 80 cores);
+    /// 1 = fused fwd Q-RoPE + inv O-RoPE + FP8 QDQ -> s.o (100% bit-exact; skips ds_rope(Q) + ds_rope_fp8);
+    /// 2 = FUSE 1 + group-64 int8 -> s.dq/s.da/s.sums (skips ds_rope(Q), s.o, ds_rope_fp8, woA quantRows);
+    /// 3 = FUSE 1 -> s.o + group-64 fp32 s.sums (wide BF16 woA; skips ds_rope(Q), ds_rope_fp8, woA rowSums).
+    pub fn woAFuseMode(self: Enc, w: wts.WoA, rows: usize) u8 {
+        if (rows < nax_rows) return 0;
+        if (capture != null) return 1;
+        switch (w) {
+            .bf16 => return 1,
+            .affine => |x| {
+                if (self.nax(x.one) == null) return 1;
+                const will_split = self.stretches(x.one, rows, c.o_groups, c.o_groups * c.o_rank) != null;
+                var whole = x.one;
+                whole.k = c.o_groups * c.group_in;
+                const p8 = self.nax8(whole, rows, will_split);
+                if (p8 != null and cols8(x.one) == 64 and self.s.dq.length() > 0) return 2;
+                if (p8 == null and wide and x.one.group == 64) return 3;
+                return 1;
+            },
+        }
+    }
+
     /// s.oa [rows, 8 x 1024] = each group's 4,096 of s.o [rows, 64 x 512] times its block of wo_a.
     pub fn woA(self: Enc, w: wts.WoA, rows: usize) void {
+        self.woAWith(w, rows, false);
+    }
+
+    /// `woA`, skipping `quantRows` / `rowSums` when `ds_attend_nax` already produced `s.dq`/`s.da`/`s.sums` (`prepped`).
+    pub fn woAWith(self: Enc, w: wts.WoA, rows: usize, prepped: bool) void {
         const s = self.s;
         switch (w) {
             .bf16 => |t| self.gemv(false, t, s.o, 0, c.heads * c.head_dim, s.oa, 0, rows, c.o_groups * c.o_rank, c.group_in, c.o_rank),
@@ -672,8 +703,10 @@ pub const Enc = struct {
                     whole.k = c.o_groups * c.group_in;
                     const p8 = self.nax8(whole, rows, will_split != null);
                     const xq = Ref{ .buf = s.dq };
-                    self.fence();
-                    if (p8) |q8| am.quantRows(self.ep.*, q8, cols8(x.one), xr, sums, xq, Ref{ .buf = s.da }, @intCast(rows * c.o_groups), c.group_in) else am.rowSums(self.ep.*, p, @intCast(x.one.group), xr, sums, @intCast(rows * c.o_groups), c.group_in);
+                    if (!prepped) {
+                        self.fence();
+                        if (p8) |q8| am.quantRows(self.ep.*, q8, cols8(x.one), xr, sums, xq, Ref{ .buf = s.da }, @intCast(rows * c.o_groups), c.group_in) else am.rowSums(self.ep.*, p, @intCast(x.one.group), xr, sums, @intCast(rows * c.o_groups), c.group_in);
+                    }
                     if (will_split) |st_| {
                         // a wide round: each group's block in depth stretches, the groups side by side
                         const kg = c.group_in / x.one.group;
@@ -774,12 +807,26 @@ pub const Enc = struct {
     }
 
     /// Attention over rows' windows and `picks` compressed keys (RoPE in and out, fp8): split by keys, or by row.
-    pub fn attend(self: Enc, q: Buffer, ring: Buffer, comp: Buffer, picks_buf: Buffer, picks: usize, ratio: usize, sink: wts.Tensor, o: Buffer, window_end: i32, freq: Buffer) void {
+    /// Returns true if `woA`'s `s.dq`/`s.da`/`s.sums` were pre-populated by fused NAX attention epilogue.
+    pub fn attend(self: Enc, q: Buffer, ring: Buffer, comp: Buffer, picks_buf: Buffer, picks: usize, ratio: usize, sink: wts.Tensor, o: Buffer, window_end: i32, freq: Buffer, fuse_mode: u8) bool {
+        return self.attendRing(q, ring, st.ring, comp, picks_buf, picks, ratio, sink, o, window_end, freq, fuse_mode);
+    }
+
+    /// `attend` with explicit window ring size (`st.ring` normally, `st.prefill_ring` for >max_rows `runEncoder` chunks).
+    pub fn attendRing(self: Enc, q: Buffer, ring: Buffer, ring_size: usize, comp: Buffer, picks_buf: Buffer, picks: usize, ratio: usize, sink: wts.Tensor, o: Buffer, window_end: i32, freq: Buffer, fuse_mode: u8) bool {
         const s = self.s;
         if ((self.units and self.rows >= nax_rows) or (wide and self.rows >= attend_nax_min and self.m.kernels.attend_nax != null)) {
-            self.rope(q, self.rows, c.heads, c.head_dim, s.pos, freq, false);
-            const tensor_attend = self.m.kernels.attend_nax; // on the tensor units when the GPU has them
-            const aa = AttnArgs{ .first_pos = @intCast(self.base), .ring = st.ring, .window = c.window, .picks = @intCast(picks), .scale = 1.0 / @sqrt(@as(f32, c.head_dim)), .window_end = window_end, .fuse_out = @intFromBool(tensor_attend != null) };
+            const k = &self.m.kernels;
+            const tensor_attend: ?mtl.Pipeline = switch (fuse_mode) {
+                2 => k.attend_nax_f2 orelse k.attend_nax_f1 orelse k.attend_nax,
+                3 => k.attend_nax_f3 orelse k.attend_nax_f1 orelse k.attend_nax,
+                1 => k.attend_nax_f1 orelse k.attend_nax,
+                else => k.attend_nax,
+            };
+            const fused_q = tensor_attend != null and fuse_mode >= 1 and k.attend_nax_f1 != null;
+            if (!fused_q) self.rope(q, self.rows, c.heads, c.head_dim, s.pos, freq, false);
+            const fm: i32 = if (fused_q) @intCast(fuse_mode) else 0;
+            const aa = AttnArgs{ .first_pos = @intCast(self.base), .ring = @intCast(ring_size), .window = c.window, .picks = @intCast(picks), .scale = 1.0 / @sqrt(@as(f32, c.head_dim)), .window_end = window_end, .fuse_out = fm };
             if (tensor_attend) |p| {
                 skipping = skips("ds_attend_nax");
                 self.ep.*.setPipeline(p);
@@ -793,18 +840,22 @@ pub const Enc = struct {
             self.args(aa, 6);
             if (tensor_attend != null) {
                 self.buf(freq, 0, 7);
+                self.buf(if (fm == 2) s.dq else o, 0, 8);
+                self.buf(if (fm == 2) s.da else o, 0, 9);
+                self.buf(if (fm >= 2) s.sums else o, 0, 10);
                 self.groups(.{ c.heads / 32, self.rows, 1 }, .{ 256, 1, 1 });
-                self.ropeFp8(o, self.rows, s.pos, freq);
-                return;
+                if (!fused_q) self.ropeFp8(o, self.rows, s.pos, freq);
+                return fm >= 2;
             }
             self.groups(.{ c.heads / 8, self.rows, 1 }, .{ 512, 1, 1 });
             self.rope(o, self.rows, c.heads, c.head_dim, s.pos, freq, true);
             self.fp8(o, self.rows, c.heads * c.head_dim);
-            return;
+            return false;
         }
         const chunks = self.attnChunks(picks, ratio, window_end);
         self.attendSplit(q, ring, comp, picks_buf, picks, chunks, window_end, freq, false);
         self.attendMerge(chunks, sink, o, freq, false);
+        return false;
     }
 
     /// The 16-key chunks a split attention's rows can see: their window, then their visible picks (ds_topk writes a
@@ -837,13 +888,21 @@ pub const Enc = struct {
         self.args(aa, 6);
         if (tensor_attend != null) {
             self.buf(freq, 0, 7);
+            self.buf(o, 0, 8);
+            self.buf(o, 0, 9);
+            self.buf(o, 0, 10);
             self.groups(.{ c.heads / 32, self.rows, 1 }, .{ 256, 1, 1 });
         } else self.groups(.{ c.heads / 8, self.rows, 1 }, .{ 512, 1, 1 });
     }
 
     /// Single-dispatch batched NAX attention across all streams with fused inverse RoPE + FP8 QDQ (returns true if dispatched).
-    pub fn attendTensorBatch(self: Enc, q: Buffer, picks_buf: Buffer, picks: usize, sink: wts.Tensor, o: Buffer, freq: Buffer, layer_i: usize, si: ?usize) bool {
-        const p = self.m.kernels.attend_nax_batch orelse return false;
+    pub fn attendTensorBatch(self: Enc, q: Buffer, picks_buf: Buffer, picks: usize, sink: wts.Tensor, o: Buffer, freq: Buffer, layer_i: usize, si: ?usize, fuse_mode: u8) bool {
+        const kn = &self.m.kernels;
+        const p = (switch (fuse_mode) {
+            2 => kn.attend_nax_batch_f2,
+            3 => kn.attend_nax_batch_f3,
+            else => kn.attend_nax_batch,
+        } orelse kn.attend_nax_batch) orelse return false;
         if (self.segs.len == 0 or self.segs.len > max_segs or self.rows > self.s.rows) return false;
         comptime std.debug.assert(@sizeOf(AttnBatchSeg) == 32);
         const seg_base = layer_i * max_segs;
@@ -867,7 +926,8 @@ pub const Enc = struct {
                 n_res += 1;
             }
         }
-        const aa = AttnArgs{ .first_pos = 0, .ring = st.ring, .window = c.window, .picks = @intCast(picks), .scale = 1.0 / @sqrt(@as(f32, c.head_dim)), .window_end = -1, .fuse_out = 1 };
+        const fm: i32 = @intCast(fuse_mode);
+        const aa = AttnArgs{ .first_pos = 0, .ring = st.ring, .window = c.window, .picks = @intCast(picks), .scale = 1.0 / @sqrt(@as(f32, c.head_dim)), .window_end = -1, .fuse_out = fm };
         skipping = skips("ds_attend_nax");
         self.ep.*.useResources(res_ids[0..n_res], mtl.ResourceUsage.read);
         self.ep.*.setPipeline(p);
@@ -879,14 +939,21 @@ pub const Enc = struct {
         self.buf(freq, 0, 5);
         self.buf(self.s.attn_segs, seg_base * @sizeOf(AttnBatchSeg), 6);
         self.buf(self.s.row_seg, 0, 7);
+        self.buf(if (fm == 2) self.s.dq else o, 0, 8);
+        self.buf(if (fm == 2) self.s.da else o, 0, 9);
+        self.buf(if (fm >= 2) self.s.sums else o, 0, 10);
         self.groups(.{ c.heads / 32, self.rows, 1 }, .{ 256, 1, 1 });
-        self.ropeFp8(o, self.rows, self.s.pos, freq);
         return true;
     }
 
-    /// Single-dispatch batched NAX attention for DSpark draft stages (eliminates FP32 split/merge PO traffic).
-    pub fn attendStageBatch(self: Enc, q: Buffer, kv: Buffer, picks_buf: Buffer, each: usize, sink: wts.Tensor, o: Buffer, freq: Buffer, reqs: []const @import("draft.zig").DraftSeg, stage: usize) bool {
-        const p = self.m.kernels.attend_nax_batch orelse return false;
+    /// Single-dispatch batched NAX attention for DSpark draft stages (eliminates FP32 split/merge PO traffic + ds_rope_fp8).
+    pub fn attendStageBatch(self: Enc, q: Buffer, kv: Buffer, picks_buf: Buffer, each: usize, sink: wts.Tensor, o: Buffer, freq: Buffer, reqs: []const @import("draft.zig").DraftSeg, stage: usize, fuse_mode: u8) bool {
+        const k = &self.m.kernels;
+        const p = (switch (fuse_mode) {
+            2 => k.attend_nax_batch_f2,
+            3 => k.attend_nax_batch_f3,
+            else => k.attend_nax_batch,
+        } orelse k.attend_nax_batch) orelse return false;
         if (reqs.len == 0 or reqs.len > max_segs or self.rows > self.s.rows) return false;
         const seg_base = stage * max_segs;
         const descs = self.s.attn_segs.slice(AttnBatchSeg, seg_base + reqs.len)[seg_base..];
@@ -897,7 +964,7 @@ pub const Enc = struct {
             descs[i] = .{
                 .ring = ring_buf.gpuAddress(),
                 .comp = kv_addr + @as(u64, @intCast(i * each * c.head_dim * 2)),
-                .first_pos = @intCast(r.at),
+                .first_pos = @intCast(r.at + 1),
                 .r0 = @intCast(i * each),
                 .picks_off = @intCast(i * each),
                 .win_end = @intCast(r.at),
@@ -905,8 +972,8 @@ pub const Enc = struct {
             res_ids[i] = ring_buf.id;
         }
         res_ids[reqs.len] = kv.id;
-        const aa = AttnArgs{ .first_pos = 0, .ring = st.ring, .window = c.window, .picks = @intCast(each), .scale = 1.0 / @sqrt(@as(f32, c.head_dim)), .window_end = -1, .fuse_out = 0 };
-        self.rope(q, self.rows, c.heads, c.head_dim, self.s.pos, freq, false);
+        const fm: i32 = @intCast(@max(fuse_mode, 1));
+        const aa = AttnArgs{ .first_pos = 0, .ring = st.ring, .window = c.window, .picks = @intCast(each), .scale = 1.0 / @sqrt(@as(f32, c.head_dim)), .window_end = -1, .fuse_out = fm };
         skipping = skips("ds_attend_nax");
         self.ep.*.useResources(res_ids[0 .. reqs.len + 1], mtl.ResourceUsage.read);
         self.ep.*.setPipeline(p);
@@ -918,8 +985,10 @@ pub const Enc = struct {
         self.buf(freq, 0, 5);
         self.buf(self.s.attn_segs, seg_base * @sizeOf(AttnBatchSeg), 6);
         self.buf(self.s.row_seg, 0, 7);
+        self.buf(if (fm == 2) self.s.dq else o, 0, 8);
+        self.buf(if (fm == 2) self.s.da else o, 0, 9);
+        self.buf(if (fm >= 2) self.s.sums else o, 0, 10);
         self.groups(.{ c.heads / 32, self.rows, 1 }, .{ 256, 1, 1 });
-        self.ropeFp8(o, self.rows, self.s.pos, freq);
         return true;
     }
 
@@ -1004,14 +1073,29 @@ pub const Enc = struct {
 
     /// The window keys' tail in place (kv_norm, RoPE, fp8), then into `ring` at their positions when given.
     pub fn kvFinish(self: Enc, kv: Buffer, norm: wts.Tensor, freq: Buffer, ring: ?Buffer) void {
+        self.kvFinishRing(kv, norm, freq, ring, st.ring);
+    }
+
+    /// `kvFinish` with explicit destination ring size (`st.ring` or `st.prefill_ring`).
+    pub fn kvFinishRing(self: Enc, kv: Buffer, norm: wts.Tensor, freq: Buffer, ring: ?Buffer, ring_size: usize) void {
         self.pipe("ds_kv_finish");
         self.at(kv, c.head_dim * 2, 0);
         self.tensor(norm, 1);
         self.at(self.s.pos, 4, 2);
         self.buf(freq, 0, 3);
         if (ring) |r| self.buf(r, 0, 4) else self.at(kv, c.head_dim * 2, 4);
-        self.args([2]f32{ c.norm_eps, if (ring != null) @floatFromInt(st.ring) else 0 }, 5);
+        self.args([2]f32{ c.norm_eps, if (ring != null) @floatFromInt(ring_size) else 0 }, 5);
         self.groups(.{ self.rows, 1, 1 }, .{ 256, 1, 1 });
+    }
+
+    /// Copy `count` HD-wide BF16 window rows for positions [start_pos, start_pos + count) between two ring buffers.
+    pub fn copyRing(self: Enc, src: Buffer, dst: Buffer, start_pos: usize, count: usize, src_ring: usize, dst_ring: usize) void {
+        if (count == 0) return;
+        self.pipe("ds_copy_ring");
+        self.buf(src, 0, 0);
+        self.buf(dst, 0, 1);
+        self.args(RingCopyArgs{ .start_pos = @intCast(start_pos), .count = @intCast(count), .src_ring = @intCast(src_ring), .dst_ring = @intCast(dst_ring) }, 2);
+        self.threads(.{ c.head_dim, count, 1 }, .{ 256, 1, 1 });
     }
 
     /// Single-dispatch multi-stream `kvFinish` into each stream's window ring (`stage_idx == null`) or draft stage ring.
@@ -1036,18 +1120,26 @@ pub const Enc = struct {
     }
 
     pub fn put(self: Enc, src: Buffer, positions: Buffer, dst: Buffer, rows: usize, width: usize, ring: usize) void {
+        self.putAt(src, self.r0 * width * 2, positions, self.r0 * 4, dst, rows, width, ring);
+    }
+
+    pub fn putAt(self: Enc, src: Buffer, src_off: usize, positions: Buffer, pos_off: usize, dst: Buffer, rows: usize, width: usize, ring: usize) void {
         self.pipe("ds_put_rows");
-        self.at(src, width * 2, 0);
-        self.at(positions, 4, 1);
+        self.buf(src, src_off, 0);
+        self.buf(positions, pos_off, 1);
         self.buf(dst, 0, 2);
         self.args(CopyArgs{ .width = @intCast(width), .ring = @intCast(ring) }, 3);
         self.threads(.{ width, rows, 1 }, .{ @min(width, 256), 1, 1 });
     }
 
     pub fn putF32(self: Enc, src: Buffer, positions: Buffer, dst: Buffer, rows: usize, width: usize, ring: usize) void {
+        self.putF32At(src, self.r0 * width * 4, positions, self.r0 * 4, dst, rows, width, ring);
+    }
+
+    pub fn putF32At(self: Enc, src: Buffer, src_off: usize, positions: Buffer, pos_off: usize, dst: Buffer, rows: usize, width: usize, ring: usize) void {
         self.pipe("ds_put_rows_f32");
-        self.at(src, width * 4, 0);
-        self.at(positions, 4, 1);
+        self.buf(src, src_off, 0);
+        self.buf(positions, pos_off, 1);
         self.buf(dst, 0, 2);
         self.args(CopyArgs{ .width = @intCast(width), .ring = @intCast(ring) }, 3);
         self.threads(.{ width, rows, 1 }, .{ @min(width, 256), 1, 1 });
@@ -1057,7 +1149,7 @@ pub const Enc = struct {
     pub fn boundary(self: Enc, hc: ?wts.Hc, pre_in: Buffer, pre_out: Buffer, norm: wts.Tensor) void {
         const s = self.s;
         self.settle(); // the boundary before this one's mixes: this one's expand and collapse read them
-        if (hc) |h| if (pending_expand and step_boundary and self.rows < mix_rows) {
+        if (hc) |h| if (pending_expand and step_boundary) {
             pending_expand = false;
             self.pipe("ds_hc_step");
             self.buf(s.x, 0, 0);
@@ -1098,6 +1190,13 @@ pub const Enc = struct {
                 const grid: [2]usize = if (by_rows) .{ c.hidden / 1024, (self.rows + 3) / 4 } else .{ c.hc * c.hidden / 1024, self.rows };
                 self.groups(.{ grid[0], grid[1], 1 }, .{ 256, 1, 1 });
                 std.mem.swap(Buffer, &s.x, &s.x2);
+            } else if (self.rows >= 64) {
+                self.pipe("ds_hc_mix_part_tiled");
+                self.buf(s.x, 0, 0);
+                self.tensor(h.fn_, 1);
+                self.buf(s.hc_part, 0, 2);
+                self.args(@as(i32, @intCast(self.rows)), 3);
+                self.groups(.{ c.hc * c.hidden / 1024, (self.rows + 15) / 16, 1 }, .{ 256, 1, 1 });
             } else {
                 self.pipe("ds_hc_mix_part");
                 self.buf(s.x, 0, 0);
@@ -1151,6 +1250,15 @@ pub const Enc = struct {
     fn mixPart(self: Enc) void {
         const s = self.s;
         mix_due = false;
+        if (self.rows >= 64) {
+            self.pipe("ds_hc_mix_part_tiled");
+            self.buf(s.x, 0, 0);
+            self.tensor(split_due.?.hc.fn_, 1);
+            self.buf(s.hc_part, 0, 2);
+            self.args(@as(i32, @intCast(self.rows)), 3);
+            self.groups(.{ c.hc * c.hidden / 1024, (self.rows + 15) / 16, 1 }, .{ 256, 1, 1 });
+            return;
+        }
         self.pipe("ds_hc_mix_part");
         self.buf(s.x, 0, 0);
         self.tensor(split_due.?.hc.fn_, 1);
@@ -1240,9 +1348,10 @@ pub fn manyPrompts(m: *Model, s: *st.Scratch, segs: []const Seg) !void {
 
 fn runSegs(m: *Model, s: *st.Scratch, segs: []const Seg, head: Head, dump: ?Dump, vis: ?*const Vis, next: ?Next, prompts: bool, carry: ?*st.Carry) !void {
     if (carry != null and (segs.len != 1 or head != .none or dump != null or vis != null)) return error.DeepseekSharedForward;
+    const row_cap: usize = if (carry != null and segs.len == 1) st.max_enc_rows else st.max_rows;
     var rows: usize = 0;
     for (segs) |g| {
-        if (g.r0 != rows or g.tokens.len == 0 or g.tokens.len > st.max_rows) return error.DeepseekRowsExceeded;
+        if (g.r0 != rows or g.tokens.len == 0 or g.tokens.len > row_cap) return error.DeepseekRowsExceeded;
         if (g.cache.len + g.tokens.len > g.cache.capacity) return error.DeepseekCacheFull;
         rows += g.tokens.len;
     }
@@ -1279,8 +1388,13 @@ fn runSegs(m: *Model, s: *st.Scratch, segs: []const Seg, head: Head, dump: ?Dump
         }
     }
     // the engram rows (layers 1 and 14 read them): gathered on the host once the first layer is on the GPU, when the
-    // forward goes in parts (`early`); else now
-    const early = commit_early and m.order != null and profile == null and dump == null and timing == null;
+    // forward goes in parts (`early`); else now. When `ready and next != null` (streaming multi-chunk prefill), skip
+    // splitting into parts so the entire chunk commits at once and `ahead.prepare` overlaps 100% of all 20 GPU layers
+    // instead of only the final ~200 ms tail (eliminating ~900 ms GPU idle stalls during cold Engram page faults!).
+    const early = commit_early and !(ready and next != null) and m.order != null and profile == null and dump == null and timing == null;
+    var ahead_done = false;
+    var ahead_s: f64 = 0;
+    var mid_gpu_s: f64 = 0;
     if (!early and !ready) host += try gatherEngram(m, s, segs, &dsts);
     if (profile) |p| p[10] += host;
     for (s.pre[0].slice(f32, rows * c.hc), 0..) |*v, i| v.* = if (i % c.hc == 0) 1 else 0;
@@ -1324,9 +1438,11 @@ fn runSegs(m: *Model, s: *st.Scratch, segs: []const Seg, head: Head, dump: ?Dump
             // the decoder layers wait for the pass's end (`runTail`): this layer's inputs are kept by position, and its
             // compressor, the last KV source's, takes every row now (the boundary as the layer itself takes it)
             x.flush();
-            x.put(s.x, s.pos, keep.x, rows, c.hc * c.hidden, st.ring);
+            const keep_n = @min(rows, st.ring);
+            const keep_off = rows - keep_n;
+            x.putAt(s.x, keep_off * c.hc * c.hidden * 2, s.pos, keep_off * 4, keep.x, keep_n, c.hc * c.hidden, st.ring);
             x.with();
-            x.putF32(s.pre[0], s.pos, keep.pre, rows, c.hc, st.ring);
+            x.putF32At(s.pre[0], keep_off * c.hc * 4, s.pos, keep_off * 4, keep.pre, keep_n, c.hc, st.ring);
             x.boundary(l.hc_attn, s.pre[0], s.pre[1], l.attn_norm);
             try x.cut(0);
             try idx.compress(x, c.kv_sources.len - 1, c.ratios[i], l.attn.compressor.?, l.attn.indexer.?, m.freq(i));
@@ -1350,7 +1466,31 @@ fn runSegs(m: *Model, s: *st.Scratch, segs: []const Seg, head: Head, dump: ?Dump
             x.threads(.{ c.hidden, 1, 1 }, .{ 256, 1, 1 });
         };
         try layer.block(x, i, l);
-        if (early and i % part_layers == 0 and i + 1 < c.layers and sent_n < sent.len) {
+        // Split large (>max_rows) encoder chunks at layer 9 into two ~700 ms waited command buffers so macOS IOGPU
+        // never triggers its >1s preemption stall (~850 ms), overlapping ahead.prepare inside Part A.
+        if (carry != null and rows > st.max_rows and i == 9 and profile == null and dump == null) {
+            x.settle();
+            e.end();
+            cb.commit();
+            if (next) |nx| if (segs.len == 1 and !ahead_done) {
+                var a0: std.c.timespec = undefined;
+                _ = std.c.clock_gettime(.MONOTONIC, &a0);
+                ahead.prepare(m, s, segs[0].cache, segs[0].cache.len + rows, nx);
+                var a1: std.c.timespec = undefined;
+                _ = std.c.clock_gettime(.MONOTONIC, &a1);
+                ahead_s = secs(a0, a1);
+                ahead_done = true;
+            };
+            cb.wait();
+            if (cb.status() != .completed) {
+                if (cb.failure()) |why| std.log.err("deepseek_v41: encoder part A failed: {s}", .{why});
+                return error.DeepseekGpuFailed;
+            }
+            mid_gpu_s += cb.gpuSeconds();
+            cb = m.queue.commandBuffer();
+            e = cb.compute(.concurrent);
+        }
+        if (early and i % part_layers == 0 and i + 1 < c.layers and sent_n < sent.len and !(carry != null and rows > st.max_rows and i > 0)) {
             // this much goes to the GPU now: it runs while the host gathers the engram rows (after layer 0, which
             // reads none) and encodes the layers after
             e.end();
@@ -1409,15 +1549,19 @@ fn runSegs(m: *Model, s: *st.Scratch, segs: []const Seg, head: Head, dump: ?Dump
     var t_commit: std.c.timespec = undefined;
     _ = std.c.clock_gettime(.MONOTONIC, &t_commit);
     cb.commit();
-    if (next) |nx| if (segs.len == 1) { // the next chunk's engram rows, on the host while the GPU runs this one
+    if (next) |nx| if (segs.len == 1 and !ahead_done) { // the next chunk's engram rows, on the host while the GPU runs this one
         var a0: std.c.timespec = undefined;
         _ = std.c.clock_gettime(.MONOTONIC, &a0);
         ahead.prepare(m, s, segs[0].cache, segs[0].cache.len + rows, nx);
         var a1: std.c.timespec = undefined;
         _ = std.c.clock_gettime(.MONOTONIC, &a1);
-        if (profile) |p| p[11] += secs(a0, a1);
+        ahead_s = secs(a0, a1);
     };
+    if (profile) |p| p[11] += ahead_s;
     cb.wait();
+    var gpu_s: f64 = mid_gpu_s + cb.gpuSeconds();
+    for (sent[0..sent_n]) |part| gpu_s += part.gpuSeconds();
+    last_pass_ms = .{ host * 1e3, gpu_s * 1e3, ahead_s * 1e3 };
     var parts_ok = true;
     for (sent[0..sent_n], 0..) |part, k| if (part.status() != .completed) {
         if (part.failure()) |why| std.log.err("deepseek_v41: the forward's part {d} of {d} failed: {s}", .{ k, sent_n + 1, why });

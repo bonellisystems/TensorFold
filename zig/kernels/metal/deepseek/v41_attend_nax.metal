@@ -36,16 +36,10 @@ struct BfGemmArgs {
 
 inline float ds_nax_e4m3_round(float v) {
   const float a = fabs(v);
-  if (a == 0.0f) return v;
-  float q;
-  if (a < 0.015625f) {
-    q = rint(a * 512.0f) / 512.0f;
-  } else {
-    const int e = ilogb(a);
-    const float step = ldexp(1.0f, e - 3);
-    q = rint(a / step) * step;
-  }
-  return copysign(q, v);
+  const float sub = rint(a * 512.0f) * 0.001953125f;
+  const uint b = as_type<uint>(a);
+  const float norm = as_type<float>((b + 0x7ffffu + ((b >> 20) & 1u)) & 0xfff00000u);
+  return copysign(select(norm, sub, a < 0.015625f), v);
 }
 
 inline float ds_nax_pow2_ceil(float x) {
@@ -53,6 +47,13 @@ inline float ds_nax_pow2_ceil(float x) {
   const int e = int((b >> 23) & 0xFF) - 127 + ((b & 0x7FFFFF) != 0 ? 1 : 0);
   return as_type<float>(uint(e + 127) << 23);
 }
+
+// Match v41.metal's `#pragma clang fp contract(off)` so fused Q/O RoPE is 100% bit-exact with ds_rope / ds_rope_fp8.
+#pragma clang fp contract(off)
+inline float2 ds_nax_rot(float re, float im, float cs, float sn) {
+  return float2(re * cs - im * sn, re * sn + im * cs);
+}
+#pragma clang fp contract(on)
 
 // An accumulator's element e: its column, a key (the M5 layout: this file is built only for GPUs with tensor units).
 inline short p_col(short e, short2 home) { return home.x + TF_COL(e); }
@@ -75,15 +76,22 @@ inline const device bfloat* key_at(const device bfloat* RING, const device bfloa
 // Core attention body shared by single-stream `ds_attend_nax` and batched `ds_attend_nax_batch`.
 // 8 simdgroups (256 threads) handle 32 heads (2 x 16-head subgroups x 4 x 128-dim slices) per TG,
 // sharing `keyrow` and L1 cache across both head subgroups (2x less L2/DRAM K/V reads, 100% bit-exact).
+// FUSE: 0 = raw bf16 O (pre-RoPEd Q; solo 6..15 rows);
+//       1 = fused fwd Q-RoPE + inv O-RoPE + branchless bitwise FP8 e4m3 QDQ -> O (100% bit-exact);
+//       2 = FUSE 1 + group-64 int8 DQ/DA/XS (skips ds_rope(Q), O write, ds_rope_fp8, woA quantRows);
+//       3 = FUSE 1 -> O + group-64 fp32 XS (wide BF16 woA; skips ds_rope(Q), ds_rope_fp8, woA rowSums).
+template <int FUSE>
 inline void ds_attend_nax_core(const device bfloat* Q, const device bfloat* RING, const device bfloat* COMP,
                                const device int* picks, const device float* SINK, device bfloat* O,
-                               constant AttnArgs& a, const device float* FREQ, int row, int pos, int h0_32,
-                               uint s, uint lane, threadgroup float (&partial)[2][4][32][16], threadgroup int (&keyrow)[BLOCK]) {
+                               constant AttnArgs& a, const device float* FREQ, device int8_t* DQ, device float* DA,
+                               device float* XS, int row, int win_pos, int rope_pos, int h0_32,
+                               uint s, uint lane, threadgroup float (&partial)[2][4][32][16],
+                               threadgroup int (&keyrow)[BLOCK]) {
   const uint sh = s >> 2;
   const uint sd = s & 3u;
   const int h0 = h0_32 + int(sh) * GROUP;
   const int d0 = int(sd) * SLICE;
-  const int nwin = min(a.window, pos + 1), nkeys = nwin + a.picks;
+  const int nwin = min(a.window, win_pos + 1), nkeys = nwin + a.picks;
   const short2 home = frag_home(ushort(lane));
 #if defined(AT_FAST_EXP)
   constexpr float LOG2E = 1.4426950408889634f;
@@ -91,11 +99,35 @@ inline void ds_attend_nax_core(const device bfloat* Q, const device bfloat* RING
 #else
   const float sc_scale = a.scale;
 #endif
-#if defined(AT_HOLD_Q)
+  const float fpos = float(rope_pos);
+  // Hold Q in registers for FUSE >= 1 (1x vectorized bfloat4 load + fused forward RoPE on sd==3, dims 448..511).
   frag<bfloat> q[8];
-  TF_UNROLL
-  for (short t = 0; t < 8; t++) frag_get(q[t], Q + (long(row) * HEADS + h0) * HD + d0, HD, 0, 16 * t, home);
-#endif
+  if constexpr (FUSE >= 1) {
+    const device bfloat* q0 = Q + (long(row) * HEADS + h0 + home.y) * HD + d0 + home.x;
+    const device bfloat* q1 = q0 + 8 * HD;
+    TF_UNROLL
+    for (short t = 0; t < 8; t++) {
+      q[t] = frag<bfloat>(*(const device bfloat4*)(q0 + 16 * t), *(const device bfloat4*)(q1 + 16 * t));
+    }
+    if (sd == 3u) {
+      TF_UNROLL
+      for (short sub = 0; sub < 4; sub++) {
+        const short t = 4 + sub;
+        TF_UNROLL
+        for (short p = 0; p < 2; p++) {
+          const float ang = fpos * FREQ[int(sub) * 8 + (int(home.x) >> 1) + int(p)];
+          const float cs = precise::cos(ang), sn = precise::sin(ang);
+          TF_UNROLL
+          for (short h = 0; h < 2; h++) {
+            const short i0 = 4 * h + 2 * p;
+            const float2 rot = ds_nax_rot(float(q[t][i0]), float(q[t][i0 + 1]), cs, sn);
+            q[t][i0] = bfloat(rot.x);
+            q[t][i0 + 1] = bfloat(rot.y);
+          }
+        }
+      }
+    }
+  }
   frag<float> acc[4][2];
   TF_UNROLL
   for (short c = 0; c < 4; c++) acc[c][0] = acc[c][1] = frag<float>(0);
@@ -104,7 +136,7 @@ inline void ds_attend_nax_core(const device bfloat* Q, const device bfloat* RING
     if (s == 0) {
       const int j = j0 + int(lane);
       int k = -1;
-      if (j < nwin) k = -((pos - nwin + 1 + j) % a.ring) - 2;
+      if (j < nwin) k = -((win_pos - nwin + 1 + j) % a.ring) - 2;
       else if (j < nkeys) k = max(picks[j - nwin], -1);
       keyrow[lane] = k;
     }
@@ -114,17 +146,18 @@ inline void ds_attend_nax_core(const device bfloat* Q, const device bfloat* RING
     const device bfloat* kr[4];
     TF_UNROLL
     for (short i = 0; i < 4; i++) kr[i] = key_at(RING, COMP, keyrow[8 * i + home.y]) + d0 + home.x;
+    const device bfloat* q0 = FUSE == 0 ? (Q + (long(row) * HEADS + h0 + home.y) * HD + d0 + home.x) : nullptr;
+    const device bfloat* q1 = FUSE == 0 ? (q0 + 8 * HD) : nullptr;
     TF_UNROLL
     for (short t = 0; t < 8; t++) {
       const frag<bfloat> b0 = frag<bfloat>(*(const device bfloat4*)(kr[0] + 16 * t), *(const device bfloat4*)(kr[1] + 16 * t));
       const frag<bfloat> b1 = frag<bfloat>(*(const device bfloat4*)(kr[2] + 16 * t), *(const device bfloat4*)(kr[3] + 16 * t));
-#if !defined(AT_HOLD_Q)
-      frag<bfloat> qt;
-      frag_get(qt, Q + (long(row) * HEADS + h0) * HD + d0, HD, 0, 16 * t, home);
-      mma_16x32<false, true>(lo_s, hi_s, qt, b0, b1);
-#else
-      mma_16x32<false, true>(lo_s, hi_s, q[t], b0, b1);
-#endif
+      if constexpr (FUSE == 0) {
+        const frag<bfloat> qt = frag<bfloat>(*(const device bfloat4*)(q0 + 16 * t), *(const device bfloat4*)(q1 + 16 * t));
+        mma_16x32<false, true>(lo_s, hi_s, qt, b0, b1);
+      } else {
+        mma_16x32<false, true>(lo_s, hi_s, q[t], b0, b1);
+      }
     }
     TF_UNROLL
     for (short e = 0; e < 8; e++) {
@@ -152,7 +185,13 @@ inline void ds_attend_nax_core(const device bfloat* Q, const device bfloat* RING
 #endif
       m[h] = new_max;
     }
-    frag<bfloat> p1[2], p2[2], p3[2];
+    frag<bfloat> p1[2];
+#if !defined(AT_PARTS) || AT_PARTS >= 2
+    frag<bfloat> p2[2];
+#endif
+#if !defined(AT_PARTS) || AT_PARTS >= 3
+    frag<bfloat> p3[2];
+#endif
     float bsum[2] = {0.0f, 0.0f};
     TF_UNROLL
     for (short i = 0; i < 16; i++) {
@@ -212,56 +251,182 @@ inline void ds_attend_nax_core(const device bfloat* Q, const device bfloat* RING
 #else
   for (short h = 0; h < 2; h++) den[h] = l[h] + precise::exp(SINK[h0 + home.y + 8 * h] - m[h]);
 #endif
-  device bfloat* obase = O + (long(row) * HEADS + h0) * HD + d0;
-  TF_UNROLL
-  for (short c = 0; c < 4; c++) {
+  if constexpr (FUSE == 0) {
+    device bfloat* obase = O + (long(row) * HEADS + h0 + home.y) * HD + d0 + home.x;
     TF_UNROLL
-    for (short j = 0; j < 2; j++) {
-      frag<float> o = acc[c][j];
+    for (short c = 0; c < 4; c++) {
       TF_UNROLL
+      for (short j = 0; j < 2; j++) {
+        frag<float> o = acc[c][j];
+        TF_UNROLL
 #if defined(AT_FAST_EXP)
-      for (short e = 0; e < 8; e++) o[e] = o[e] * den[e >> 2];
+        for (short e = 0; e < 8; e++) o[e] = o[e] * den[e >> 2];
 #else
-      for (short e = 0; e < 8; e++) o[e] = o[e] / den[e >> 2];
+        for (short e = 0; e < 8; e++) o[e] = o[e] / den[e >> 2];
 #endif
-      frag_put(o, obase, HD, 0, 32 * c + 16 * j, home);
+        *(device bfloat4*)(obase + 32 * c + 16 * j) = bfloat4(bfloat(o[0]), bfloat(o[1]), bfloat(o[2]), bfloat(o[3]));
+        *(device bfloat4*)(obase + 8 * HD + 32 * c + 16 * j) = bfloat4(bfloat(o[4]), bfloat(o[5]), bfloat(o[6]), bfloat(o[7]));
+      }
+    }
+    return;
+  }
+
+  // Zero-barrier in-place epilogue on acc[4][2]: inv-RoPE (sd==3) + branchless bitwise FP8 + optional group-64 int8/sums.
+  TF_UNROLL
+  for (short g64 = 0; g64 < 2; g64++) {
+    TF_UNROLL
+    for (short sub = 0; sub < 2; sub++) {
+      const short c = 2 * g64 + sub;
+      TF_UNROLL
+      for (short j = 0; j < 2; j++) {
+        TF_UNROLL
+        for (short e = 0; e < 8; e++) {
+#if defined(AT_FAST_EXP)
+          acc[c][j][e] = float(bfloat(acc[c][j][e] * den[e >> 2]));
+#else
+          acc[c][j][e] = float(bfloat(acc[c][j][e] / den[e >> 2]));
+#endif
+        }
+        if (sd == 3u && g64 == 1) {
+          TF_UNROLL
+          for (short p = 0; p < 2; p++) {
+            const float ang = fpos * FREQ[int(sub) * 16 + int(j) * 8 + (int(home.x) >> 1) + int(p)];
+            const float cs = precise::cos(ang), sn = -precise::sin(ang);
+            TF_UNROLL
+            for (short h = 0; h < 2; h++) {
+              const short i0 = 4 * h + 2 * p;
+              const float2 rot = ds_nax_rot(acc[c][j][i0], acc[c][j][i0 + 1], cs, sn);
+              acc[c][j][i0] = float(bfloat(rot.x));
+              acc[c][j][i0 + 1] = float(bfloat(rot.y));
+            }
+          }
+        }
+      }
+      TF_UNROLL
+      for (short h = 0; h < 2; h++) {
+        float amax = 0.0f;
+        TF_UNROLL
+        for (short j = 0; j < 2; j++) {
+          TF_UNROLL
+          for (short k = 0; k < 4; k++) amax = max(amax, fabs(acc[c][j][4 * h + k]));
+        }
+        const float sf = ds_nax_pow2_ceil(max(row_max(amax), 1e-4f) / 448.0f);
+        const float inv_sf = 1.0f / sf;
+        TF_UNROLL
+        for (short j = 0; j < 2; j++) {
+          TF_UNROLL
+          for (short k = 0; k < 4; k++) {
+            acc[c][j][4 * h + k] = float(bfloat(ds_nax_e4m3_round(clamp(acc[c][j][4 * h + k] * inv_sf, -448.0f, 448.0f)) * sf));
+          }
+        }
+      }
+    }
+    if constexpr (FUSE == 1 || FUSE == 3) {
+      device bfloat* obase = O + (long(row) * HEADS + h0 + home.y) * HD + d0 + 64 * int(g64) + home.x;
+      TF_UNROLL
+      for (short sub = 0; sub < 2; sub++) {
+        const short c = 2 * g64 + sub;
+        TF_UNROLL
+        for (short j = 0; j < 2; j++) {
+          *(device bfloat4*)(obase + 32 * sub + 16 * j) =
+              bfloat4(bfloat(acc[c][j][0]), bfloat(acc[c][j][1]), bfloat(acc[c][j][2]), bfloat(acc[c][j][3]));
+          *(device bfloat4*)(obase + 8 * HD + 32 * sub + 16 * j) =
+              bfloat4(bfloat(acc[c][j][4]), bfloat(acc[c][j][5]), bfloat(acc[c][j][6]), bfloat(acc[c][j][7]));
+        }
+      }
+    }
+    if constexpr (FUSE == 2 || FUSE == 3) {
+      TF_UNROLL
+      for (short h = 0; h < 2; h++) {
+        const long head_row = long(row) * HEADS + h0 + int(home.y) + 8 * int(h);
+        float lsum = 0.0f;
+        float ltop = 0.0f;
+        TF_UNROLL
+        for (short sub = 0; sub < 2; sub++) {
+          const short c = 2 * g64 + sub;
+          TF_UNROLL
+          for (short j = 0; j < 2; j++) {
+            TF_UNROLL
+            for (short k = 0; k < 4; k++) {
+              const float x = acc[c][j][4 * h + k];
+              lsum += x;
+              if constexpr (FUSE == 2) ltop = max(ltop, fabs(x));
+            }
+          }
+        }
+        const float gsum = row_sum(lsum);
+        const long gidx = head_row * 8 + int(sd) * 2 + int(g64);
+        if (home.x == 0) XS[gidx] = gsum;
+        if constexpr (FUSE == 2) {
+          const float top = row_max(ltop);
+          const float inv = top > 0.0f ? 127.0f / top : 0.0f;
+          if (home.x == 0) DA[gidx] = top / 127.0f;
+          const long base = head_row * HD + d0 + 64 * int(g64) + home.x;
+          TF_UNROLL
+          for (short sub = 0; sub < 2; sub++) {
+            const short c = 2 * g64 + sub;
+            TF_UNROLL
+            for (short j = 0; j < 2; j++) {
+              const float4 vf = float4(acc[c][j][4 * h + 0], acc[c][j][4 * h + 1], acc[c][j][4 * h + 2], acc[c][j][4 * h + 3]);
+              *(device char4*)(DQ + base + 32 * sub + 16 * j) = char4(clamp(rint(vf * inv), -127.0f, 127.0f));
+            }
+          }
+        }
+      }
     }
   }
 }
 
 // out [rows, 64, 512]: a threadgroup (8 simdgroups = 2 x 16 heads x 4 x 128 dims) a (32 heads, row), over its window then its picks.
-[[kernel]] void ds_attend_nax(const device bfloat* Q [[buffer(0)]], const device bfloat* RING [[buffer(1)]],
-                              const device bfloat* COMP [[buffer(2)]], const device int* PICKS [[buffer(3)]],
-                              const device float* SINK [[buffer(4)]], device bfloat* O [[buffer(5)]],
-                              constant AttnArgs& a [[buffer(6)]], const device float* FREQ [[buffer(7)]],
-                              uint s [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
-                              uint2 tg [[threadgroup_position_in_grid]]) {
+template <int FUSE>
+[[kernel]] void ds_attend_nax_t(const device bfloat* Q [[buffer(0)]], const device bfloat* RING [[buffer(1)]],
+                                const device bfloat* COMP [[buffer(2)]], const device int* PICKS [[buffer(3)]],
+                                const device float* SINK [[buffer(4)]], device bfloat* O [[buffer(5)]],
+                                constant AttnArgs& a [[buffer(6)]], const device float* FREQ [[buffer(7)]],
+                                device int8_t* DQ [[buffer(8)]], device float* DA [[buffer(9)]],
+                                device float* XS [[buffer(10)]],
+                                uint s [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                                uint2 tg [[threadgroup_position_in_grid]]) {
   threadgroup float partial[2][4][32][16];
   threadgroup int keyrow[BLOCK];
   const int row = int(tg.y), h0 = int(tg.x) * 32;
-  const int pos = a.first_pos + row;
+  const int rope_pos = a.first_pos + row;
+  const int win_pos = a.window_end >= 0 ? a.window_end : rope_pos;
   const device int* picks = PICKS + long(row) * a.picks;
-  ds_attend_nax_core(Q, RING, COMP, picks, SINK, O, a, FREQ, row, pos, h0, s, lane, partial, keyrow);
+  ds_attend_nax_core<FUSE>(Q, RING, COMP, picks, SINK, O, a, FREQ, DQ, DA, XS, row, win_pos, rope_pos, h0, s, lane, partial, keyrow);
 }
 
+template [[host_name("ds_attend_nax")]] [[kernel]] decltype(ds_attend_nax_t<0>) ds_attend_nax_t<0>;
+template [[host_name("ds_attend_nax_f1")]] [[kernel]] decltype(ds_attend_nax_t<1>) ds_attend_nax_t<1>;
+template [[host_name("ds_attend_nax_f2")]] [[kernel]] decltype(ds_attend_nax_t<2>) ds_attend_nax_t<2>;
+template [[host_name("ds_attend_nax_f3")]] [[kernel]] decltype(ds_attend_nax_t<3>) ds_attend_nax_t<3>;
+
 // Single-dispatch multi-stream NAX attention (replaces 64-128 per-stream dispatches per layer + separate RoPE + FP8).
-[[kernel]] void ds_attend_nax_batch(const device bfloat* Q [[buffer(0)]], const device int* PICKS [[buffer(1)]],
-                                    const device float* SINK [[buffer(2)]], device bfloat* O [[buffer(3)]],
-                                    constant AttnArgs& a [[buffer(4)]], const device float* FREQ [[buffer(5)]],
-                                    const device AttnBatchSeg* SEGS [[buffer(6)]], const device uchar* ROW_SEG [[buffer(7)]],
-                                    uint s [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
-                                    uint2 tg [[threadgroup_position_in_grid]]) {
+template <int FUSE>
+[[kernel]] void ds_attend_nax_batch_t(const device bfloat* Q [[buffer(0)]], const device int* PICKS [[buffer(1)]],
+                                      const device float* SINK [[buffer(2)]], device bfloat* O [[buffer(3)]],
+                                      constant AttnArgs& a [[buffer(4)]], const device float* FREQ [[buffer(5)]],
+                                      const device AttnBatchSeg* SEGS [[buffer(6)]], const device uchar* ROW_SEG [[buffer(7)]],
+                                      device int8_t* DQ [[buffer(8)]], device float* DA [[buffer(9)]],
+                                      device float* XS [[buffer(10)]],
+                                      uint s [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                                      uint2 tg [[threadgroup_position_in_grid]]) {
   threadgroup float partial[2][4][32][16];
   threadgroup int keyrow[BLOCK];
   const int row = int(tg.y), h0 = int(tg.x) * 32;
   const AttnBatchSeg seg = SEGS[ROW_SEG[row]];
   const int local_row = row - seg.r0;
-  const int pos = seg.win_end >= 0 ? seg.win_end : (seg.first_pos + local_row);
+  const int rope_pos = seg.first_pos + local_row;
+  const int win_pos = seg.win_end >= 0 ? seg.win_end : rope_pos;
   const device bfloat* RING = (const device bfloat*)seg.ring;
   const device bfloat* COMP = (const device bfloat*)seg.comp;
   const device int* picks = PICKS + long(seg.picks_off + local_row) * a.picks;
-  ds_attend_nax_core(Q, RING, COMP, picks, SINK, O, a, FREQ, row, pos, h0, s, lane, partial, keyrow);
+  ds_attend_nax_core<FUSE>(Q, RING, COMP, picks, SINK, O, a, FREQ, DQ, DA, XS, row, win_pos, rope_pos, h0, s, lane, partial, keyrow);
 }
+
+template [[host_name("ds_attend_nax_batch")]] [[kernel]] decltype(ds_attend_nax_batch_t<1>) ds_attend_nax_batch_t<1>;
+template [[host_name("ds_attend_nax_batch_f2")]] [[kernel]] decltype(ds_attend_nax_batch_t<2>) ds_attend_nax_batch_t<2>;
+template [[host_name("ds_attend_nax_batch_f3")]] [[kernel]] decltype(ds_attend_nax_batch_t<3>) ds_attend_nax_batch_t<3>;
 
 // Metal 4 NAX BF16 GEMM (Y = X W^T, K multiple of 64): replaces 8-row scalar ds_gemv on router & compressors.
 template <typename YT, int BM, int BN>

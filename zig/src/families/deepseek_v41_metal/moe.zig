@@ -189,9 +189,11 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
             x.with();
             xs.linear(mo.shared.w2, s.sh_act, 0, s.shared, 0, rows);
         }
-        x.fence();
         const normed = fwd.Ref{ .buf = s.normed };
         const act = fwd.Ref{ .buf = s.act };
+        // quantRows(s.normed) is independent of sort/groupUnits/shared.w2 — overlap it with ds_sort_place!
+        x.with();
+        x.fence();
         if (int8) am.quantRows(e, p, eg, normed, sums, xq, xa, @intCast(rows), c.hidden) else am.rowSums(e, p, eg, normed, sums, @intCast(rows), c.hidden);
         x.fence();
         if (int8) am.bindScales(e, xa);
@@ -260,8 +262,7 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
     }
     try x.cut(6);
     if (!side) {
-        x.linear(mo.shared.w1, s.normed, 0, s.gate, 0, rows);
-        x.linear(mo.shared.w3, s.normed, 0, s.up, 0, rows);
+        x.linearPair(mo.shared.w1, mo.shared.w3, s.normed, 0, s.gate, s.up, rows);
         glu(x, rows, false);
         x.linear(mo.shared.w2, s.act, 0, s.shared, 0, rows);
     } else if (x.split) {

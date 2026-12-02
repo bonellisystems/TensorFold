@@ -10,6 +10,10 @@ pub const ring = 4096;
 pub const max_rows = ring - c.window;
 /// Total rows a multi-prompt burst (`manyPrompts`) takes in one pass across streams.
 pub const max_batch_rows = 8192;
+/// Temporary window ring in Scratch (`prefill_win`) for large single-stream `runEncoder` prefill chunks.
+pub const prefill_ring = max_batch_rows + 2 * c.window; // 8448 (8.25 MiB)
+/// Single-stream `runEncoder` chunk cap (8192 = 8 * 1024; exact 128.0 mean rows/expert = 100% BM=128 tile fill!).
+pub const max_enc_rows = max_batch_rows;
 /// Compressed picks a row: the indexer's top-k.
 pub const picks = c.index_topk;
 /// Rows that take the split attention (decode, windows, drafts), and its 16-key chunks a row.
@@ -173,6 +177,7 @@ pub const Scratch = struct {
     qr: mtl.Buffer,
     q: mtl.Buffer,
     kv: mtl.Buffer,
+    prefill_win: mtl.Buffer, // bf16 [prefill_ring, 512] (8 MiB): temp window ring for >max_rows runEncoder chunks
     o: mtl.Buffer,
     oa: mtl.Buffer,
     cproj: mtl.Buffer, // f32 [rows, 512]
@@ -284,6 +289,7 @@ pub const Scratch = struct {
         out.qr = try m.alloc(rows * c.q_rank * 2);
         out.q = try m.alloc(rows * c.heads * c.head_dim * 2);
         out.kv = try m.alloc(rows * c.head_dim * 2);
+        out.prefill_win = try m.alloc(if (rows > max_rows) prefill_ring * c.head_dim * 2 else 0);
         out.o = try m.alloc(rows * c.heads * c.head_dim * 2);
         out.oa = try m.alloc(rows * c.o_groups * c.o_rank * 2);
         out.cproj = try m.alloc(rows * c.head_dim * 4);

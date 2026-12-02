@@ -31,9 +31,18 @@ It holds three model families in one binary:
    `25 ms` cap, bit-exact `-1` padding early-break & 8-SG 32-head `ds_attend_nax`/`ds_attend_nax_batch`, block-diagonal
    `simdgroup_matrix` `tf_sqw_woa` for 3–15 rows + wide single-stream NAX attention `rows >= 6`, 80-core saturation
    guard on BF16 NAX GEMM `use64`, `dense128_min=384` for non-head projections, OEA-aware `BM=64` experts at `>= 384`
-   rows, and startup pre-warming of `RT=1/2` `m5_simd_qmm_bits` pipelines), plus opt-in max-speed knobs
+   rows, and startup pre-warming of `RT=1/2` `m5_simd_qmm_bits` pipelines), and Wave 6 NAX attention fusion & 8K prefill
+   chunking (`template <int FUSE>` specialized `ds_attend_nax`/`ds_attend_nax_batch` fusing forward Q-RoPE + zero-barrier
+   in-place inverse O-RoPE under `#pragma clang fp contract(off)` + branchless bitwise IEEE-754 `ds_nax_e4m3_round` +
+   optional `group=64` `int8` `DQ/DA/XS` (`FUSE=2`) or FP32 `XS` (`FUSE=3`) skipping `ds_rope(Q)`, `ds_rope_fp8`, `s.o`
+   write, and `woA quantRows`/`rowSums` while keeping `FUSE=0` for solo `<16` rows, `8,192`-row `runEncoder` prefill
+   chunks with `8,448`-row `prefill_win` ring + layer-9 two-part command-buffer split staying under macOS 27.2.1's
+   `~1,000 ms` IOGPU preemption threshold while overlapping host `ahead.prepare` across Part A, direct `ds_pool2_chunk`
+   saving only `<=2` boundary rows on prompts and all rows on speculative decode windows, bit-exact `MR=16` tiled
+   `ds_hc_mix_part_tiled` + all-row `ds_hc_step` + `side_rows=1024`, `linearPair` shared `w1/w3` + `quantRows(s.normed)`
+   overlap with `ds_sort_place`, and vectorized 8-byte `frag_get_tg` in `v41_index_nax`), plus opt-in max-speed knobs
    (`TF_DS_DENSE4`, `TF_DS_ATTEND_FAST`, `TF_DS_HEAD8`, `TF_DS_HYBRID`, `TF_DS_REROUTE`, `TF_DS_MOE_PRUNE`,
-   `TF_DS_MOE_PRUNE_WIDE`, `TF_DS_RELAX=tgap[,norep[,solo_only]]`, `TF_DS_DSML_EXACT`).
+   `TF_DS_MOE_PRUNE_WIDE`, `TF_DS_RELAX=tgap[,norep[,solo_only]]`, `TF_DS_DSML_EXACT`, `TF_DS_ENC_CHUNK`).
    Default `plain_guard=false` (`TF_DS_PLAIN_GUARD=1` restores it). Mixed APFS-clone pack `efp4-g4s8-h8` (GPTQ 4-bit
    `wq_b/wo_b/wo_a` + symmetric INT8 `shared/wq_a/wkv/idx/engram` + 4-bit DSpark) runs every dense projection on INT8
    tensor units (`nax_d4` + `nax_s8`).
@@ -67,13 +76,39 @@ It holds three model families in one binary:
 | `efp4-p8-h8` lossless wide (`TF_DS_WIDE=1`) | 91.2 / 78.1 | 380.2 | 515.5 / 442.0 (`976 ms` TTFT) | 695.8 / 590.3 | 32 str OFF (`17.5/s`) / 16 ON | 3,360–4,165 (`3,763` @ 480K) |
 | `efp4-g4s8-h8` lossless wide (Wave 3) | 93.1–99.0 / 84.9 | 370.4 | 500.7–506.1 / 454.5 (`892 / 1,205 ms`) | 708.7 / 611.7 (`1,559 ms`) | 32 str OFF (`17.3–17.7/s`) & ON (`15.5/s`) | 3,728–4,528 (`4,428` @ 262K) |
 | `efp4-g4s8-h8` lossless wide (Wave 4) | 97.6 (100.8/s) / 85.4 | 381.3 | 527.3 / 483.0 (`871 / 1,166 ms`) | 750.1 / 671.9 (`1,514 / 2,194 ms`) | 32 str OFF (`18.3/s`) & ON (`16.2/s`) | 3,901–4,743 (`4,628` @ 262K) |
-| **`efp4-g4s8-h8` lossless wide (Wave 5, 128 slots)** | **99.8 (102.3/s) / 95.3 (96.7/s)** | **376.6** | **557.2 / 489.5** (`704 / 938 ms`) | **778.0 / 688.5** (`1,292 / 1,776 ms`) · **998.4 / 901.2 @ 128u** | **32 str OFF (`19.1/s`) & ON (`16.5/s`)** | **3,981–4,776** (`4,663` @ 262K) |
+| `efp4-g4s8-h8` lossless wide (Wave 5, 128 slots) | 99.8 (102.3/s) / 95.3 (96.7/s) | 376.6 | 557.2 / 489.5 (`704 / 938 ms`) | 778.0 / 688.5 (`1,292 / 1,776 ms`) · 998.4 / 901.2 @ 128u | 32 str OFF (`19.1/s`) & ON (`16.5/s`) | 3,981–4,776 (`4,663` @ 262K) |
+| **`efp4-g4s8-h8` lossless wide (Wave 6, 128 slots)** | **112.1 (115.4/s) / 98.4 (99.9/s)** | **392.2** | **574.1 / 501.6** (`664 / 890 ms`) | **814.2 / 722.2** (`1,216 / 1,662 ms`) · **1,061.2 / 948.3 @ 128u** | **32 str OFF (`19.7/s`) & ON (`16.9/s`)** | **3,586–5,312** (`5,189` @ 262K) |
 | `efp4-p8-h8` opt-in `maxspeed-clean` | 102.0 / 98.4 | 437.9 | 580.8 / 505.2 (`973 / 1,309 ms`) | 736.7 / 651.8 | 32 str OFF (`20.2/s`) & ON (`17.0/s`) | 3,511–4,232 |
 | `efp4-g4s8-h8` opt-in `maxspeed` (Wave 3) | 108.4–125.0 / 90.1–103.9 | 449.7–459.4 | 583.3 / 510.3 (`895 / 1,212 ms`) | 754.1 / 664.3 | 32 str OFF (`20.1/s`) & ON (`17.0/s`) | 3,748–4,535 (`106.4` dec @ 262K) |
 | `efp4-g4s8-h8` opt-in `maxspeed` (Wave 4, IQ-verified) | 117.3 (121.6/s) / 106.9 (108.9/s) | 517.8 | 747.2 / 634.7 (`887 / 1,183 ms`) | 990.1 / 852.8 (`1,539 / 2,237 ms`) | 64 str OFF PASS (`17.6/s`) · 32 ON (`21.8/s`) | 3,790–4,708 (`4,595` @ 262K) |
-| **`efp4-g4s8-h8` opt-in `maxspeed` (Wave 5, 128 slots, IQ-verified)** | **129.2 (134.1/s) / 107.3 (109.3/s)** | **553.7** | **800.0 / 633.9** (`704 / 937 ms`) | **1,060.1 / 889.6** (`1,302 / 1,763 ms`) · **1,132.0 @ 80u** · **1,320.6 / 1,129.8 @ 128u** | **80 str OFF PASS (`16.0/s`, `1,612 ms`) · 64 str ON PASS (`15.0/s`, `1,763 ms`)** | **3,919–4,738** (`4,626` @ 262K) |
+| `efp4-g4s8-h8` opt-in `maxspeed` (Wave 5, 128 slots, IQ-verified) | 129.2 (134.1/s) / 107.3 (109.3/s) | 553.7 | 800.0 / 633.9 (`704 / 937 ms`) | 1,060.1 / 889.6 (`1,302 / 1,763 ms`) · 1,132.0 @ 80u · 1,320.6 / 1,129.8 @ 128u | 80 str OFF PASS (`16.0/s`, `1,612 ms`) · 64 str ON PASS (`15.0/s`, `1,763 ms`) | 3,919–4,738 (`4,626` @ 262K) |
+| **`efp4-g4s8-h8` opt-in `maxspeed` (Wave 6, 128 slots, IQ-verified)** | **131.1 (136.2/s) / 108.3 (110.4/s)** | **530.0** | **776.3 / 674.3** (`660 / 888 ms`) | **1,128.5 / 937.0** (`1,212 / 2,602 ms`) · **1,164.4 @ 80u** · **1,270.8 @ 96u** · **1,421.1 / 1,202.5 @ 128u** | **80 str OFF PASS (`16.4/s`, `1,501 ms`) · 32 str ON PASS (`22.9/s`, `888 ms`)** | **4,194–5,331** (`5,204` @ 262K) |
 | `efp4-g4s8-h8` opt-in `turbo` (`OEA=1,24,9` + `core_only`, aggressive) | 141.2–145.6 / — | — | — | 1,032.3 (64 distinct, 210 tok) | — (GSM8K `-3.2%` caveat) | — |
 | `e2e3-p4-h8` wide + `DENSE4=1 ATTEND_PARTS=1` | 108.2 / 91.4 | 440.7 | 589.2 / 516.1 (`971 / 1,298 ms`) | 782.6 / 668.5 | 32 str OFF (`20.9/s`) & ON (`17.1/s`) | 3,460–4,142 |
+
+Wave 6 `efp4-g4s8-h8` **lossless wide** (`TF_DS_WIDE=1 TF_DS_DENSE4=1 TF_DS_ATTEND_FAST=1`, `--parallel 128 --max-connections 256`):
+breaks **1,000+ tok/s 100% lossless** at **`1,061.2 tok/s` OFF / `948.3 tok/s` ON @ 128 streams** (`+6.3% / +5.2%` vs W5),
+**`814.2` / `722.2` @ 64** (`1,216 / 1,662 ms` TTFT), **`574.1` / `501.6` @ 32 SLO PASS** (`19.7 / 16.9 tok/s/str`, `664 / 890 ms`),
+**`112.1` (`115.4/s`) OFF / `98.4` (`99.9/s`) ON solo**, and **`5,311.6 tok/s` cold prefill @ 131K** (`+11.2%` vs W5;
+`5,188.7` @ 262K, `5,224.0` @ 65K ON; cached `262K` TTFT `1.31s` = `168.7K eff tok/s`). Bit-exact gates on `e2e3-p4-h8`:
+`zig build tf-core-lane-check` PASS; `TF_DS_TAIL_CHECK=1` **0 of 58,284,452 state bytes and 0 of 258,560 logit bytes differ**
+up to `16,425` rows (`8,192`-row layer-9 split); `bench.py climb --ref-label control-pico` **`PASS 1/1`, `PASS 16/16`,
+`PASS 64/64` (`prefix 1.0`)** (`117.3` solo mean / `242.0` @ 64). `tool_audit.py --thinking-both` **`7/7` PASS**, `100%`
+xgrammar JSON (`12/12`) & Tools (`8/8`), MMLU-Pro `78.0% OFF / 75.0% ON`, RULER `MN 4/4` & `QA PASS` `16K–131K`, `spot 6/6`,
+4K PASS (`rep16=0.0/0.015`, `max_line=1`).
+
+Wave 6 `efp4-g4s8-h8` **IQ-verified opt-in `maxspeed`** (`TF_DS_WIDE=1 TF_DS_DENSE4=1 TF_DS_ATTEND_FAST=1 TF_DS_HEAD8=1
+TF_DS_HYBRID=0 TF_DS_REROUTE=2,24,9 TF_DS_MOE_PRUNE=0.14,4,0.20,2,0 TF_DS_RELAX=0.45,2048 TF_DS_DSML_EXACT=1`,
+`--parallel 128 --max-connections 256`): reaches **`1,421.1 tok/s` OFF / `1,202.5 tok/s` ON @ 128 streams** (`+7.6% / +6.4%`
+vs W5, `325.4 GiB` peak VRAM, `0 MiB` swap), **`1,270.8` OFF @ 96** (`14.9/s`, `1,773 ms` TTFT), **`1,164.4` OFF @ 80 Goodput
+SLO PASS** (`16.4/s`, `1,501 ms`, `2.274 req/s`), **`1,128.5` OFF / `937.0` ON @ 64** (`19.6 / 16.1 tok/s/str`), **`136.2` OFF /
+`110.4` ON per-stream solo**, and **`5,330.8 tok/s` cold prefill @ 131K** (`+12.5%` vs W5; `5,203.7` @ 262K, `5,232.0` @ 65K ON;
+cached `262K` TTFT `1.31s` = `169.4K eff tok/s`). Verified: **`7/7` `tool_audit --thinking-both` PASS** (`0` leaks), solo GSM8K
+**`59/60` (`98.3%`, `130.7 tok/s`)**, `100%` xgrammar JSON (`12/12`) & Tools (`8/8`), MMLU-Pro `77.0% OFF / 74.0% ON`, RULER
+`MN 4/4` & `QA PASS` `16K–131K`, `spot 6/6`, 4K PASS (`rep16=0.0` OFF & ON). Read-only silicon telemetry (`tools/thermal_check/sensors`,
+zero SMC writes, stock fans): `165.4 W` GPU p90 (`99.7%` GPUPH busy, `339.5 W` peak PD0R), `0.0%` `GPU_CLTM` (`NO_CLTM`, `P13` in
+`3,333/3,333` busy samples) across `28.1 min` continuous load (`2.3%` `P11` cap over `33.5 min` Lossless Wide load at `TVS1 = 48.9 °C`
+and macOS's `2,500 rpm` = `69%` stock fan limit).
 
 Wave 5 `efp4-g4s8-h8` **lossless wide** (`TF_DS_WIDE=1 TF_DS_DENSE4=1 TF_DS_ATTEND_FAST=1`, `--parallel 128 --max-connections 256`):
 **`998.4 tok/s` OFF / `901.2 tok/s` ON @ 128 streams** (`326.4 GiB` peak VRAM, `0 MiB` swap delta), **`923.4` / `811.7` @ 96**,

@@ -156,8 +156,11 @@ pub fn stageAttention(x: Enc, l: *const wts.Layer, reqs: []const DraftSeg, stage
     x.kvFinish(s.kv, a.kv_norm, freq, null);
     x.splitNow();
     x.linear(a.wq_b, s.qr, 0, s.q, 0, n);
-    if (x.units and reqs.len >= 2 and x.attendStageBatch(s.q, s.kv, picks, each, a.sink, s.o, freq, reqs, stage)) {
-        // batched NAX stage attention + fused inverse RoPE + FP8
+    const fuse_mode = x.woAFuseMode(a.wo_a, n);
+    var wo_prepped = false;
+    if (x.units and reqs.len >= 2 and x.attendStageBatch(s.q, s.kv, picks, each, a.sink, s.o, freq, reqs, stage, fuse_mode)) {
+        // batched NAX stage attention + fused inverse RoPE + FP8 (+ woA quant/sums)
+        wo_prepped = fuse_mode >= 2;
     } else if (reqs.len >= 2 and reqs.len <= fwd.max_segs and n <= st.split_cap) {
         var segs_desc: [fwd.max_segs]StageSeg = undefined;
         var res_ids: [fwd.max_segs]mtl.objc.Id = undefined;
@@ -205,6 +208,6 @@ pub fn stageAttention(x: Enc, l: *const wts.Layer, reqs: []const DraftSeg, stage
         const chunks = v.attnChunks(each, 0, @intCast(r.at));
         if (first) v.attendSplit(s.q, r.cache.stage_rings.?[stage], s.kv, picks, each, chunks, @intCast(r.at), freq, true) else v.attendMerge(chunks, a.sink, s.o, freq, true);
     };
-    x.woA(a.wo_a, n);
+    x.woAWith(a.wo_a, n, wo_prepped);
     x.linear(a.wo_b, s.oa, 0, s.branch, 0, n);
 }

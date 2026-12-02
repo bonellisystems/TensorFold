@@ -42,19 +42,34 @@ fn attention(x: Enc, layer: usize, l: *const wts.Layer) !void {
     const rows = x.rows;
     const a = &l.attn;
     const freq = m.freq(layer);
+    const big_win = x.segs.len == 1 and rows > st.max_rows;
+    const win_ring: usize = if (big_win) st.prefill_ring else st.ring;
     // q = wq_b(q_norm(wq_a(x))) and the window key kv_norm(wkv(x)) into the ring, the two chains side by side
     x.linearPair(a.wq_a, a.wkv, s.normed, 0, s.qr, s.kv, rows);
     x.mixNow(); // the boundary's mixes beside the projections, their split beside the norms
+    if (big_win and x.segs[0].cache.len > 0) {
+        const g = x.segs[0];
+        const prev = @min(g.cache.len, c.window);
+        x.with();
+        x.copyRing(g.cache.windows[layer], s.prefill_win, g.cache.len - prev, prev, st.ring, st.prefill_ring);
+    }
     x.rms(s.qr, 0, a.q_norm, s.qr, 0, rows, c.q_rank);
     if (x.segs.len > 1 and x.segs.len <= @import("forward.zig").max_segs) {
         x.with();
         x.kvFinishBatch(s.kv, a.kv_norm, freq, layer, null);
     } else for (x.segs) |g| { // each stream's keys to its own ring: side by side
         x.with();
-        x.of(g).kvFinish(s.kv, a.kv_norm, freq, g.cache.windows[layer]);
+        const win_buf = if (big_win) s.prefill_win else g.cache.windows[layer];
+        x.of(g).kvFinishRing(s.kv, a.kv_norm, freq, win_buf, win_ring);
     }
     x.splitNow();
     x.linear(a.wq_b, s.qr, 0, s.q, 0, rows);
+    if (big_win) {
+        const g = x.segs[0];
+        const save_n = @min(rows, c.window);
+        x.with();
+        x.copyRing(s.prefill_win, g.cache.windows[layer], g.cache.len + rows - save_n, save_n, st.prefill_ring, st.ring);
+    }
     try x.cut(1);
 
     const ratio: usize = c.ratios[layer];
@@ -69,10 +84,14 @@ fn attention(x: Enc, layer: usize, l: *const wts.Layer) !void {
     const apart = x.segs.len > 1 and for (x.segs) |g| {
         if (!x.of(g).splitApart()) break false;
     } else true;
+    const fuse_mode = x.woAFuseMode(a.wo_a, rows);
+    var wo_prepped = false;
     if (x.units and x.segs.len > 1) {
-        // a wide shared forward: all streams in one batched NAX dispatch with fused inverse RoPE + FP8
-        x.rope(s.q, rows, c.heads, c.head_dim, s.pos, freq, false);
-        if (!x.attendTensorBatch(s.q, s.picks, picks, a.sink, s.o, freq, layer, si)) {
+        // a wide shared forward: all streams in one batched NAX dispatch with fused fwd Q-RoPE + inv O-RoPE + FP8 (+ woA quant/sums)
+        if (x.attendTensorBatch(s.q, s.picks, picks, a.sink, s.o, freq, layer, si, @max(fuse_mode, 1))) {
+            wo_prepped = fuse_mode >= 2;
+        } else {
+            x.rope(s.q, rows, c.heads, c.head_dim, s.pos, freq, false);
             for (x.segs, 0..) |g, i| {
                 const comp = if (si) |k| g.cache.sources[k].latents else g.cache.windows[layer];
                 if (i > 0) x.with();
@@ -93,12 +112,14 @@ fn attention(x: Enc, layer: usize, l: *const wts.Layer) !void {
             x.of(g).attendMerge(x.of(g).attnChunks(picks, ratio, -1), a.sink, s.o, freq, true);
         }
     } else for (x.segs) |g| {
-        const comp = if (si) |k| g.cache.sources[k].latents else g.cache.windows[layer]; // unread without picks
-        x.of(g).attend(s.q, g.cache.windows[layer], comp, s.picks, picks, ratio, a.sink, s.o, -1, freq);
+        const win_buf = if (big_win) s.prefill_win else g.cache.windows[layer];
+        const comp = if (si) |k| g.cache.sources[k].latents else win_buf; // unread without picks
+        const fm: u8 = if (x.segs.len == 1) fuse_mode else 1;
+        if (x.of(g).attendRing(s.q, win_buf, win_ring, comp, s.picks, picks, ratio, a.sink, s.o, -1, freq, fm)) wo_prepped = true;
     }
     try x.cut(3);
     // the grouped low-rank output: block-diagonal wo_a, wo_b
-    x.woA(a.wo_a, rows);
+    x.woAWith(a.wo_a, rows, wo_prepped);
     x.linear(a.wo_b, s.oa, 0, s.branch, 0, rows);
     try x.cut(4);
 }

@@ -23,7 +23,8 @@ pub const names = [_][:0]const u8{
     "ds_markov_batch",      "ds_markov_pick_batch", "ds_route_prune", "ds_zero_skipped",
     "ds_attend_split_batch", "ds_attend_merge_batch", "ds_rope_fp8",
     "ds_fill_picks",        "ds_kv_finish_batch",   "ds_put_rows_batch", "ds_put_rows_f32_batch",
-    "ds_pool2_batch",       "ds_index_scores_batch",
+    "ds_pool2_batch",       "ds_index_scores_batch", "ds_hc_mix_part_tiled", "ds_copy_ring",
+    "ds_pool2_chunk",
 };
 
 /// A prompt chunk's routed experts in int8 (x a 32 columns and the codes as int8, int32 sums); set before loading.
@@ -76,7 +77,12 @@ pub const Kernels = struct {
     nax_d4_f32: ?am.Pipes = null,
     /// A prompt chunk's attention on the tensor units (v41_attend_nax.metal); null without them.
     attend_nax: ?mtl.Pipeline = null,
+    attend_nax_f1: ?mtl.Pipeline = null,
+    attend_nax_f2: ?mtl.Pipeline = null,
+    attend_nax_f3: ?mtl.Pipeline = null,
     attend_nax_batch: ?mtl.Pipeline = null,
+    attend_nax_batch_f2: ?mtl.Pipeline = null,
+    attend_nax_batch_f3: ?mtl.Pipeline = null,
     /// Metal 4 NAX BF16 GEMM (router & compressor projections, K % 64 == 0).
     nax_bf_f32_32: ?mtl.Pipeline = null,
     nax_bf_f32_64: ?mtl.Pipeline = null,
@@ -117,7 +123,12 @@ pub const Kernels = struct {
         if (self.nax_d4) |pipes| for (pipes) |p| p.deinit();
         if (self.nax_d4_f32) |pipes| for (pipes) |p| p.deinit();
         if (self.attend_nax) |p| p.deinit();
+        if (self.attend_nax_f1) |p| p.deinit();
+        if (self.attend_nax_f2) |p| p.deinit();
+        if (self.attend_nax_f3) |p| p.deinit();
         if (self.attend_nax_batch) |p| p.deinit();
+        if (self.attend_nax_batch_f2) |p| p.deinit();
+        if (self.attend_nax_batch_f3) |p| p.deinit();
         if (self.nax_bf_f32_32) |p| p.deinit();
         if (self.nax_bf_f32_64) |p| p.deinit();
         if (self.nax_bf_bf_32) |p| p.deinit();
@@ -182,7 +193,12 @@ pub fn load(device: mtl.Device, config: *const cfg.Config, block_dense: [2]cfg.W
     out.nax_d4 = null;
     out.nax_d4_f32 = null;
     out.attend_nax = null;
+    out.attend_nax_f1 = null;
+    out.attend_nax_f2 = null;
+    out.attend_nax_f3 = null;
     out.attend_nax_batch = null;
+    out.attend_nax_batch_f2 = null;
+    out.attend_nax_batch_f3 = null;
     out.nax_bf_f32_32 = null;
     out.nax_bf_f32_64 = null;
     out.nax_bf_bf_32 = null;
@@ -215,7 +231,12 @@ pub fn load(device: mtl.Device, config: *const cfg.Config, block_dense: [2]cfg.W
         const nax_lib = try mtl.Library.fromSource(device, src, mtl.CompileOptions.mlx());
         defer nax_lib.deinit();
         out.attend_nax = try mtl.Pipeline.init(device, nax_lib, "ds_attend_nax", false);
+        out.attend_nax_f1 = mtl.Pipeline.init(device, nax_lib, "ds_attend_nax_f1", false) catch null;
+        out.attend_nax_f2 = mtl.Pipeline.init(device, nax_lib, "ds_attend_nax_f2", false) catch null;
+        out.attend_nax_f3 = mtl.Pipeline.init(device, nax_lib, "ds_attend_nax_f3", false) catch null;
         out.attend_nax_batch = mtl.Pipeline.init(device, nax_lib, "ds_attend_nax_batch", false) catch null;
+        out.attend_nax_batch_f2 = mtl.Pipeline.init(device, nax_lib, "ds_attend_nax_batch_f2", false) catch null;
+        out.attend_nax_batch_f3 = mtl.Pipeline.init(device, nax_lib, "ds_attend_nax_batch_f3", false) catch null;
         out.nax_bf_f32_32 = mtl.Pipeline.init(device, nax_lib, "ds_nax_bf_f32_32", false) catch null;
         out.nax_bf_f32_64 = mtl.Pipeline.init(device, nax_lib, "ds_nax_bf_f32_64", false) catch null;
         out.nax_bf_bf_32 = mtl.Pipeline.init(device, nax_lib, "ds_nax_bf_bf_32", false) catch null;
@@ -223,7 +244,12 @@ pub fn load(device: mtl.Device, config: *const cfg.Config, block_dense: [2]cfg.W
         out.nax_peak = .{ mtl.Pipeline.init(device, nax_lib, "ds_nax_peak_bf", false) catch null, mtl.Pipeline.init(device, nax_lib, "ds_nax_peak_i8", false) catch null, mtl.Pipeline.init(device, nax_lib, "ds_nax_peak_mx", false) catch null };
     }
     errdefer if (out.attend_nax) |p| p.deinit();
+    errdefer if (out.attend_nax_f1) |p| p.deinit();
+    errdefer if (out.attend_nax_f2) |p| p.deinit();
+    errdefer if (out.attend_nax_f3) |p| p.deinit();
     errdefer if (out.attend_nax_batch) |p| p.deinit();
+    errdefer if (out.attend_nax_batch_f2) |p| p.deinit();
+    errdefer if (out.attend_nax_batch_f3) |p| p.deinit();
     errdefer if (out.nax_bf_f32_32) |p| p.deinit();
     errdefer if (out.nax_bf_f32_64) |p| p.deinit();
     errdefer if (out.nax_bf_bf_32) |p| p.deinit();

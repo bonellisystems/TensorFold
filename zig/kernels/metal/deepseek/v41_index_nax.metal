@@ -82,8 +82,13 @@ inline frag<bfloat> ix_frag(const device bfloat* r0, const device bfloat* r1, in
     TF_UNROLL
     for (short q = 0; q < ID / 16; q++) {
       frag<bfloat> k0, k1;
+#ifndef TF_SIMD_FRAGS
+      frag_get_tg(k0, (const threadgroup bfloat*)tile, PAD, tn, 16 * q, home);
+      frag_get_tg(k1, (const threadgroup bfloat*)tile, PAD, tn + 16, 16 * q, home);
+#else
       frag_get_t(k0, (const threadgroup bfloat*)tile, PAD, tn, 16 * q, home);
       frag_get_t(k1, (const threadgroup bfloat*)tile, PAD, tn + 16, 16 * q, home);
+#endif
       TF_UNROLL
       for (short m = 0; m < 2; m++) {
         const frag<bfloat> qa = ix_frag(qr[m][0] + hd * ID, qr[m][1] + hd * ID, 16 * q, home);

@@ -10,6 +10,7 @@ const Enc = fwd.Enc;
 const Buffer = mtl.Buffer;
 
 const PoolArgs = extern struct { first: i32, ring: i32 };
+const PoolChunkArgs = extern struct { first: i32, base: i32, ring: i32 };
 const CopyArgs = extern struct { width: i32, ring: i32 };
 const FillPicksArgs = extern struct { rows: i32, ratio: i32, picks: i32 };
 const BatchScoreArgs = extern struct { rows: i32, groups: i32, ratio: i32 };
@@ -54,25 +55,48 @@ pub fn compress(x: Enc, si: usize, ratio: usize, cp: wts.Compressor, ix: wts.Ind
     }
     var first = true;
     if (ratio > 1) {
-        for (x.segs) |g| {
+        if (x.segs.len == 1) {
+            const g = x.segs[0];
             const v = x.of(g);
-            join(x, &first);
-            v.putF32(s.cproj, s.pos, g.cache.proj_kv[si].?, v.rows, c.head_dim, st.ring);
+            const n = spans[0][1] - spans[0][0];
+            if (n > 0) {
+                v.pipe("ds_pool2_chunk");
+                v.buf(s.cproj, 0, 0);
+                v.buf(s.cscore, 0, 1);
+                v.buf(g.cache.proj_kv[si].?, 0, 2);
+                v.buf(g.cache.proj_score[si].?, 0, 3);
+                v.at(s.latent, hd, 4);
+                v.args(PoolChunkArgs{ .first = @intCast(spans[0][0]), .base = @intCast(v.base), .ring = st.ring }, 5);
+                v.threads(.{ c.head_dim, n, 1 }, .{ 256, 1, 1 });
+            }
+            // Prompt chunks never roll back, so only the trailing <=2 rows are needed for the next chunk / snapshot;
+            // decode windows can roll back to any accepted prefix under speculative decoding, so save all v.rows.
+            const save_p = if (x.prompts) @min(v.rows, 2) else v.rows;
+            const off_p = v.rows - save_p;
+            v.putF32At(s.cproj, off_p * c.head_dim * 4, s.pos, off_p * 4, g.cache.proj_kv[si].?, save_p, c.head_dim, st.ring);
             x.with();
-            v.putF32(s.cscore, s.pos, g.cache.proj_score[si].?, v.rows, c.head_dim, st.ring);
-        }
-        first = true;
-        for (x.segs, spans[0..x.segs.len]) |g, span| {
-            const n = span[1] - span[0];
-            if (n == 0) continue;
-            const v = x.of(g);
-            v.pipe("ds_pool2");
-            v.buf(g.cache.proj_kv[si].?, 0, 0);
-            v.buf(g.cache.proj_score[si].?, 0, 1);
-            v.at(s.latent, hd, 2);
-            v.args(PoolArgs{ .first = @intCast(span[0]), .ring = st.ring }, 3);
-            join(x, &first);
-            v.threads(.{ c.head_dim, n, 1 }, .{ 256, 1, 1 });
+            v.putF32At(s.cscore, off_p * c.head_dim * 4, s.pos, off_p * 4, g.cache.proj_score[si].?, save_p, c.head_dim, st.ring);
+        } else {
+            for (x.segs) |g| {
+                const v = x.of(g);
+                join(x, &first);
+                v.putF32(s.cproj, s.pos, g.cache.proj_kv[si].?, v.rows, c.head_dim, st.ring);
+                x.with();
+                v.putF32(s.cscore, s.pos, g.cache.proj_score[si].?, v.rows, c.head_dim, st.ring);
+            }
+            first = true;
+            for (x.segs, spans[0..x.segs.len]) |g, span| {
+                const n = span[1] - span[0];
+                if (n == 0) continue;
+                const v = x.of(g);
+                v.pipe("ds_pool2");
+                v.buf(g.cache.proj_kv[si].?, 0, 0);
+                v.buf(g.cache.proj_score[si].?, 0, 1);
+                v.at(s.latent, hd, 2);
+                v.args(PoolArgs{ .first = @intCast(span[0]), .ring = st.ring }, 3);
+                join(x, &first);
+                v.threads(.{ c.head_dim, n, 1 }, .{ 256, 1, 1 });
+            }
         }
     }
     // a step for every stream with groups to finish, side by side: `step` 0 .. 5

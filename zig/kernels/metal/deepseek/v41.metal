@@ -125,6 +125,51 @@ constant constexpr int SLICES = F / 1024;
   }
 }
 
+// Tiled bit-exact ds_hc_mix_part: MR=16 rows share each float4 load of FN (16x less FN DRAM reads, exact float sum order).
+constant constexpr int MIX_MR = 16;
+
+[[kernel]] void ds_hc_mix_part_tiled(const device bfloat* X [[buffer(0)]], const device float* FN [[buffer(1)]],
+                                     device float* PART [[buffer(2)]], constant int& nrows [[buffer(3)]],
+                                     uint2 tg [[threadgroup_position_in_grid]],
+                                     uint2 tpos [[thread_position_in_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]],
+                                     uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float red[8][MIX_MR][MIX + 1];
+  const int j = int(tg.x), r0 = int(tg.y) * MIX_MR;
+  const int live = min(MIX_MR, nrows - r0);
+  const uint t = tpos.x;
+  const int col = 1024 * j + 4 * int(t);
+  bfloat4 xv[MIX_MR];
+  for (int rr = 0; rr < MIX_MR; rr++) {
+    if (rr < live) {
+      xv[rr] = *(const device bfloat4*)(X + size_t(r0 + rr) * F + col);
+    } else {
+      xv[rr] = bfloat4(bfloat(0.0f), bfloat(0.0f), bfloat(0.0f), bfloat(0.0f));
+    }
+  }
+  for (int rr = 0; rr < MIX_MR; rr++) {
+    const float4 v = float4(xv[rr]);
+    const float s = simd_sum(v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w);
+    if (lane == 0) red[sg][rr][MIX] = s;
+  }
+  for (int m = 0; m < MIX; m++) {
+    const float4 f = *(const device float4*)(FN + size_t(m) * F + col);
+    for (int rr = 0; rr < MIX_MR; rr++) {
+      const float4 v = float4(xv[rr]);
+      const float s = simd_sum(f.x * v.x + f.y * v.y + f.z * v.z + f.w * v.w);
+      if (lane == 0) red[sg][rr][m] = s;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int e = int(t); e < live * (MIX + 1); e += 256) {
+    const int m = e % (MIX + 1);
+    const int rr = e / (MIX + 1);
+    float s = 0.0f;
+    for (int k = 0; k < 8; k++) s += red[k][rr][m];
+    PART[(size_t(r0 + rr) * SLICES + j) * (MIX + 1) + m] = s;
+  }
+}
+
 // ds_hc_expand then ds_hc_mix_part: X's streams expanded into XO, the slice's mix sums from the bf16 written.
 [[kernel]] void ds_hc_expand_mix(const device bfloat* X [[buffer(0)]], const device bfloat* BR [[buffer(1)]],
                                  const device float* POST [[buffer(2)]], const device float* COMB [[buffer(3)]],
@@ -765,12 +810,50 @@ struct CopyArgs {
   POS[g] = first + int(g);
 }
 
+struct RingCopyArgs {
+  int start_pos;
+  int count;
+  int src_ring;
+  int dst_ring;
+};
+
+// Copies `count` HD-wide rows for positions [start_pos, start_pos + count) between two ring buffers.
+[[kernel]] void ds_copy_ring(const device bfloat* SRC [[buffer(0)]], device bfloat* DST [[buffer(1)]],
+                             constant RingCopyArgs& a [[buffer(2)]], uint2 g [[thread_position_in_grid]]) {
+  const int p = a.start_pos + int(g.y);
+  DST[size_t(p % a.dst_ring) * HD + g.x] = SRC[size_t(p % a.src_ring) * HD + g.x];
+}
+
 // ---------------------------------------------------------------- compressor
 
 struct PoolArgs {
   int first;  // the first group to pool
   int ring;   // the projection ring's rows
 };
+
+struct PoolChunkArgs {
+  int first;  // first group to pool
+  int base;   // first token position held in CPROJ / CSCORE
+  int ring;   // cache ring size for fallback boundary token (base - 1 when base is odd)
+};
+
+// Direct chunk ratio-2 pooling from scratch CPROJ/CSCORE (falling back to RING_KV/RING_SC only for odd boundary base-1).
+// Supports arbitrary chunk sizes (> 4096) and eliminates full-chunk proj_kv/proj_score ring copies (100% bit-exact).
+[[kernel]] void ds_pool2_chunk(const device float* CPROJ [[buffer(0)]], const device float* CSCORE [[buffer(1)]],
+                               const device float* RING_KV [[buffer(2)]], const device float* RING_SC [[buffer(3)]],
+                               device bfloat* OUT [[buffer(4)]], constant PoolChunkArgs& a [[buffer(5)]],
+                               uint2 g [[thread_position_in_grid]]) {
+  const int d = int(g.x), grp = a.first + int(g.y);
+  const int p0 = 2 * grp, p1 = p0 + 1;
+  const float s0 = p0 >= a.base ? CSCORE[size_t(p0 - a.base) * HD + d] : RING_SC[size_t(p0 % a.ring) * HD + d];
+  const float s1 = p1 >= a.base ? CSCORE[size_t(p1 - a.base) * HD + d] : RING_SC[size_t(p1 % a.ring) * HD + d];
+  const float v0 = p0 >= a.base ? CPROJ[size_t(p0 - a.base) * HD + d] : RING_KV[size_t(p0 % a.ring) * HD + d];
+  const float v1 = p1 >= a.base ? CPROJ[size_t(p1 - a.base) * HD + d] : RING_KV[size_t(p1 % a.ring) * HD + d];
+  const float m = max(s0, s1);
+  const float e0 = precise::exp(s0 - m), e1 = precise::exp(s1 - m);
+  const float sum = e0 + e1;
+  OUT[size_t(g.y) * HD + d] = bfloat(v0 * (e0 / sum) + v1 * (e1 / sum));
+}
 
 // Groups of 2 positions pooled by their learned softmax gate (fp32), bf16 out: OUT[g - first] for each group.
 [[kernel]] void ds_pool2(const device float* KV [[buffer(0)]], const device float* SC [[buffer(1)]],
