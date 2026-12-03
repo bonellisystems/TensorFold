@@ -218,7 +218,7 @@ pub const Metal = struct {
         if (std.c.getenv("TF_DS_NO_LEAN") != null) rowp.lean_pairs = false;
         if (std.c.getenv("TF_DS_HYBRID_SINGLE")) |v| fwd.hybrid_single = std.fmt.parseInt(i32, std.mem.span(v), 10) catch 0;
         if (std.c.getenv("TF_DS_SPLIT_STEP_US")) |v| fwd.step_us = std.fmt.parseFloat(f64, std.mem.span(v)) catch fwd.step_us;
-        if (model.weights.stages != null) {
+        if (model.weights.stages != null or model.weights.dfly2 != null) {
             out.drafts = try st.Scratch.initDraft(gpa, model.device, @max(@as(usize, 16), max_lanes) * c.draft_rows);
             errdefer if (out.drafts) |*d| d.deinit();
             try out.time();
@@ -251,8 +251,30 @@ pub const Metal = struct {
         self.gpa.destroy(self);
     }
 
+    fn hasDfly2(self: *const Metal) bool {
+        return self.model.weights.dfly2 != null;
+    }
+
+    fn initCache(self: *const Metal, cap: usize) !st.Cache {
+        return st.Cache.initDraftMode(self.gpa, self.model.device, cap, self.drafts != null, self.hasDfly2());
+    }
+
+    fn syncDflyState(self: *Metal, cache: *st.Cache, kept_len: usize) void {
+        if (!self.hasDfly2() or kept_len == 0) return;
+        const row_idx = cache.last_r0 + kept_len - 1;
+        if (cache.dfly_hidden) |dh| {
+            @memcpy(dh.contents()[0 .. c.hidden * 2], (self.scratch.normed.contents() + row_idx * c.hidden * 2)[0 .. c.hidden * 2]);
+        }
+        if (cache.dfly_picks) |dp| {
+            for (0..c.stages) |di| {
+                @memcpy(dp[di].contents()[0 .. st.picks * 4], (self.scratch.dfly_picks_win[di].contents() + row_idx * st.picks * 4)[0 .. st.picks * 4]);
+            }
+        }
+    }
+
     pub fn facts(self: *const Metal) lanes.Model {
         if (self.drafts == null) return .{ .exact_width = 1, .batch_rows = 1, .max_streams = 1, .streams_exact = true, .plain_guard = true };
+        const dfly = self.hasDfly2();
         // shared forwards: every row on the row kernels, so a stream's rows give its own bits (forward.many)
         return .{
             // the head's windows are `window_rows`; copied drafts start there and double while every one lands
@@ -261,11 +283,11 @@ pub const Metal = struct {
             .mtp = true,
             .speculate = true, // drafts from a window's kept rows (draftFn), after its keep
             .speculate_early = false,
-            // seven where windows go by landing chance (a pass drafts five, seven after a window that kept five)
-            .drafts = if (conf_mode != 0) c.draft_rows else c.draft_block,
+            // DFly2-B6 drafts a fixed block of 5 tokens; DSpark drafts 5 (or 7 under landing-chance mode)
+            .drafts = if (dfly) c.dfly_drafts else if (conf_mode != 0) c.draft_rows else c.draft_block,
             .window_costs = self.costs[0..self.costs_n],
             // the head drafts its five in one call: priced a step at a fifth of it
-            .mtp_step_ms = self.draft_ms / c.draft_block,
+            .mtp_step_ms = self.draft_ms / @as(f64, if (dfly) c.dfly_drafts else c.draft_block),
             .plain_guard = if (std.c.getenv("TF_DS_PLAIN_GUARD")) |v| v[0] != '0' else false,
             .hidden_rows = true,
             .batch_rows = @intCast(self.max_lanes * window_rows),
@@ -286,7 +308,7 @@ pub const Metal = struct {
 
     /// Each window width's forward ms and a draft round's on a 256-token history (the fastest of three).
     fn time(self: *Metal) !void {
-        var cache = try st.Cache.initWith(self.gpa, self.model.device, 512, true);
+        var cache = try self.initCache(512);
         defer cache.deinit();
         var ids: [256]u32 = undefined;
         for (&ids, 0..) |*id, i| id.* = @intCast((i * 7919 + 13) % c.vocab);
@@ -320,19 +342,23 @@ pub const Metal = struct {
             best = @min(best, now() - t0);
         }
         self.draft_ms = best;
-        var long: f64 = std.math.floatMax(f64);
-        for (0..3) |_| {
-            const t0 = now();
-            try fwd.draft(self.model, &self.drafts.?, &cache, ids[0], base - 1, &held, c.draft_rows);
-            long = @min(long, now() - t0);
+        if (self.hasDfly2()) {
+            std.log.info("deepseek_v41: DFly2-B6 draft round (block=6, 5 drafts): {d:.1} ms", .{best});
+        } else {
+            var long: f64 = std.math.floatMax(f64);
+            for (0..3) |_| {
+                const t0 = now();
+                try fwd.draft(self.model, &self.drafts.?, &cache, ids[0], base - 1, &held, c.draft_rows);
+                long = @min(long, now() - t0);
+            }
+            std.log.info("deepseek_v41: a draft round of {d} rows {d:.1} ms, of {d} rows {d:.1} ms", .{ c.draft_block, best, c.draft_rows, long });
         }
-        std.log.info("deepseek_v41: a draft round of {d} rows {d:.1} ms, of {d} rows {d:.1} ms", .{ c.draft_block, best, c.draft_rows, long });
         const n_caches = @max(16, self.max_lanes);
         var more: [max_streams - 1]st.Cache = undefined;
         var made: usize = 0;
         defer for (more[0..made]) |*m| m.deinit();
         for (more[0 .. n_caches - 1]) |*m| {
-            m.* = try st.Cache.initWith(self.gpa, self.model.device, 512, true);
+            m.* = try self.initCache(512);
             made += 1;
         }
         {
@@ -584,7 +610,7 @@ pub const Metal = struct {
             const len = std.c.fread(@ptrCast(toks.ptr), 4, toks.len, in);
             const out = std.c.fopen(out_path, "wb") orelse return error.DeepseekLogitsFile;
             defer _ = std.c.fclose(out);
-            var text = try st.Cache.initWith(self.gpa, self.model.device, len + 64, true);
+            var text = try self.initCache(len + 64);
             defer text.deinit();
             // TF_DS_LOGITS_ROWS: the rows a call (16 or more take the tensor units, as a prompt chunk does)
             const step: usize = if (std.c.getenv("TF_DS_LOGITS_ROWS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 8 else 8;
@@ -652,7 +678,7 @@ pub const Metal = struct {
                 var n: u32 = 0;
                 if (std.c.fread(@ptrCast(&n), 4, 1, src) != 1) break;
                 if (n == 0 or n > text_ids.len or std.c.fread(@ptrCast(text_ids.ptr), 4, n, src) != n) return error.DeepseekLogitsFile;
-                var one = try st.Cache.initWith(self.gpa, self.model.device, n + 64, true);
+                var one = try self.initCache(n + 64);
                 defer one.deinit();
                 var at: usize = 0;
                 while (at < n) {
@@ -708,7 +734,7 @@ pub const Metal = struct {
                 var logits: [2][]u8 = undefined;
                 var ms: [2]f64 = undefined;
                 for (0..2) |turn| {
-                    var pass = try st.Cache.initWith(self.gpa, self.model.device, len + 64, true);
+                    var pass = try self.initCache(len + 64);
                     defer pass.deinit();
                     const t0 = now();
                     const step = if (turn == 0) n_full else n_enc;
@@ -749,7 +775,7 @@ pub const Metal = struct {
             const n: usize = @min(self.scratch.rows, @as(usize, st.max_rows));
             const enc_n: usize = @min(self.scratch.rows, enc_chunk_rows);
             const total_toks: usize = @max(3 * n, 3 * enc_n);
-            var big = try st.Cache.initWith(self.gpa, self.model.device, total_toks, true);
+            var big = try self.initCache(total_toks);
             defer big.deinit();
             const toks = try self.gpa.alloc(u32, total_toks);
             defer self.gpa.free(toks);
@@ -1610,7 +1636,7 @@ pub const Metal = struct {
         if (held + rows > self.options.capacity) return error.LaneMemory; // the streams share --context: it waits for room
         const cache = try self.gpa.create(st.Cache);
         errdefer self.gpa.destroy(cache);
-        cache.* = try st.Cache.initWith(self.gpa, self.model.device, rows, self.drafts != null);
+        cache.* = try self.initCache(rows);
         errdefer cache.deinit();
         try self.caches.put(self.gpa, stream, cache);
         errdefer _ = self.caches.remove(stream);
@@ -1883,6 +1909,7 @@ pub const Metal = struct {
             if (path.len == 0 or path.len > cache.last_rows) return error.DeepseekKeepOutOfStep;
             cache.len = cache.last_start + path.len;
             observe(cache, path.len);
+            self.syncDflyState(cache, path.len);
             const row = self.scratch.logits.contents() + (cache.last_r0 + path.len - 1) * c.vocab * 2;
             @memcpy(cache.logits.contents()[0 .. c.vocab * 2], row[0 .. c.vocab * 2]);
         }
@@ -1892,11 +1919,12 @@ pub const Metal = struct {
     /// a stream's five are held.
     fn draftFn(ptr: *anyopaque, requests: []const be.DraftRequest) !void {
         const self = cast(ptr);
+        const dfly = self.hasDfly2();
         var reqs: [max_streams]fwd.DraftSeg = undefined;
         var depths: [max_streams]usize = undefined;
         var n: usize = 0;
-        // a lone stream whose last window kept five drafts or more gets a pass of seven rows (long_drafts)
-        var each: usize = c.draft_block;
+        // a lone stream whose last window kept five drafts or more gets a pass of seven rows (DSpark long_drafts; DFly2 is fixed 5)
+        var each: usize = if (dfly) c.dfly_drafts else c.draft_block;
         for (requests) |r| {
             if (r.early or r.lanes != null or r.ranks) return error.UnsupportedDeepseekDraft;
             const cache = try self.cacheOf(r.stream);
@@ -1906,7 +1934,8 @@ pub const Metal = struct {
                 for (kept, 0..) |row, k| if (row != k) return error.UnsupportedDeepseekTree;
                 cache.len = cache.last_start + kept.len;
                 observe(cache, kept.len);
-                if (long_drafts and conf_mode != 0 and requests.len == 1 and kept.len > long_after) each = c.draft_rows;
+                self.syncDflyState(cache, kept.len);
+                if (!dfly and long_drafts and conf_mode != 0 and requests.len == 1 and kept.len > long_after) each = c.draft_rows;
             }
             if (r.depth == 0) continue;
             if (self.drafts == null) return error.DeepseekCheckpointHasNoDraftHead;
@@ -1917,7 +1946,7 @@ pub const Metal = struct {
             if (r.position != cache.len + 1) return error.DeepseekDraftOutOfStep;
             if (n == max_streams) return error.UnsupportedDeepseekDraft;
             reqs[n] = .{ .cache = cache, .token = token, .at = cache.len - 1, .out = &cache.held, .probs = &cache.held_p };
-            depths[n] = @min(r.depth, c.draft_rows);
+            depths[n] = @min(r.depth, @as(usize, if (dfly) c.dfly_drafts else c.draft_rows));
             n += 1;
         }
         if (n == 0) return;
@@ -2011,7 +2040,8 @@ pub const Snaps = struct {
         return @ptrCast(@alignCast(ptr));
     }
     pub fn bytes(ptr: *anyopaque, at: u32) u64 {
-        return snapshot.bytes(at, metal(ptr).drafts != null);
+        const m = metal(ptr);
+        return snapshot.bytes(at, m.drafts != null and !m.hasDfly2());
     }
     pub fn save(ptr: *anyopaque, owner: ?*anyopaque, at: u32) anyerror!*anyopaque {
         const self = metal(ptr);

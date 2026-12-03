@@ -47,6 +47,14 @@ pub const draft_block = 5;
 pub const draft_rows = 7;
 pub const draft_targets = [_]usize{ 37, 38, 39 };
 pub const markov_rank = 256;
+/// Native DFly2-B6 drafter constants (KV+index sharing from target layers 28, 32, 36; block=6 -> 5 draft tokens).
+pub const dfly_block = 6;
+pub const dfly_drafts = 5;
+pub const dfly_targets = [_]usize{ 28, 32, 36 };
+
+pub fn dflyTargetIndex(layer: usize) ?usize {
+    return std.mem.indexOfScalar(usize, &dfly_targets, layer);
+}
 
 /// Layers' compressed-KV ratios (0: window only), the KV and index sources; layer 20 also picks candidate blocks.
 pub const ratios = blk: {

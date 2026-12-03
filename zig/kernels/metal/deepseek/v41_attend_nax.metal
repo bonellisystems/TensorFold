@@ -428,6 +428,253 @@ template [[host_name("ds_attend_nax_batch")]] [[kernel]] decltype(ds_attend_nax_
 template [[host_name("ds_attend_nax_batch_f2")]] [[kernel]] decltype(ds_attend_nax_batch_t<2>) ds_attend_nax_batch_t<2>;
 template [[host_name("ds_attend_nax_batch_f3")]] [[kernel]] decltype(ds_attend_nax_batch_t<3>) ds_attend_nax_batch_t<3>;
 
+// DFly2 batched NAX attention: window ring + optional 6 draft block keys + target top-512 picks,
+// fused forward Q-RoPE + optional inverse O-RoPE, NO FP8 QDQ (matches DSV41DraftAttention / DSV41AttentiveCorrection).
+struct DFlyNaxSeg {
+  ulong ring;
+  ulong comp;
+  ulong picks;
+  int win_end;
+  int chunks;
+};
+
+struct DFlyNaxArgs {
+  int ring;
+  int window;
+  int picks;
+  int nblk;
+  float scale;
+  int each;
+  int split_chunks;
+  int inv_rope;
+};
+
+inline const device bfloat* key_at_dfly(const device bfloat* RING, const device bfloat* COMP,
+                                        const device bfloat* BKV, int k, int ring_sz) {
+  if (k >= 0) return COMP + long(k) * HD;
+  if (k <= -(ring_sz + 2)) return BKV + long(-k - ring_sz - 2) * HD;
+  return RING + long(max(-k - 2, 0)) * HD;
+}
+
+template <int INV_ROPE>
+[[kernel]] void ds_dfly_attend_nax_batch_t(const device bfloat* Q [[buffer(0)]], const device bfloat* KV [[buffer(1)]],
+                                           const device float* SINK [[buffer(2)]], device bfloat* O [[buffer(3)]],
+                                           constant DFlyNaxArgs& a [[buffer(4)]], const device int* POS [[buffer(5)]],
+                                           const device float* FREQ [[buffer(6)]],
+                                           const device DFlyNaxSeg* SEGS [[buffer(7)]],
+                                           uint s [[simdgroup_index_in_threadgroup]],
+                                           uint lane [[thread_index_in_simdgroup]],
+                                           uint2 tg [[threadgroup_position_in_grid]]) {
+  threadgroup float partial[2][4][32][16];
+  threadgroup int keyrow[BLOCK];
+  const int row = int(tg.y), h0_32 = int(tg.x) * 32;
+  const int seg_idx = row / a.each;
+  const DFlyNaxSeg seg = SEGS[seg_idx];
+  const uint sh = s >> 2;
+  const uint sd = s & 3u;
+  const int h0 = h0_32 + int(sh) * GROUP;
+  const int d0 = int(sd) * SLICE;
+  const int nwin = seg.win_end >= 0 ? min(a.window, seg.win_end + 1) : 0;
+  const int nkeys = nwin + a.nblk + a.picks;
+  const device bfloat* RING = (const device bfloat*)seg.ring;
+  const device bfloat* COMP = (const device bfloat*)seg.comp;
+  const device int* picks = (const device int*)seg.picks;
+  const device bfloat* BKV = KV + long(seg_idx * 6) * HD;
+  const short2 home = frag_home(ushort(lane));
+#if defined(AT_FAST_EXP)
+  constexpr float LOG2E = 1.4426950408889634f;
+  const float sc_scale = a.scale * LOG2E;
+#else
+  const float sc_scale = a.scale;
+#endif
+  const float fpos = float(POS[row]);
+  frag<bfloat> q[8];
+  {
+    const device bfloat* q0 = Q + (long(row) * HEADS + h0 + home.y) * HD + d0 + home.x;
+    const device bfloat* q1 = q0 + 8 * HD;
+    TF_UNROLL
+    for (short t = 0; t < 8; t++) {
+      q[t] = frag<bfloat>(*(const device bfloat4*)(q0 + 16 * t), *(const device bfloat4*)(q1 + 16 * t));
+    }
+    if (sd == 3u) {
+      TF_UNROLL
+      for (short sub = 0; sub < 4; sub++) {
+        const short t = 4 + sub;
+        TF_UNROLL
+        for (short p = 0; p < 2; p++) {
+          const float ang = fpos * FREQ[int(sub) * 8 + (int(home.x) >> 1) + int(p)];
+          const float cs = precise::cos(ang), sn = precise::sin(ang);
+          TF_UNROLL
+          for (short h = 0; h < 2; h++) {
+            const short i0 = 4 * h + 2 * p;
+            const float2 rot = ds_nax_rot(float(q[t][i0]), float(q[t][i0 + 1]), cs, sn);
+            q[t][i0] = bfloat(rot.x);
+            q[t][i0 + 1] = bfloat(rot.y);
+          }
+        }
+      }
+    }
+  }
+  frag<float> acc[4][2];
+  TF_UNROLL
+  for (short c = 0; c < 4; c++) acc[c][0] = acc[c][1] = frag<float>(0);
+  float m[2] = {NO_SCORE, NO_SCORE}, l[2] = {0.0f, 0.0f};
+  for (int j0 = 0; j0 < nkeys; j0 += BLOCK) {
+    if (s == 0) {
+      const int j = j0 + int(lane);
+      int k = -1;
+      if (j < nwin) k = -((seg.win_end - nwin + 1 + j) % a.ring) - 2;
+      else if (j < nwin + a.nblk) k = -(a.ring + 2 + (j - nwin));
+      else if (j < nkeys) k = max(picks[j - nwin - a.nblk], -1);
+      keyrow[lane] = k;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (keyrow[0] == -1) break;
+    frag<float> lo_s = frag<float>(0), hi_s = frag<float>(0);
+    const device bfloat* kr[4];
+    TF_UNROLL
+    for (short i = 0; i < 4; i++) kr[i] = key_at_dfly(RING, COMP, BKV, keyrow[8 * i + home.y], a.ring) + d0 + home.x;
+    TF_UNROLL
+    for (short t = 0; t < 8; t++) {
+      const frag<bfloat> b0 = frag<bfloat>(*(const device bfloat4*)(kr[0] + 16 * t), *(const device bfloat4*)(kr[1] + 16 * t));
+      const frag<bfloat> b1 = frag<bfloat>(*(const device bfloat4*)(kr[2] + 16 * t), *(const device bfloat4*)(kr[3] + 16 * t));
+      mma_16x32<false, true>(lo_s, hi_s, q[t], b0, b1);
+    }
+    TF_UNROLL
+    for (short e = 0; e < 8; e++) {
+      partial[sh][sd][lane][e] = lo_s[e];
+      partial[sh][sd][lane][8 + e] = hi_s[e];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sc[16];
+    TF_UNROLL
+    for (short i = 0; i < 16; i++) {
+      const float v = ((partial[sh][0][lane][i] + partial[sh][1][lane][i]) + partial[sh][2][lane][i]) + partial[sh][3][lane][i];
+      sc[i] = keyrow[(i < 8 ? 0 : 16) + p_col(i & 7, home)] != -1 ? v * sc_scale : NO_SCORE;
+    }
+    float factor[2];
+    TF_UNROLL
+    for (short h = 0; h < 2; h++) {
+      float bmax = NO_SCORE;
+      TF_UNROLL
+      for (short i = 0; i < 4; i++) bmax = max(bmax, max(sc[4 * h + i], sc[8 + 4 * h + i]));
+      const float new_max = max(m[h], row_max(bmax));
+#if defined(AT_FAST_EXP)
+      factor[h] = (m[h] == NO_SCORE) ? (new_max == NO_SCORE ? 1.0f : 0.0f) : fast::exp2(m[h] - new_max);
+#else
+      factor[h] = (m[h] == NO_SCORE) ? (new_max == NO_SCORE ? 1.0f : 0.0f) : precise::exp(m[h] - new_max);
+#endif
+      m[h] = new_max;
+    }
+    frag<bfloat> p1[2];
+#if !defined(AT_PARTS) || AT_PARTS >= 2
+    frag<bfloat> p2[2];
+#endif
+#if !defined(AT_PARTS) || AT_PARTS >= 3
+    frag<bfloat> p3[2];
+#endif
+    float bsum[2] = {0.0f, 0.0f};
+    TF_UNROLL
+    for (short i = 0; i < 16; i++) {
+      const short e = i & 7, h = e >> 2, kb = i < 8 ? 0 : 1;
+#if defined(AT_FAST_EXP)
+      const float p = sc[i] > NO_SCORE ? fast::exp2(sc[i] - m[h]) : 0.0f;
+#else
+      const float p = sc[i] > NO_SCORE ? precise::exp(sc[i] - m[h]) : 0.0f;
+#endif
+      bsum[h] += p;
+      const bfloat b1 = bfloat(p);
+      p1[kb][e] = b1;
+#if !defined(AT_PARTS) || AT_PARTS >= 2
+      const float r1 = p - float(b1);
+      const bfloat b2 = bfloat(r1);
+      p2[kb][e] = b2;
+#if !defined(AT_PARTS) || AT_PARTS >= 3
+      p3[kb][e] = bfloat(r1 - float(b2));
+#endif
+#endif
+    }
+    TF_UNROLL
+    for (short h = 0; h < 2; h++) l[h] = l[h] * factor[h] + row_sum(bsum[h]);
+    if (!simd_all(factor[0] == 1.0f && factor[1] == 1.0f))
+      TF_UNROLL
+      for (short c = 0; c < 4; c++) {
+        TF_UNROLL
+        for (short e = 0; e < 8; e++) {
+          acc[c][0][e] *= factor[e >> 2];
+          acc[c][1][e] *= factor[e >> 2];
+        }
+      }
+    TF_UNROLL
+    for (short kb = 0; kb < 2; kb++) {
+      const device bfloat* va = key_at_dfly(RING, COMP, BKV, keyrow[16 * kb + home.y], a.ring) + d0 + home.x;
+      const device bfloat* vb = key_at_dfly(RING, COMP, BKV, keyrow[16 * kb + home.y + 8], a.ring) + d0 + home.x;
+      TF_UNROLL
+      for (short c = 0; c < 4; c++) {
+        frag<bfloat> v0 = frag<bfloat>(*(const device bfloat4*)(va + 32 * c), *(const device bfloat4*)(vb + 32 * c));
+        frag<bfloat> v1 = frag<bfloat>(*(const device bfloat4*)(va + 32 * c + 16), *(const device bfloat4*)(vb + 32 * c + 16));
+        mma_16x32<false, false>(acc[c][0], acc[c][1], p1[kb], v0, v1);
+#if !defined(AT_PARTS) || AT_PARTS >= 2
+        mma_16x32<false, false>(acc[c][0], acc[c][1], p2[kb], v0, v1);
+#endif
+#if !defined(AT_PARTS) || AT_PARTS >= 3
+        mma_16x32<false, false>(acc[c][0], acc[c][1], p3[kb], v0, v1);
+#endif
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  float inv_den[2];
+  TF_UNROLL
+  for (short h = 0; h < 2; h++) {
+    if (l[h] == 0.0f) {
+      inv_den[h] = 0.0f;
+    } else {
+#if defined(AT_FAST_EXP)
+      inv_den[h] = 1.0f / (l[h] + fast::exp2(SINK[h0 + home.y + 8 * h] * LOG2E - m[h]));
+#else
+      inv_den[h] = 1.0f / (l[h] + precise::exp(SINK[h0 + home.y + 8 * h] - m[h]));
+#endif
+    }
+  }
+  device bfloat* obase = O + (long(row) * HEADS + h0 + home.y) * HD + d0 + home.x;
+  TF_UNROLL
+  for (short g64 = 0; g64 < 2; g64++) {
+    TF_UNROLL
+    for (short sub = 0; sub < 2; sub++) {
+      const short c = 2 * g64 + sub;
+      TF_UNROLL
+      for (short j = 0; j < 2; j++) {
+        TF_UNROLL
+        for (short e = 0; e < 8; e++) acc[c][j][e] = float(bfloat(acc[c][j][e] * inv_den[e >> 2]));
+        if constexpr (INV_ROPE != 0) {
+          if (sd == 3u && g64 == 1) {
+            TF_UNROLL
+            for (short p = 0; p < 2; p++) {
+              const float ang = fpos * FREQ[int(sub) * 16 + int(j) * 8 + (int(home.x) >> 1) + int(p)];
+              const float cs = precise::cos(ang), sn = -precise::sin(ang);
+              TF_UNROLL
+              for (short h = 0; h < 2; h++) {
+                const short i0 = 4 * h + 2 * p;
+                const float2 rot = ds_nax_rot(acc[c][j][i0], acc[c][j][i0 + 1], cs, sn);
+                acc[c][j][i0] = float(bfloat(rot.x));
+                acc[c][j][i0 + 1] = float(bfloat(rot.y));
+              }
+            }
+          }
+        }
+        *(device bfloat4*)(obase + 32 * c + 16 * j) =
+            bfloat4(bfloat(acc[c][j][0]), bfloat(acc[c][j][1]), bfloat(acc[c][j][2]), bfloat(acc[c][j][3]));
+        *(device bfloat4*)(obase + 8 * HD + 32 * c + 16 * j) =
+            bfloat4(bfloat(acc[c][j][4]), bfloat(acc[c][j][5]), bfloat(acc[c][j][6]), bfloat(acc[c][j][7]));
+      }
+    }
+  }
+}
+
+template [[host_name("ds_dfly_attend_nax_batch")]] [[kernel]] decltype(ds_dfly_attend_nax_batch_t<1>) ds_dfly_attend_nax_batch_t<1>;
+template [[host_name("ds_dfly_attend_nax_batch_raw")]] [[kernel]] decltype(ds_dfly_attend_nax_batch_t<0>) ds_dfly_attend_nax_batch_t<0>;
+
 // Metal 4 NAX BF16 GEMM (Y = X W^T, K multiple of 64): replaces 8-row scalar ds_gemv on router & compressors.
 template <typename YT, int BM, int BN>
 [[kernel]] void ds_nax_bf_gemm(const device bfloat* X [[buffer(0)]], const device bfloat* W [[buffer(1)]],

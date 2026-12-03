@@ -16,6 +16,7 @@ pub const Model = struct {
     queue: mtl.Queue,
     config: cfg.Config,
     checkpoint: ckpt.Checkpoint,
+    dfly2_ckpt: ?ckpt.Checkpoint = null,
     weights: weights.Weights,
     kernels: kernels.Kernels,
     engram: engram.Engram,
@@ -43,10 +44,18 @@ pub const Model = struct {
         errdefer m.queue.deinit();
         m.checkpoint = ckpt.Checkpoint.init(gpa);
         errdefer m.checkpoint.deinit();
+        m.dfly2_ckpt = null;
+        errdefer if (m.dfly2_ckpt) |*dc| dc.deinit();
         const files = try shards.shardFiles(gpa, io, dir);
         defer shards.freeShardFiles(gpa, files);
+        const dfly_dir: ?[]const u8 = if (drafts) (if (std.c.getenv("TF_DS_DFLY2")) |v| blk: {
+            const s = std.mem.span(v);
+            break :blk if (s.len > 0) s else null;
+        } else null) else null;
+        const dfly_files: ?[][:0]u8 = if (dfly_dir) |dd| try shards.shardFiles(gpa, io, dd) else null;
+        defer if (dfly_files) |df| shards.freeShardFiles(gpa, df);
         // held resident as read: ~190 GiB of untouched buffers invite the compressor, then jetsam kills the load
-        m.resident = m.device.residencySet(files.len) catch null;
+        m.resident = m.device.residencySet(files.len + (if (dfly_files) |df| df.len else 0)) catch null;
         errdefer if (m.resident) |set| set.deinit();
         for (files) |path| {
             try m.checkpoint.addFile(m.device, path, "");
@@ -56,10 +65,27 @@ pub const Model = struct {
                 set.requestResidency();
             }
         }
-        // the DSpark head when asked for and the checkpoint has it (mtp.*)
+        if (dfly_files) |df| {
+            var dc = ckpt.Checkpoint.init(gpa);
+            errdefer dc.deinit();
+            for (df) |path| {
+                try dc.addFile(m.device, path, "");
+                if (m.resident) |set| {
+                    set.add(dc.shards.items[dc.shards.items.len - 1].buffer);
+                    set.commit();
+                    set.requestResidency();
+                }
+            }
+            m.dfly2_ckpt = dc;
+        }
+        // the DSpark head when asked for and no DFly2 override is active, else native DFly2-B6 sidecar
         m.order = m.device.event() catch null;
         m.order_at = 0;
-        m.weights = try weights.load(&m.checkpoint, &m.config, drafts and m.checkpoint.has("mtp.0.attn.wq_a.weight"));
+        m.weights = try weights.load(&m.checkpoint, &m.config, drafts and dfly_dir == null and m.checkpoint.has("mtp.0.attn.wq_a.weight"));
+        if (m.dfly2_ckpt) |*dc| {
+            m.weights.dfly2 = try weights.loadDFly2(dc);
+            std.log.info("deepseek_v41: loaded native DFly2-B6 drafter from {s}", .{dfly_dir.?});
+        }
         m.vision = try vision.load(&m.checkpoint, m.config.dense);
         const wq_b = m.weights.layers[0].attn.wq_b;
         // TF_DS_BF16: a prompt chunk's routed experts read their inputs as bf16, not rounded to int8 (before the load:
@@ -97,6 +123,10 @@ pub const Model = struct {
                 if (w.bits != first.bits or w.group != first.group) block_dense[1] = .{ .bits = @intCast(w.bits), .group = @intCast(w.group) };
             }
         }
+        if (m.weights.dfly2) |df| {
+            const dw = df.layers[0].attn.wq_b;
+            if (dw.bits != first.bits or dw.group != first.group) block_dense[1] = .{ .bits = @intCast(dw.bits), .group = @intCast(dw.group) };
+        }
         m.kernels = try kernels.load(m.device, &m.config, block_dense);
         errdefer m.kernels.deinit();
         const l0 = &m.weights.layers[0];
@@ -118,6 +148,10 @@ pub const Model = struct {
                 x.table = try row.fp4Table(m.device);
                 stacks += 1;
             };
+            if (m.weights.dfly2) |*df| for (&df.layers) |*dl| for ([_]*row.Experts{ &dl.moe.w1, &dl.moe.w3, &dl.moe.w2 }) |x| if (x.one.fp4) {
+                x.table = try row.fp4Table(m.device);
+                stacks += 1;
+            };
             if (stacks > 0) std.log.info("deepseek_v41: {d} expert stacks hold the release's fp4 codes", .{stacks});
         }
         // their rows' least scales, for the folded tiles (TF_DS_FOLD_WIDE, a check: every expert takes the wide steps)
@@ -132,6 +166,10 @@ pub const Model = struct {
                 all += x.experts;
             };
             if (m.weights.stages) |*stages| for (stages) |*st| for ([_]*row.Experts{ &st.block.moe.w1, &st.block.moe.w3, &st.block.moe.w2 }) |x| if (x.one.fp4) {
+                wide += try row.foldBases(gpa, m.device, x, cpus, all_wide);
+                all += x.experts;
+            };
+            if (m.weights.dfly2) |*df| for (&df.layers) |*dl| for ([_]*row.Experts{ &dl.moe.w1, &dl.moe.w3, &dl.moe.w2 }) |x| if (x.one.fp4) {
                 wide += try row.foldBases(gpa, m.device, x, cpus, all_wide);
                 all += x.experts;
             };
@@ -191,6 +229,11 @@ pub const Model = struct {
             if (x.table) |b| b.deinit();
             if (x.fold) |b| b.deinit();
         };
+        if (m.weights.dfly2) |*df| for (&df.layers) |*dl| for ([_]*row.Experts{ &dl.moe.w1, &dl.moe.w3, &dl.moe.w2 }) |x| {
+            if (x.codes) |b| if (!x.one.fp4) b.deinit();
+            if (x.table) |b| b.deinit();
+            if (x.fold) |b| b.deinit();
+        };
         if (m.resident) |set| {
             m.queue.removeResidencySet(set);
             set.deinit();
@@ -199,6 +242,7 @@ pub const Model = struct {
         m.freq_compressed.deinit();
         m.engram.deinit();
         m.kernels.deinit();
+        if (m.dfly2_ckpt) |*dc| dc.deinit();
         m.checkpoint.deinit();
         m.queue.deinit();
         m.device.deinit();

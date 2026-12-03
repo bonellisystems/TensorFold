@@ -40,6 +40,25 @@ pub fn markSym(w: *Weights) [2]usize {
         one.block(&st.block, &n);
         if (st.main_proj) |*mp| one.mark(mp, mp.n, &n);
     };
+    if (w.dfly2) |*df| {
+        for (&df.layers) |*l| one.block(l, &n);
+        one.mark(&df.mtp_fusion.eh_proj, df.mtp_fusion.eh_proj.n, &n);
+        one.mark(&df.hc.gate_proj_h, df.hc.gate_proj_h.n, &n);
+        one.mark(&df.hc.gate_proj_e, df.hc.gate_proj_e.n, &n);
+        one.mark(&df.hc.up_proj_h, df.hc.up_proj_h.n, &n);
+        one.mark(&df.hc.up_proj_e, df.hc.up_proj_e.n, &n);
+        one.mark(&df.hc.down_proj, df.hc.down_proj.n, &n);
+        one.mark(&df.hc.attn.q_in_h, df.hc.attn.q_in_h.n, &n);
+        one.mark(&df.hc.attn.q_in_e, df.hc.attn.q_in_e.n, &n);
+        one.mark(&df.hc.attn.wq_b, df.hc.attn.wq_b.n, &n);
+        one.mark(&df.hc.attn.kv_in_h, df.hc.attn.kv_in_h.n, &n);
+        one.mark(&df.hc.attn.kv_in_e, df.hc.attn.kv_in_e.n, &n);
+        one.mark(&df.hc.attn.wo_b, df.hc.attn.wo_b.n, &n);
+        switch (df.hc.attn.wo_a) {
+            .affine => |*x| one.mark(&x.one, x.experts * x.one.n, &n),
+            .bf16 => {},
+        }
+    }
     return n;
 }
 
@@ -107,6 +126,49 @@ pub const Stage = struct {
     markov_head: ?Tensor,
 };
 
+pub const DFlyMtpFusion = struct {
+    enorm: Tensor,
+    hnorm: Tensor,
+    eh_proj: Linear, // [5120, 10240]
+    gate: Tensor,
+};
+
+pub const DFlyAttnCorr = struct {
+    q_in_h: Linear, // [1280, 5120]
+    q_in_e: Linear, // [1280, 5120]
+    q_norm: Tensor, // [1280]
+    wq_b: Linear, // [32768, 1280]
+    kv_in_h: Linear, // [512, 5120]
+    kv_in_e: Linear, // [512, 5120]
+    kv_norm: Tensor, // [512]
+    wo_a: WoA, // [8, 1024, 4096]
+    wo_b: Linear, // [5120, 8192]
+    attn_sink: Tensor, // f32 [64]
+    block_sink: Tensor, // f32 [64]
+    block_rel_bias: Tensor, // f32 [64, 16]
+    block_gate_bias: Tensor, // f32 [64, 16]
+    block_gate_h: Tensor, // bf16 [64, 5120]
+    block_gate_e: Tensor, // bf16 [64, 5120]
+};
+
+pub const DFlyHiddenCorr = struct {
+    hidden_norm: Tensor,
+    embed_norm: Tensor,
+    gate_proj_h: Linear,
+    gate_proj_e: Linear,
+    up_proj_h: Linear,
+    up_proj_e: Linear,
+    down_proj: Linear,
+    attn: DFlyAttnCorr,
+};
+
+pub const DFly2 = struct {
+    layers: [c.stages]Layer,
+    final_norm: Tensor,
+    mtp_fusion: DFlyMtpFusion,
+    hc: DFlyHiddenCorr,
+};
+
 /// The block-diagonal wo_a: affine, stacked by group (convert.py now), or bf16 [8192, 4096] (older checkpoints).
 pub const WoA = union(enum) { affine: row.Experts, bf16: Tensor };
 
@@ -124,6 +186,7 @@ pub const Weights = struct {
     head: Linear,
     layers: [c.layers]Layer,
     stages: ?[c.stages]Stage,
+    dfly2: ?DFly2 = null,
 };
 
 fn expect(ckpt: *const ck.Checkpoint, name: []const u8, dtype: ck.DType, shape: []const usize) !Tensor {
@@ -296,4 +359,52 @@ pub fn load(ckpt: *const ck.Checkpoint, config: *const c.Config, drafts: bool) !
         w.stages = stages;
     }
     return w;
+}
+
+/// Load a converted DFly2-B6 sidecar checkpoint (`tools/convert_dfly2.py`).
+pub fn loadDFly2(ckpt: *const ck.Checkpoint) !DFly2 {
+    const dense_def: c.Width = .{ .bits = 8, .group = 64 };
+    const fp4_w: c.Width = .{ .bits = 4, .group = 32, .fp4 = true };
+    var ls: [c.stages]Layer = undefined;
+    for (&ls, 0..) |*l, i| {
+        var buf: [32]u8 = undefined;
+        const p = try std.fmt.bufPrint(&buf, "dfly.{d}.", .{i});
+        l.* = try block(ckpt, p, c.layers + i, dense_def, fp4_w);
+    }
+    return .{
+        .layers = ls,
+        .final_norm = try expect(ckpt, "dfly.final_norm.weight", .bf16, &.{c.hidden}),
+        .mtp_fusion = .{
+            .enorm = try expect(ckpt, "dfly.mtp_fusion.enorm.weight", .bf16, &.{c.hidden}),
+            .hnorm = try expect(ckpt, "dfly.mtp_fusion.hnorm.weight", .bf16, &.{c.hidden}),
+            .eh_proj = try affine(ckpt, "dfly.mtp_fusion.", "eh_proj", 0, c.hidden, 2 * c.hidden, dense_def),
+            .gate = try expect(ckpt, "dfly.mtp_fusion.gate", .bf16, &.{c.hidden}),
+        },
+        .hc = .{
+            .hidden_norm = try expect(ckpt, "dfly.hc.hidden_norm.weight", .bf16, &.{c.hidden}),
+            .embed_norm = try expect(ckpt, "dfly.hc.embed_norm.weight", .bf16, &.{c.hidden}),
+            .gate_proj_h = try affine(ckpt, "dfly.hc.", "gate_proj_h", 0, c.hidden, c.hidden, dense_def),
+            .gate_proj_e = try affine(ckpt, "dfly.hc.", "gate_proj_e", 0, c.hidden, c.hidden, dense_def),
+            .up_proj_h = try affine(ckpt, "dfly.hc.", "up_proj_h", 0, c.hidden, c.hidden, dense_def),
+            .up_proj_e = try affine(ckpt, "dfly.hc.", "up_proj_e", 0, c.hidden, c.hidden, dense_def),
+            .down_proj = try affine(ckpt, "dfly.hc.", "down_proj", 0, c.hidden, c.hidden, dense_def),
+            .attn = .{
+                .q_in_h = try affine(ckpt, "dfly.hc.attn.", "q_in_h", 0, c.q_rank, c.hidden, dense_def),
+                .q_in_e = try affine(ckpt, "dfly.hc.attn.", "q_in_e", 0, c.q_rank, c.hidden, dense_def),
+                .q_norm = try expect(ckpt, "dfly.hc.attn.q_norm.weight", .bf16, &.{c.q_rank}),
+                .wq_b = try affine(ckpt, "dfly.hc.attn.", "wq_b", 0, c.heads * c.head_dim, c.q_rank, dense_def),
+                .kv_in_h = try affine(ckpt, "dfly.hc.attn.", "kv_in_h", 0, c.head_dim, c.hidden, dense_def),
+                .kv_in_e = try affine(ckpt, "dfly.hc.attn.", "kv_in_e", 0, c.head_dim, c.hidden, dense_def),
+                .kv_norm = try expect(ckpt, "dfly.hc.attn.kv_norm.weight", .bf16, &.{c.head_dim}),
+                .wo_a = try woA(ckpt, "dfly.hc.", dense_def),
+                .wo_b = try affine(ckpt, "dfly.hc.attn.", "wo_b", 0, c.hidden, c.o_groups * c.o_rank, dense_def),
+                .attn_sink = try expect(ckpt, "dfly.hc.attn.attn_sink", .f32, &.{c.heads}),
+                .block_sink = try expect(ckpt, "dfly.hc.attn.block_sink", .f32, &.{c.heads}),
+                .block_rel_bias = try expect(ckpt, "dfly.hc.attn.block_rel_bias", .f32, &.{ c.heads, 16 }),
+                .block_gate_bias = try expect(ckpt, "dfly.hc.attn.block_gate_bias", .f32, &.{ c.heads, 16 }),
+                .block_gate_h = try expect(ckpt, "dfly.hc.attn.block_gate_h.weight", .bf16, &.{ c.heads, c.hidden }),
+                .block_gate_e = try expect(ckpt, "dfly.hc.attn.block_gate_e.weight", .bf16, &.{ c.heads, c.hidden }),
+            },
+        },
+    };
 }

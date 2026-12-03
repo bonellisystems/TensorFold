@@ -20,7 +20,7 @@ pub const picks = c.index_topk;
 pub const split_rows = 16;
 /// Rows whose split attention partials the scratch holds side by side (several streams' windows, encoded together).
 pub const split_cap = 512;
-pub const split_chunks = (c.window + picks + 15) / 16;
+pub const split_chunks = (c.window + picks + c.dfly_block + 15) / 16;
 /// Routed slots a threadgroup of the prompt chunk's expert sort takes (v41_moe.metal's SORT_BLOCK).
 pub const sort_block = 256;
 /// Scores a prompt call's indexer holds at once (bf16), in bytes: rows are taken in slices of this many keys' worth.
@@ -105,6 +105,10 @@ pub const Cache = struct {
     logits: mtl.Buffer,
     /// With the DSpark head: each stage's window keys of the target's positions (bf16 [ring, 512] by position).
     stage_rings: ?[c.stages]mtl.Buffer = null,
+    /// With the DFly2-B6 head: last accepted token's target sparse picks at layers [28, 32, 36] (i32 [512] each)
+    /// and its final-normed target hidden state (bf16 [5120]). Zero KV rings!
+    dfly_picks: ?[c.stages]mtl.Buffer = null,
+    dfly_hidden: ?mtl.Buffer = null,
     /// Where the last call started, its rows and its first scratch row (a window's keep takes back to a prefix).
     last_start: usize = 0,
     last_rows: usize = 0,
@@ -125,6 +129,11 @@ pub const Cache = struct {
 
     /// `drafts`: the DSpark head's rings.
     pub fn initWith(gpa: std.mem.Allocator, device: mtl.Device, capacity: usize, drafts: bool) !Cache {
+        return initDraftMode(gpa, device, capacity, drafts, false);
+    }
+
+    /// `dfly2`: zero stage rings, tiny 16 KiB DFly2 picks+hidden capture buffers instead.
+    pub fn initDraftMode(gpa: std.mem.Allocator, device: mtl.Device, capacity: usize, drafts: bool, dfly2: bool) !Cache {
         var out: Cache = .{ .gpa = gpa, .memory = .{ .gpa = gpa, .device = device }, .capacity = capacity, .windows = undefined, .sources = undefined, .proj_kv = @splat(null), .proj_score = @splat(null), .logits = undefined };
         errdefer out.memory.deinit();
         out.logits = try out.memory.alloc(c.vocab * 2);
@@ -139,7 +148,16 @@ pub const Cache = struct {
         }
         try out.engram_ids.ensureTotalCapacity(gpa, capacity);
         try out.emitted.ensureTotalCapacity(gpa, capacity);
-        if (drafts) {
+        if (dfly2) {
+            var dp: [c.stages]mtl.Buffer = undefined;
+            for (&dp) |*p| {
+                p.* = try out.memory.alloc(picks * 4);
+                @memset(p.slice(i32, picks), -1);
+            }
+            out.dfly_picks = dp;
+            out.dfly_hidden = try out.memory.alloc(c.hidden * 2);
+            @memset(out.dfly_hidden.?.slice(u16, c.hidden), 0);
+        } else if (drafts) {
             var rings: [c.stages]mtl.Buffer = undefined;
             for (&rings) |*r| r.* = try out.memory.alloc(ring * c.head_dim * 2);
             out.stage_rings = rings;
@@ -257,6 +275,31 @@ pub const Scratch = struct {
     /// The expert gathers' threadgroup counts (ds_sort_scan writes them: two indirect dispatches' arguments).
     tile_counts: mtl.Buffer,
     argmax: mtl.Buffer, // each row's greatest logit's index after a forward with every row's head (~0: the host reads the row)
+    /// Target scratch capture of layers [28, 32, 36] sparse picks across decode windows (i32 [logit_rows, 512]).
+    dfly_picks_win: [c.stages]mtl.Buffer,
+    /// Draft scratch working buffers for DFly2-B6 (allocated when score_bytes == 0; empty on target scratch).
+    dfly_mtp_in: mtl.Buffer,
+    dfly_htarget: mtl.Buffer,
+    dfly_valid: mtl.Buffer,
+    dfly_h_out: mtl.Buffer,
+    dfly_h_norm: mtl.Buffer,
+    dfly_h_slots: mtl.Buffer,
+    dfly_e_norm: mtl.Buffer,
+    dfly_gate_h: mtl.Buffer,
+    dfly_gate_e: mtl.Buffer,
+    dfly_up_h: mtl.Buffer,
+    dfly_up_e: mtl.Buffer,
+    dfly_down: mtl.Buffer,
+    dfly_qin_h: mtl.Buffer,
+    dfly_qin_e: mtl.Buffer,
+    dfly_kvin_h: mtl.Buffer,
+    dfly_kvin_e: mtl.Buffer,
+    dfly_bkeys: mtl.Buffer,
+    dfly_bgate_h: mtl.Buffer,
+    dfly_bgate_e: mtl.Buffer,
+    dfly_prev_ids: mtl.Buffer,
+    dfly_slot_pos: mtl.Buffer,
+    dfly_segs: mtl.Buffer,
 
     pub fn init(gpa: std.mem.Allocator, device: mtl.Device, rows: usize) !Scratch {
         return initScored(gpa, device, rows, score_budget);
@@ -362,6 +405,31 @@ pub const Scratch = struct {
         out.parts = try m.alloc(parts_bytes);
         out.tile_counts = try m.alloc(64);
         out.argmax = try m.alloc(rows * 4);
+        const cap_rows: usize = if (score_bytes > 0) out.logit_rows else 0;
+        for (&out.dfly_picks_win) |*b| b.* = try m.alloc(cap_rows * picks * 4);
+        const df_s: usize = if (score_bytes == 0) dstreams else 0;
+        out.dfly_mtp_in = try m.alloc(df_s * 2 * c.hidden * 2);
+        out.dfly_htarget = try m.alloc(df_s * c.hidden * 2);
+        out.dfly_valid = try m.alloc(df_s * 4);
+        out.dfly_h_out = try m.alloc(df_s * c.dfly_block * c.hidden * 2);
+        out.dfly_h_norm = try m.alloc(df_s * c.dfly_block * c.hidden * 2);
+        out.dfly_h_slots = try m.alloc(df_s * c.dfly_drafts * c.hidden * 2);
+        out.dfly_e_norm = try m.alloc(df_s * c.hidden * 2);
+        out.dfly_gate_h = try m.alloc(df_s * c.dfly_drafts * c.hidden * 2);
+        out.dfly_gate_e = try m.alloc(df_s * c.hidden * 2);
+        out.dfly_up_h = try m.alloc(df_s * c.dfly_drafts * c.hidden * 2);
+        out.dfly_up_e = try m.alloc(df_s * c.hidden * 2);
+        out.dfly_down = try m.alloc(df_s * c.hidden * 2);
+        out.dfly_qin_h = try m.alloc(df_s * c.dfly_drafts * c.q_rank * 2);
+        out.dfly_qin_e = try m.alloc(df_s * c.q_rank * 2);
+        out.dfly_kvin_h = try m.alloc(df_s * c.dfly_block * c.head_dim * 2);
+        out.dfly_kvin_e = try m.alloc(df_s * c.head_dim * 2);
+        out.dfly_bkeys = try m.alloc(df_s * c.dfly_block * c.head_dim * 2);
+        out.dfly_bgate_h = try m.alloc(df_s * c.dfly_drafts * c.heads * 4);
+        out.dfly_bgate_e = try m.alloc(df_s * c.heads * 4);
+        out.dfly_prev_ids = try m.alloc(df_s * 4);
+        out.dfly_slot_pos = try m.alloc(df_s * c.dfly_block * 4);
+        out.dfly_segs = try m.alloc(if (df_s > 0) (c.stages + 1) * @import("forward.zig").max_segs * 32 else 0);
         return out;
     }
 

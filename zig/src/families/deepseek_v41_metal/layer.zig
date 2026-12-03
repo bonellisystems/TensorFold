@@ -77,6 +77,24 @@ fn attention(x: Enc, layer: usize, l: *const wts.Layer) !void {
     if (si) |k| {
         if (a.compressor) |cp| try idx.compress(x, k, ratio, cp, a.indexer.?, freq);
         if (a.indexer) |ix| try idx.index(x, k, layer, ratio, ix, freq);
+        if (m.weights.dfly2 != null) if (c.dflyTargetIndex(layer)) |di| {
+            // Capture target layer [28, 32, 36] sparse top-512 picks for DFly2-B6 (zero extra indexing!).
+            if (x.capture_last_only) {
+                var row_ids: [@import("forward.zig").max_segs]i32 = undefined;
+                for (x.segs, 0..) |g, seg_i| row_ids[seg_i] = @intCast(g.r0 + g.tokens.len - 1);
+                x.pipe("ds_dfly_save_picks");
+                x.buf(s.picks, 0, 0);
+                x.ep.*.setBytes(std.mem.sliceAsBytes(row_ids[0..x.segs.len]), 1);
+                x.buf(s.dfly_picks_win[di], 0, 2);
+                x.threads(.{ st.picks, x.segs.len, 1 }, .{ 256, 1, 1 });
+            } else if (rows <= s.logit_rows) {
+                x.pipe("ds_copy_rows");
+                x.buf(s.picks, 0, 0);
+                x.buf(s.dfly_picks_win[di], 0, 1);
+                x.args(@as(i32, st.picks * 2), 2);
+                x.threads(.{ st.picks * 2, rows, 1 }, .{ 256, 1, 1 });
+            }
+        };
     }
     try x.cut(2);
     // sparse attention over each stream's window and picks, then the output's RoPE taken back

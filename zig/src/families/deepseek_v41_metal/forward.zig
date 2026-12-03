@@ -10,6 +10,7 @@ const am = @import("m5_affine_mm.zig");
 const idx = @import("index.zig");
 const ffn = @import("moe.zig");
 const dspark = @import("draft.zig");
+const dfly2 = @import("dfly2.zig");
 const layer = @import("layer.zig");
 const kern = @import("kernels.zig");
 const ahead = @import("ahead.zig");
@@ -18,10 +19,18 @@ const Buffer = mtl.Buffer;
 /// `lasts`: each stream's last row (several prompts in one pass), stream i's logits at scratch row i.
 pub const Head = enum { last, all, none, lasts };
 
-/// One DSpark round (draft.zig).
-pub const draft = dspark.draft;
-pub const draftMany = dspark.draftMany;
 pub const DraftSeg = dspark.DraftSeg;
+
+/// One draft round: native DFly2-B6 when loaded (`TF_DS_DFLY2`), else DSpark.
+pub fn draft(m: *Model, ds: *st.Scratch, cache: *st.Cache, token: u32, at: usize, out: *[c.draft_rows]u32, n: usize) !void {
+    if (m.weights.dfly2 != null) return dfly2.draftMany(m, ds, &.{.{ .cache = cache, .token = token, .at = at, .out = out }});
+    return dspark.draft(m, ds, cache, token, at, out, n);
+}
+
+pub fn draftMany(m: *Model, ds: *st.Scratch, reqs: []const DraftSeg, n: usize) !void {
+    if (m.weights.dfly2 != null) return dfly2.draftMany(m, ds, reqs);
+    return dspark.draftMany(m, ds, reqs, n);
+}
 
 /// Per-layer outputs a check reads back (the streams after each block), or null.
 pub const Dump = struct { layers: []Buffer };
@@ -323,6 +332,7 @@ pub const Enc = struct {
     keep0: usize = 0, // a prompt pass's tail: the rows dropped since the candidate source made `keep` (its rows stay put)
     picks0: usize = 0, // and since the last index source made `picks`
     draft_head8: bool = false, // draftMany: INT8 tensor-unit LM head (lossless for target verification)
+    capture_last_only: bool = false, // DFly2 capture: save only each stream's last row of target picks (prompts/runTail)
 
     /// The view of one stream's rows: its position, its scratch rows.
     pub fn of(self: Enc, g: Seg) Enc {
@@ -1413,7 +1423,7 @@ fn runSegs(m: *Model, s: *st.Scratch, segs: []const Seg, head: Head, dump: ?Dump
     const wide_round = wide and !prompts and segs.len > 1 and segs.len >= wide_streams and rows >= wide_rows and rows >= nax_rows;
     // a wide engine's prompt chunk (a lone stream's, or several prompts' pass): a wide round's projections and experts
     const wide_chunk = wide and wide_prompts and rows >= nax_rows and (segs.len == 1 or prompts);
-    const x: Enc = .{ .ep = &e, .cbp = &cb, .m = m, .s = s, .rows = rows, .base = segs[0].cache.len, .units = rows >= nax_rows and (segs.len == 1 or prompts or wide_round), .prompts = prompts, .segs = segs, .split = (wide_round or wide_chunk) and split_depth, .few = wide_round or wide_chunk };
+    const x: Enc = .{ .ep = &e, .cbp = &cb, .m = m, .s = s, .rows = rows, .base = segs[0].cache.len, .units = rows >= nax_rows and (segs.len == 1 or prompts or wide_round), .prompts = prompts, .segs = segs, .split = (wide_round or wide_chunk) and split_depth, .few = wide_round or wide_chunk, .capture_last_only = head != .all };
     x.pipe("ds_embed");
     x.buf(s.ids, 0, 0);
     x.tensor(w.embed, 1);
@@ -1430,7 +1440,7 @@ fn runSegs(m: *Model, s: *st.Scratch, segs: []const Seg, head: Head, dump: ?Dump
         x.tensor(v.newline, 5);
         x.threads(.{ c.hidden, rows, 1 }, .{ 256, 1, 1 });
     }
-    const drafting = w.stages != null and for (segs) |g| {
+    const drafting = w.stages != null and w.dfly2 == null and for (segs) |g| {
         if (g.cache.stage_rings == null) break false;
     } else true;
     for (&w.layers, 0..) |*l, i| {
@@ -1589,6 +1599,14 @@ fn runSegs(m: *Model, s: *st.Scratch, segs: []const Seg, head: Head, dump: ?Dump
         if (head != .none) {
             const last = if (head == .last) 0 else if (head == .lasts) seg_i else g.r0 + n - 1;
             @memcpy(g.cache.logits.contents()[0 .. c.vocab * 2], (s.logits.contents() + last * c.vocab * 2)[0 .. c.vocab * 2]);
+            if (w.dfly2 != null and g.cache.dfly_hidden != null and g.cache.dfly_picks != null) {
+                const h_row = g.r0 + n - 1;
+                const p_row = if (head == .all) h_row else seg_i;
+                @memcpy(g.cache.dfly_hidden.?.contents()[0 .. c.hidden * 2], (s.normed.contents() + h_row * c.hidden * 2)[0 .. c.hidden * 2]);
+                for (0..c.stages) |di| {
+                    @memcpy(g.cache.dfly_picks.?[di].contents()[0 .. st.picks * 4], (s.dfly_picks_win[di].contents() + p_row * st.picks * 4)[0 .. st.picks * 4]);
+                }
+            }
         }
         g.cache.last_start = g.cache.len - n;
         g.cache.last_rows = n;
@@ -1628,7 +1646,7 @@ pub fn runTail(m: *Model, s: *st.Scratch, cache: *st.Cache, tokens: []const u32,
     pending_topk = 0;
     const wide_chunk = wide and wide_prompts and n0 >= nax_rows;
     var seg = [1]Seg{.{ .cache = cache, .tokens = tokens }};
-    var x: Enc = .{ .ep = &e, .cbp = &cb, .m = m, .s = s, .rows = n0, .base = end - n0, .units = n0 >= nax_rows, .segs = &seg, .split = wide_chunk and split_depth, .few = wide_chunk };
+    var x: Enc = .{ .ep = &e, .cbp = &cb, .m = m, .s = s, .rows = n0, .base = end - n0, .units = n0 >= nax_rows, .segs = &seg, .split = wide_chunk and split_depth, .few = wide_chunk, .capture_last_only = true };
     // the rows' layer inputs back from their rings
     x.pipe("ds_take_rows");
     x.buf(carry.x, 0, 0);
@@ -1644,7 +1662,7 @@ pub fn runTail(m: *Model, s: *st.Scratch, cache: *st.Cache, tokens: []const u32,
     x.args(CopyArgs{ .width = c.hc * 2, .ring = st.ring }, 3);
     x.threads(.{ c.hc * 2, n0, 1 }, .{ c.hc * 2, 1, 1 });
 
-    const drafting = w.stages != null and cache.stage_rings != null;
+    const drafting = w.stages != null and w.dfly2 == null and cache.stage_rings != null;
     const last_rows = @min(n0, st.tailRows(c.layers - 1)); // the last layer's rows: the draft head's too
     for (w.layers[st.dec_first..], st.dec_first..) |*l, i| {
         {
@@ -1714,7 +1732,15 @@ pub fn runTail(m: *Model, s: *st.Scratch, cache: *st.Cache, tokens: []const u32,
         if (cb.failure()) |why| std.log.err("deepseek_v41: a prompt pass's tail failed: {s}", .{why});
         return error.DeepseekGpuFailed;
     }
-    if (head == .last) @memcpy(cache.logits.contents()[0 .. c.vocab * 2], s.logits.contents()[0 .. c.vocab * 2]);
+    if (head == .last) {
+        @memcpy(cache.logits.contents()[0 .. c.vocab * 2], s.logits.contents()[0 .. c.vocab * 2]);
+        if (w.dfly2 != null and cache.dfly_hidden != null and cache.dfly_picks != null) {
+            @memcpy(cache.dfly_hidden.?.contents()[0 .. c.hidden * 2], (s.normed.contents() + (x.rows - 1) * c.hidden * 2)[0 .. c.hidden * 2]);
+            for (0..c.stages) |di| {
+                @memcpy(cache.dfly_picks.?[di].contents()[0 .. st.picks * 4], s.dfly_picks_win[di].contents()[0 .. st.picks * 4]);
+            }
+        }
+    }
     cache.last_start = end - x.rows;
     cache.last_rows = x.rows;
     cache.last_r0 = 0;
