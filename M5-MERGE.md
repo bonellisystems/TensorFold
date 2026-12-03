@@ -40,7 +40,14 @@ It holds three model families in one binary:
    `~1,000 ms` IOGPU preemption threshold while overlapping host `ahead.prepare` across Part A, direct `ds_pool2_chunk`
    saving only `<=2` boundary rows on prompts and all rows on speculative decode windows, bit-exact `MR=16` tiled
    `ds_hc_mix_part_tiled` + all-row `ds_hc_step` + `side_rows=1024`, `linearPair` shared `w1/w3` + `quantRows(s.normed)`
-   overlap with `ds_sort_place`, and vectorized 8-byte `frag_get_tg` in `v41_index_nax`), plus opt-in max-speed knobs
+   overlap with `ds_sort_place`, and vectorized 8-byte `frag_get_tg` in `v41_index_nax`), and Wave 7 (`c4d1d1007`:
+   NEON SIMD Engram FP8 `dequantRow` delivering `+44.1%` 4K chunk prefill, `+8.5%` 8K encoder prefill `5,545 tok/s`,
+   `+25.1%` decoder tail, and `+15.1%` 16K cold prefill `3,586 -> 4,128 tok/s`; lossless adaptive solo DSpark drafting
+   `TF_DS_LONG_AFTER=3` + opt-in `TF_DS_MULTI_LONG` / `TF_DS_MULTI_LONG_MAX`; opt-in native Metal `DFly2-B6`
+   zero-KV-cache drafter `TF_DS_DFLY2` verified `cos=0.999985` / exact 5-slot argmax parity; and opt-in native Metal
+   `R5-A@300` recurrent-depth loop adapter `TF_DS_LOOP_ADAPTER` with exact F32 `WorkspaceEntry` / `LoopCD-Hidden`,
+   per-pass isolated SWA KV rings + snapshot persistence, and split-K 8-row-batched zero-barrier-side 8-site stem LoRA
+   passing Gate 0 100% bit-exact), plus opt-in max-speed knobs
    (`TF_DS_DENSE4`, `TF_DS_ATTEND_FAST`, `TF_DS_HEAD8`, `TF_DS_HYBRID`, `TF_DS_REROUTE`, `TF_DS_MOE_PRUNE`,
    `TF_DS_MOE_PRUNE_WIDE`, `TF_DS_RELAX=tgap[,norep[,solo_only]]`, `TF_DS_DSML_EXACT`, `TF_DS_ENC_CHUNK`).
    Default `plain_guard=false` (`TF_DS_PLAIN_GUARD=1` restores it). Mixed APFS-clone pack `efp4-g4s8-h8` (GPTQ 4-bit
