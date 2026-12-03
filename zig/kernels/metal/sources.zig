@@ -359,7 +359,7 @@ pub const glm_dflash_opt = @embedFile("glm_dflash_opt.metal");
 /// row-projection and affine_mm kernels as that branch changed them.
 pub const deepseek_v41 = @embedFile("deepseek/v41.metal") ++ @embedFile("deepseek/v41_index.metal") ++
     @embedFile("deepseek/v41_attend.metal") ++ @embedFile("deepseek/v41_moe.metal") ++
-    @embedFile("deepseek/v41_dfly2.metal");
+    @embedFile("deepseek/v41_dfly2.metal") ++ @embedFile("deepseek/v41_loop.metal");
 pub const deepseek_v41_attend_nax = @embedFile("deepseek/v41_attend_nax.metal");
 pub const deepseek_v41_index_nax = @embedFile("deepseek/v41_index_nax.metal");
 pub const m5_row_projection = @embedFile("deepseek/m5_row_projection.metal");

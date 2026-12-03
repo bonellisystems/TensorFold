@@ -10,6 +10,7 @@ const Enc = fwd.Enc;
 const Buffer = mtl.Buffer;
 const row = @import("m5_row_projection.zig");
 const am = @import("m5_affine_mm.zig");
+const loop = @import("loop.zig");
 
 const RouteArgs = extern struct { experts: i32, topk: i32, scale: f32 };
 const RerouteArgs = extern struct { experts: i32, topk: i32, scale: f32, keep: i32, among: i32, rows: i32, core_only: i32 = 0, core_mink: i32 = 2 };
@@ -34,7 +35,8 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
     const rows = x.rows;
     const slots = rows * topk;
     // decode-sized: the shared expert runs beside the routed path, on the row kernels (a wide shared round's too:
-    // its rows are few for the tensor units, where the shared expert measured three times the time)
+    // its rows are few for the tensor units, where the shared expert measured three times the time).
+    // Stem LoRA overlaps cleanly inside the side path with zero extra barriers!
     const side = !x.units or (x.segs.len > 1 and !x.prompts and rows < fwd.side_rows);
     var xs = x; // the shared expert's view: never the tensor units
     xs.units = false;
@@ -54,6 +56,12 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
         x.with();
         xs.linear(mo.shared.w3, s.normed, 0, s.sh_up, 0, rows);
     }
+    if (side) if (x.lora) |lr| {
+        x.with();
+        loop.loraA(x, lr.w1, s.normed, 0, rows, c.hidden, c.moe_inter, 1);
+        x.with();
+        loop.loraA(x, lr.w3, s.normed, 1, rows, c.hidden, c.moe_inter, 1);
+    };
     x.mixNow(); // the boundary's mixes beside the router, their split beside the routing
     // a shared round re-routed (lossy, TF_DS_REROUTE): ranks first, then each row's picks against the round's core
     const reroute = fwd.reroute_keep > 0 and topk == c.topk and !x.prompts and x.segs.len > 1 and rows >= fwd.reroute_rows and experts <= 1024;
@@ -94,8 +102,15 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
         x.groups(.{ 1, 1, 1 }, .{ 256, 1, 1 });
     }
     if (side) {
-        x.with();
-        gluTo(x, rows, false, s.route_weight, s.sh_gate, s.sh_up, s.sh_act);
+        if (x.lora) |lr| {
+            x.with();
+            loop.loraBAdd(x, lr.w1, 0, s.sh_gate, rows, c.hidden, c.moe_inter, 1, x.lora_scale);
+            x.with();
+            loop.loraBAdd(x, lr.w3, 1, s.sh_up, rows, c.hidden, c.moe_inter, 1, x.lora_scale);
+        } else {
+            x.with();
+            gluTo(x, rows, false, s.route_weight, s.sh_gate, s.sh_up, s.sh_act);
+        }
     }
     x.splitNow();
     try x.cut(5);
@@ -161,6 +176,10 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
         x.buf(s.counts, 0, 1);
         x.args(sort, 2);
         x.groups(.{ blocks, 1, 1 }, .{ st.sort_block, 1, 1 });
+        if (side and x.lora != null) {
+            x.with();
+            gluTo(x, rows, false, s.route_weight, s.sh_gate, s.sh_up, s.sh_act);
+        }
         x.pipe("ds_sort_scan");
         x.buf(s.counts, 0, 0);
         x.buf(s.offs, 0, 1);
@@ -188,6 +207,10 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
         if (side and !x.split) {
             x.with();
             xs.linear(mo.shared.w2, s.sh_act, 0, s.shared, 0, rows);
+            if (x.lora) |lr| {
+                x.with();
+                loop.loraA(x, lr.w2, s.sh_act, 0, rows, c.moe_inter, c.hidden, 1);
+            }
         }
         const normed = fwd.Ref{ .buf = s.normed };
         const act = fwd.Ref{ .buf = s.act };
@@ -200,6 +223,10 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
         if (counted) {
             am.gatherGluWeightedCountedBm(e, p, if (int8) xq else normed, sums, fwd.matrixFor(mo.w1, by_code, folded), fwd.matrixFor(mo.w3, by_code, folded), offs, order, fwd.Ref{ .buf = s.wsort }, act, @intCast(slots), pk, @intCast(topk), c.swiglu_limit, fwd.Ref{ .buf = s.tile_counts }, bm_a);
         } else am.gatherGluWeightedCountedBm(e, p, if (int8) xq else normed, sums, fwd.matrixFor(mo.w1, by_code, folded), fwd.matrixFor(mo.w3, by_code, folded), offs, order, fwd.Ref{ .buf = s.wsort }, act, @intCast(slots), pk, @intCast(topk), c.swiglu_limit, null, bm_a);
+        if (side and !x.split) if (x.lora) |lr| {
+            x.with();
+            loop.loraBAdd(x, lr.w2, 0, s.shared, rows, c.moe_inter, c.hidden, 1, x.lora_scale);
+        };
         if (few > 0) {
             x.with();
             x.grouped(mo.w1, slots, s.normed, s.units, s.gate, false);
@@ -232,14 +259,26 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
     } else if ((fwd.group_experts or (mo.w1.one.fp4 and rows >= 4)) and rows > 1 and experts <= 1024 and mo.w1.one.n == mo.w3.one.n) {
         // a window's (or several streams') slots grouped by expert: the slots that share one read its weights once
         groupUnits(x, mo, s.route_pick, 0, slots, experts, fwd.group_single, 0);
+        if (side and x.lora != null) {
+            x.with();
+            gluTo(x, rows, false, s.route_weight, s.sh_gate, s.sh_up, s.sh_act);
+        }
         x.grouped(mo.w1, slots, s.normed, s.units, s.gate, false);
         x.with();
         x.grouped(mo.w3, slots, s.normed, s.units, s.up, false);
         if (side) {
             x.with();
             x.linear(mo.shared.w2, s.sh_act, 0, s.shared, 0, rows);
+            if (x.lora) |lr| {
+                x.with();
+                loop.loraA(x, lr.w2, s.sh_act, 0, rows, c.moe_inter, c.hidden, 1);
+            }
         }
         glu(x, slots, true);
+        if (side) if (x.lora) |lr| {
+            x.with();
+            loop.loraBAdd(x, lr.w2, 0, s.shared, rows, c.moe_inter, c.hidden, 1, x.lora_scale);
+        };
         x.grouped(mo.w2, slots, s.act, s.units, s.experts, true);
         if (pruned) {
             x.with();
@@ -254,20 +293,54 @@ pub fn moe(x: Enc, mo: *const wts.Moe, topk: usize, experts: usize) !void {
         x.with();
         x.indexed(mo.w3, slots, s.normed, s.route_pick, s.up);
         if (side) {
-            x.with();
-            x.linear(mo.shared.w2, s.sh_act, 0, s.shared, 0, rows);
+            if (x.lora != null) {
+                x.with();
+                gluTo(x, rows, false, s.route_weight, s.sh_gate, s.sh_up, s.sh_act);
+            } else {
+                x.with();
+                x.linear(mo.shared.w2, s.sh_act, 0, s.shared, 0, rows);
+            }
         }
         glu(x, slots, true);
+        if (side) if (x.lora) |lr| {
+            x.with();
+            x.linear(mo.shared.w2, s.sh_act, 0, s.shared, 0, rows);
+            x.with();
+            loop.loraA(x, lr.w2, s.sh_act, 0, rows, c.moe_inter, c.hidden, 1);
+        };
         x.indexed(mo.w2, slots, s.act, s.route_pick, s.experts);
+        if (side) if (x.lora) |lr| {
+            x.with();
+            loop.loraBAdd(x, lr.w2, 0, s.shared, rows, c.moe_inter, c.hidden, 1, x.lora_scale);
+        };
     }
     try x.cut(6);
     if (!side) {
         x.linearPair(mo.shared.w1, mo.shared.w3, s.normed, 0, s.gate, s.up, rows);
+        if (x.lora) |lr| {
+            x.with();
+            loop.loraA(x, lr.w1, s.normed, 0, rows, c.hidden, c.moe_inter, 1);
+            x.with();
+            loop.loraA(x, lr.w3, s.normed, 1, rows, c.hidden, c.moe_inter, 1);
+            loop.loraBAdd(x, lr.w1, 0, s.gate, rows, c.hidden, c.moe_inter, 1, x.lora_scale);
+            x.with();
+            loop.loraBAdd(x, lr.w3, 1, s.up, rows, c.hidden, c.moe_inter, 1, x.lora_scale);
+        }
         glu(x, rows, false);
         x.linear(mo.shared.w2, s.act, 0, s.shared, 0, rows);
+        if (x.lora) |lr| {
+            x.with();
+            loop.loraA(x, lr.w2, s.act, 0, rows, c.moe_inter, c.hidden, 1);
+            loop.loraBAdd(x, lr.w2, 0, s.shared, rows, c.moe_inter, c.hidden, 1, x.lora_scale);
+        }
     } else if (x.split) {
         // Wide round: run shared.w2 on tensor units (single weight read) instead of row kernels (which re-read 30x at 240 rows)
         x.linear(mo.shared.w2, s.sh_act, 0, s.shared, 0, rows);
+        if (x.lora) |lr| {
+            x.with();
+            loop.loraA(x, lr.w2, s.sh_act, 0, rows, c.moe_inter, c.hidden, 1);
+            loop.loraBAdd(x, lr.w2, 0, s.shared, rows, c.moe_inter, c.hidden, 1, x.lora_scale);
+        }
     }
     // the branch, routed rows plus the shared one, is summed where the expand that follows reads it
     fwd.pending_topk = @intCast(topk);

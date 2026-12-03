@@ -12,6 +12,7 @@ const ffn = @import("moe.zig");
 const dspark = @import("draft.zig");
 const dfly2 = @import("dfly2.zig");
 const layer = @import("layer.zig");
+const loop = @import("loop.zig");
 const kern = @import("kernels.zig");
 const ahead = @import("ahead.zig");
 const Buffer = mtl.Buffer;
@@ -333,6 +334,10 @@ pub const Enc = struct {
     picks0: usize = 0, // and since the last index source made `picks`
     draft_head8: bool = false, // draftMany: INT8 tensor-unit LM head (lossless for target verification)
     capture_last_only: bool = false, // DFly2 capture: save only each stream's last row of target picks (prompts/runTail)
+    loop_pass: usize = 0, // R5-A recurrent core pass index (0 = base SWA ring, 1.. = isolated pass SWA rings)
+    lora: ?*const loop.LayerLoRA = null, // active stem LoRA weights (core pass >= 1 or coda)
+    lora_scale: f32 = 2.0,
+    capture_dfly_picks: bool = true, // DFly2 capture: true on final core pass and coda
 
     /// The view of one stream's rows: its position, its scratch rows.
     pub fn of(self: Enc, g: Seg) Enc {
@@ -676,7 +681,7 @@ pub const Enc = struct {
     /// 3 = FUSE 1 -> s.o + group-64 fp32 s.sums (wide BF16 woA; skips ds_rope(Q), ds_rope_fp8, woA rowSums).
     pub fn woAFuseMode(self: Enc, w: wts.WoA, rows: usize) u8 {
         if (rows < nax_rows) return 0;
-        if (capture != null) return 1;
+        if (capture != null or self.lora != null) return 1;
         switch (w) {
             .bf16 => return 1,
             .affine => |x| {
@@ -915,12 +920,13 @@ pub const Enc = struct {
         } orelse kn.attend_nax_batch) orelse return false;
         if (self.segs.len == 0 or self.segs.len > max_segs or self.rows > self.s.rows) return false;
         comptime std.debug.assert(@sizeOf(AttnBatchSeg) == 32);
-        const seg_base = layer_i * max_segs;
+        const seg_slot: usize = if (self.loop_pass == 0) layer_i else c.layers + (self.loop_pass - 1) * loop.core_layers + (layer_i - loop.core_start);
+        const seg_base = seg_slot * max_segs;
         const descs = self.s.attn_segs.slice(AttnBatchSeg, seg_base + self.segs.len)[seg_base..];
         var res_ids: [max_segs * 2]mtl.objc.Id = undefined;
         var n_res: usize = 0;
         for (self.segs, 0..) |g, i| {
-            const win = g.cache.windows[layer_i];
+            const win = g.cache.windowFor(layer_i, self.loop_pass);
             const comp = if (si) |k| g.cache.sources[k].latents else win;
             descs[i] = .{
                 .ring = win.gpuAddress(),
@@ -1113,7 +1119,7 @@ pub const Enc = struct {
         var ring_ptrs: [max_segs]u64 = undefined;
         var res_ids: [max_segs]mtl.objc.Id = undefined;
         for (self.segs, 0..) |g, i| {
-            const rb = if (stage_idx) |k| g.cache.stage_rings.?[k] else g.cache.windows[layer_i];
+            const rb = if (stage_idx) |k| g.cache.stage_rings.?[k] else g.cache.windowFor(layer_i, self.loop_pass);
             ring_ptrs[i] = rb.gpuAddress();
             res_ids[i] = rb.id;
         }
@@ -1443,7 +1449,136 @@ fn runSegs(m: *Model, s: *st.Scratch, segs: []const Seg, head: Head, dump: ?Dump
     const drafting = w.stages != null and w.dfly2 == null and for (segs) |g| {
         if (g.cache.stage_rings == null) break false;
     } else true;
-    for (&w.layers, 0..) |*l, i| {
+    const loop_ptr: ?*const loop.LoopAdapter = if (carry == null) (if (m.loop_adapter) |*la| (if (la.active()) la else null) else null) else null;
+    if (loop_ptr) |la| {
+        // Prelude: layers 0..23 (stock, no LoRA)
+        for (0..loop.core_start) |i| {
+            if (i < c.draft_targets[0]) for (0..dummy_stages) |_| {
+                x.pipe("ds_stream_mean");
+                x.buf(s.x, 0, 0);
+                x.buf(s.mh, 0, 1);
+                x.args([2]i32{ 0, @intCast(c.draft_targets.len * c.hidden) }, 2);
+                x.threads(.{ c.hidden, 1, 1 }, .{ 256, 1, 1 });
+            };
+            try layer.block(x, i, &w.layers[i]);
+            if (early and i % part_layers == 0 and sent_n < sent.len) {
+                e.end();
+                m.order_at += 1;
+                cb.signalEvent(m.order.?, m.order_at);
+                cb.commit();
+                sent[sent_n] = cb;
+                sent_n += 1;
+                if (i == 0 and !ready) _ = try gatherEngram(m, s, segs, &dsts);
+                cb = m.queue.commandBuffer();
+                cb.waitForEvent(m.order.?, m.order_at);
+                e = cb.compute(.concurrent);
+            }
+            if (dump) |d| {
+                x.flush();
+                e.end();
+                cb.commit();
+                cb.wait();
+                if (cb.status() != .completed) return error.DeepseekGpuFailed;
+                @memcpy(d.layers[i].contents()[0 .. rows * c.hc * c.hidden * 2], s.x.contents()[0 .. rows * c.hc * c.hidden * 2]);
+                cb = m.queue.commandBuffer();
+                e = cb.compute(.concurrent);
+            }
+        }
+        // Materialize h_23 and ffn_pre_23 as the recurrent anchor
+        x.flush();
+        x.pipe("ds_copy_rows");
+        x.buf(s.x, 0, 0);
+        x.buf(s.loop_anchor_x.?, 0, 1);
+        x.args(@as(i32, c.hc * c.hidden), 2);
+        x.threads(.{ c.hc * c.hidden, rows, 1 }, .{ 256, 1, 1 });
+        x.with();
+        x.pipe("ds_copy_rows");
+        x.buf(s.pre[0], 0, 0);
+        x.buf(s.loop_anchor_pre.?, 0, 1);
+        x.args(@as(i32, c.hc * 2), 2);
+        x.threads(.{ c.hc * 2, rows, 1 }, .{ c.hc * 2, 1, 1 });
+
+        // Recurrent core: layers 24..35 run `la.depth` passes (pass 0 stock; pass >= 1 WorkspaceEntry + isolated SWA + core LoRA)
+        for (0..la.depth) |pass| {
+            if (pass >= 1) {
+                if (la.omega != 0.0 and pass == la.depth - 1) {
+                    x.pipe("ds_copy_rows");
+                    x.buf(s.x, 0, 0);
+                    x.buf(s.loop_prev_x.?, 0, 1);
+                    x.args(@as(i32, c.hc * c.hidden), 2);
+                    x.threads(.{ c.hc * c.hidden, rows, 1 }, .{ 256, 1, 1 });
+                }
+                loop.applyEntry(x, la.entryForPass(pass));
+                x.with();
+                x.pipe("ds_copy_rows");
+                x.buf(s.loop_anchor_pre.?, 0, 0);
+                x.buf(s.pre[0], 0, 1);
+                x.args(@as(i32, c.hc * 2), 2);
+                x.threads(.{ c.hc * 2, rows, 1 }, .{ c.hc * 2, 1, 1 });
+            }
+            for (loop.core_start..loop.core_end) |i| {
+                var xp = x;
+                xp.loop_pass = pass;
+                xp.lora = if (pass >= 1) &la.core[i - loop.core_start] else null;
+                xp.lora_scale = la.lora_scale;
+                xp.capture_dfly_picks = (pass == la.depth - 1);
+                try layer.block(xp, i, &w.layers[i]);
+                if (early and pass == 0 and i % part_layers == 0 and sent_n < sent.len) {
+                    e.end();
+                    m.order_at += 1;
+                    cb.signalEvent(m.order.?, m.order_at);
+                    cb.commit();
+                    sent[sent_n] = cb;
+                    sent_n += 1;
+                    cb = m.queue.commandBuffer();
+                    cb.waitForEvent(m.order.?, m.order_at);
+                    e = cb.compute(.concurrent);
+                }
+                if (dump) |d| if (pass == la.depth - 1) {
+                    x.flush();
+                    e.end();
+                    cb.commit();
+                    cb.wait();
+                    if (cb.status() != .completed) return error.DeepseekGpuFailed;
+                    @memcpy(d.layers[i].contents()[0 .. rows * c.hc * c.hidden * 2], s.x.contents()[0 .. rows * c.hc * c.hidden * 2]);
+                    cb = m.queue.commandBuffer();
+                    e = cb.compute(.concurrent);
+                };
+            }
+            x.flush();
+        }
+        // Optional LoopCD-Hidden contrast before coda
+        if (la.omega != 0.0) {
+            loop.applyLoopCd(x, la.omega);
+        }
+        // Coda: layers 36..39 with coda LoRA (and normal DSpark draft_targets capture on 37..39)
+        for (loop.coda_start..c.layers) |i| {
+            if (drafting) if (std.mem.indexOfScalar(usize, &c.draft_targets, i)) |t| {
+                x.flush();
+                x.pipe("ds_stream_mean");
+                x.buf(s.x, 0, 0);
+                x.buf(s.mh, 0, 1);
+                x.args([2]i32{ @intCast(t * c.hidden), @intCast(c.draft_targets.len * c.hidden) }, 2);
+                x.threads(.{ c.hidden, rows, 1 }, .{ 256, 1, 1 });
+            };
+            var xc = x;
+            xc.loop_pass = 0;
+            xc.lora = &la.coda[i - loop.coda_start];
+            xc.lora_scale = la.lora_scale;
+            xc.capture_dfly_picks = true;
+            try layer.block(xc, i, &w.layers[i]);
+            if (dump) |d| {
+                x.flush();
+                e.end();
+                cb.commit();
+                cb.wait();
+                if (cb.status() != .completed) return error.DeepseekGpuFailed;
+                @memcpy(d.layers[i].contents()[0 .. rows * c.hc * c.hidden * 2], s.x.contents()[0 .. rows * c.hc * c.hidden * 2]);
+                cb = m.queue.commandBuffer();
+                e = cb.compute(.concurrent);
+            }
+        }
+    } else for (&w.layers, 0..) |*l, i| {
         if (carry) |keep| if (i == st.dec_first) {
             // the decoder layers wait for the pass's end (`runTail`): this layer's inputs are kept by position, and its
             // compressor, the last KV source's, takes every row now (the boundary as the layer itself takes it)

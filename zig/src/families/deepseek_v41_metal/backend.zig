@@ -116,7 +116,8 @@ pub const Metal = struct {
         errdefer gpa.destroy(out);
         const max_lanes: usize = @max(@as(usize, 1), @min(options.lanes, max_streams));
         const scratch_rows = if (options.chunk >= st.max_rows) st.max_batch_rows else options.chunk;
-        out.* = .{ .gpa = gpa, .model = model, .options = options, .max_lanes = max_lanes, .scratch = try st.Scratch.init(gpa, model.device, scratch_rows), .drafts = null };
+        const loop_active = if (model.loop_adapter) |*la| la.active() else false;
+        out.* = .{ .gpa = gpa, .model = model, .options = options, .max_lanes = max_lanes, .scratch = try st.Scratch.initLoop(gpa, model.device, scratch_rows, loop_active), .drafts = null };
         errdefer out.scratch.deinit();
         if (std.c.getenv("TF_DS_GROUP")) |v| {
             fwd.group_experts = true;
@@ -160,6 +161,7 @@ pub const Metal = struct {
         if (std.c.getenv("TF_DS_NO_WIDE_PROMPTS") != null) fwd.wide_prompts = false;
         if (std.c.getenv("TF_DS_ALL_CHUNKS") != null) fwd.live_chunks = false;
         if (std.c.getenv("TF_DS_FULL_DECODER") != null) fwd.tail_decoder = false;
+        if (loop_active) fwd.tail_decoder = false;
         if (std.c.getenv("TF_DS_ENC_CHUNK")) |v| {
             const parsed = std.fmt.parseInt(usize, std.mem.span(v), 10) catch st.max_enc_rows;
             enc_chunk_rows = std.math.clamp(parsed, st.max_rows, st.max_enc_rows);
@@ -255,8 +257,12 @@ pub const Metal = struct {
         return self.model.weights.dfly2 != null;
     }
 
+    fn loopDepth(self: *const Metal) usize {
+        return if (self.model.loop_adapter) |*la| la.depth else 1;
+    }
+
     fn initCache(self: *const Metal, cap: usize) !st.Cache {
-        return st.Cache.initDraftMode(self.gpa, self.model.device, cap, self.drafts != null, self.hasDfly2());
+        return st.Cache.initFull(self.gpa, self.model.device, cap, self.drafts != null, self.hasDfly2(), self.loopDepth());
     }
 
     fn syncDflyState(self: *Metal, cache: *st.Cache, kept_len: usize) void {
@@ -2041,7 +2047,7 @@ pub const Snaps = struct {
     }
     pub fn bytes(ptr: *anyopaque, at: u32) u64 {
         const m = metal(ptr);
-        return snapshot.bytes(at, m.drafts != null and !m.hasDfly2());
+        return snapshot.bytes(at, m.drafts != null and !m.hasDfly2(), m.loopDepth() - 1);
     }
     pub fn save(ptr: *anyopaque, owner: ?*anyopaque, at: u32) anyerror!*anyopaque {
         const self = metal(ptr);

@@ -5,6 +5,7 @@ const wts = @import("weights.zig");
 const c = @import("config.zig");
 const idx = @import("index.zig");
 const ffn = @import("moe.zig");
+const loop = @import("loop.zig");
 const Enc = @import("forward.zig").Enc;
 
 const EngramArgs = extern struct { eps: f32 };
@@ -51,7 +52,16 @@ fn attention(x: Enc, layer: usize, l: *const wts.Layer) !void {
         const g = x.segs[0];
         const prev = @min(g.cache.len, c.window);
         x.with();
-        x.copyRing(g.cache.windows[layer], s.prefill_win, g.cache.len - prev, prev, st.ring, st.prefill_ring);
+        x.copyRing(g.cache.windowFor(layer, x.loop_pass), s.prefill_win, g.cache.len - prev, prev, st.ring, st.prefill_ring);
+    }
+    if (x.lora) |lr| {
+        x.with();
+        loop.loraA(x, lr.wq_a, s.normed, 0, rows, c.hidden, c.q_rank, 1);
+        x.with();
+        loop.loraA(x, lr.wkv, s.normed, 1, rows, c.hidden, c.head_dim, 1);
+        loop.loraBAdd(x, lr.wq_a, 0, s.qr, rows, c.hidden, c.q_rank, 1, x.lora_scale);
+        x.with();
+        loop.loraBAdd(x, lr.wkv, 1, s.kv, rows, c.hidden, c.head_dim, 1, x.lora_scale);
     }
     x.rms(s.qr, 0, a.q_norm, s.qr, 0, rows, c.q_rank);
     if (x.segs.len > 1 and x.segs.len <= @import("forward.zig").max_segs) {
@@ -59,16 +69,21 @@ fn attention(x: Enc, layer: usize, l: *const wts.Layer) !void {
         x.kvFinishBatch(s.kv, a.kv_norm, freq, layer, null);
     } else for (x.segs) |g| { // each stream's keys to its own ring: side by side
         x.with();
-        const win_buf = if (big_win) s.prefill_win else g.cache.windows[layer];
+        const win_buf = if (big_win) s.prefill_win else g.cache.windowFor(layer, x.loop_pass);
         x.of(g).kvFinishRing(s.kv, a.kv_norm, freq, win_buf, win_ring);
     }
     x.splitNow();
     x.linear(a.wq_b, s.qr, 0, s.q, 0, rows);
+    if (x.lora) |lr| {
+        x.with();
+        loop.loraA(x, lr.wq_b, s.qr, 0, rows, c.q_rank, c.heads * c.head_dim, 1);
+        loop.loraBAdd(x, lr.wq_b, 0, s.q, rows, c.q_rank, c.heads * c.head_dim, 1, x.lora_scale);
+    }
     if (big_win) {
         const g = x.segs[0];
         const save_n = @min(rows, c.window);
         x.with();
-        x.copyRing(s.prefill_win, g.cache.windows[layer], g.cache.len + rows - save_n, save_n, st.prefill_ring, st.ring);
+        x.copyRing(s.prefill_win, g.cache.windowFor(layer, x.loop_pass), g.cache.len + rows - save_n, save_n, st.prefill_ring, st.ring);
     }
     try x.cut(1);
 
@@ -77,7 +92,7 @@ fn attention(x: Enc, layer: usize, l: *const wts.Layer) !void {
     if (si) |k| {
         if (a.compressor) |cp| try idx.compress(x, k, ratio, cp, a.indexer.?, freq);
         if (a.indexer) |ix| try idx.index(x, k, layer, ratio, ix, freq);
-        if (m.weights.dfly2 != null) if (c.dflyTargetIndex(layer)) |di| {
+        if (m.weights.dfly2 != null and x.capture_dfly_picks) if (c.dflyTargetIndex(layer)) |di| {
             // Capture target layer [28, 32, 36] sparse top-512 picks for DFly2-B6 (zero extra indexing!).
             if (x.capture_last_only) {
                 var row_ids: [@import("forward.zig").max_segs]i32 = undefined;
@@ -111,9 +126,10 @@ fn attention(x: Enc, layer: usize, l: *const wts.Layer) !void {
         } else {
             x.rope(s.q, rows, c.heads, c.head_dim, s.pos, freq, false);
             for (x.segs, 0..) |g, i| {
-                const comp = if (si) |k| g.cache.sources[k].latents else g.cache.windows[layer];
+                const win_buf = g.cache.windowFor(layer, x.loop_pass);
+                const comp = if (si) |k| g.cache.sources[k].latents else win_buf;
                 if (i > 0) x.with();
-                x.of(g).attendTensor(s.q, g.cache.windows[layer], comp, s.picks, picks, a.sink, s.o, freq);
+                x.of(g).attendTensor(s.q, win_buf, comp, s.picks, picks, a.sink, s.o, freq);
             }
             x.rope(s.o, rows, c.heads, c.head_dim, s.pos, freq, true);
             x.fp8(s.o, rows, c.heads * c.head_dim);
@@ -121,16 +137,17 @@ fn attention(x: Enc, layer: usize, l: *const wts.Layer) !void {
     } else if (apart) {
         // several streams: their halves side by side, each stream's partials at its own scratch rows
         for (x.segs, 0..) |g, i| {
-            const comp = if (si) |k| g.cache.sources[k].latents else g.cache.windows[layer];
+            const win_buf = g.cache.windowFor(layer, x.loop_pass);
+            const comp = if (si) |k| g.cache.sources[k].latents else win_buf;
             if (i > 0) x.with();
-            x.of(g).attendSplit(s.q, g.cache.windows[layer], comp, s.picks, picks, x.of(g).attnChunks(picks, ratio, -1), -1, freq, true);
+            x.of(g).attendSplit(s.q, win_buf, comp, s.picks, picks, x.of(g).attnChunks(picks, ratio, -1), -1, freq, true);
         }
         for (x.segs, 0..) |g, i| {
             if (i > 0) x.with();
             x.of(g).attendMerge(x.of(g).attnChunks(picks, ratio, -1), a.sink, s.o, freq, true);
         }
     } else for (x.segs) |g| {
-        const win_buf = if (big_win) s.prefill_win else g.cache.windows[layer];
+        const win_buf = if (big_win) s.prefill_win else g.cache.windowFor(layer, x.loop_pass);
         const comp = if (si) |k| g.cache.sources[k].latents else win_buf; // unread without picks
         const fm: u8 = if (x.segs.len == 1) fuse_mode else 1;
         if (x.of(g).attendRing(s.q, win_buf, win_ring, comp, s.picks, picks, ratio, a.sink, s.o, -1, freq, fm)) wo_prepped = true;
@@ -138,6 +155,16 @@ fn attention(x: Enc, layer: usize, l: *const wts.Layer) !void {
     try x.cut(3);
     // the grouped low-rank output: block-diagonal wo_a, wo_b
     x.woAWith(a.wo_a, rows, wo_prepped);
+    if (x.lora) |lr| {
+        x.with();
+        loop.loraA(x, lr.wo_a, s.o, 0, rows, c.group_in, c.o_rank, c.o_groups);
+        loop.loraBAdd(x, lr.wo_a, 0, s.oa, rows, c.group_in, c.o_rank, c.o_groups, x.lora_scale);
+    }
     x.linear(a.wo_b, s.oa, 0, s.branch, 0, rows);
+    if (x.lora) |lr| {
+        x.with();
+        loop.loraA(x, lr.wo_b, s.oa, 0, rows, c.o_groups * c.o_rank, c.hidden, 1);
+        loop.loraBAdd(x, lr.wo_b, 0, s.branch, rows, c.o_groups * c.o_rank, c.hidden, 1, x.lora_scale);
+    }
     try x.cut(4);
 }

@@ -9,6 +9,7 @@ const row = @import("m5_row_projection.zig");
 const kernels = @import("kernels.zig");
 const engram = @import("engram.zig");
 const vision = @import("vision.zig");
+const loop = @import("loop.zig");
 
 pub const Model = struct {
     gpa: std.mem.Allocator,
@@ -17,6 +18,7 @@ pub const Model = struct {
     config: cfg.Config,
     checkpoint: ckpt.Checkpoint,
     dfly2_ckpt: ?ckpt.Checkpoint = null,
+    loop_adapter: ?loop.LoopAdapter = null,
     weights: weights.Weights,
     kernels: kernels.Kernels,
     engram: engram.Engram,
@@ -46,16 +48,22 @@ pub const Model = struct {
         errdefer m.checkpoint.deinit();
         m.dfly2_ckpt = null;
         errdefer if (m.dfly2_ckpt) |*dc| dc.deinit();
+        m.loop_adapter = null;
+        errdefer if (m.loop_adapter) |*la| la.deinit();
         const files = try shards.shardFiles(gpa, io, dir);
         defer shards.freeShardFiles(gpa, files);
         const dfly_dir: ?[]const u8 = if (drafts) (if (std.c.getenv("TF_DS_DFLY2")) |v| blk: {
             const s = std.mem.span(v);
             break :blk if (s.len > 0) s else null;
         } else null) else null;
+        const loop_dir: ?[]const u8 = if (std.c.getenv("TF_DS_LOOP_ADAPTER")) |v| blk: {
+            const s = std.mem.span(v);
+            break :blk if (s.len > 0) s else null;
+        } else null;
         const dfly_files: ?[][:0]u8 = if (dfly_dir) |dd| try shards.shardFiles(gpa, io, dd) else null;
         defer if (dfly_files) |df| shards.freeShardFiles(gpa, df);
         // held resident as read: ~190 GiB of untouched buffers invite the compressor, then jetsam kills the load
-        m.resident = m.device.residencySet(files.len + (if (dfly_files) |df| df.len else 0)) catch null;
+        m.resident = m.device.residencySet(files.len + (if (dfly_files) |df| df.len else 0) + (if (loop_dir != null) @as(usize, 36) else 0)) catch null;
         errdefer if (m.resident) |set| set.deinit();
         for (files) |path| {
             try m.checkpoint.addFile(m.device, path, "");
@@ -85,6 +93,9 @@ pub const Model = struct {
         if (m.dfly2_ckpt) |*dc| {
             m.weights.dfly2 = try weights.loadDFly2(dc);
             std.log.info("deepseek_v41: loaded native DFly2-B6 drafter from {s}", .{dfly_dir.?});
+        }
+        if (loop_dir) |ld| {
+            m.loop_adapter = try loop.LoopAdapter.load(gpa, io, m.device, ld, m.resident);
         }
         m.vision = try vision.load(&m.checkpoint, m.config.dense);
         const wq_b = m.weights.layers[0].attn.wq_b;
@@ -242,6 +253,7 @@ pub const Model = struct {
         m.freq_compressed.deinit();
         m.engram.deinit();
         m.kernels.deinit();
+        if (m.loop_adapter) |*la| la.deinit();
         if (m.dfly2_ckpt) |*dc| dc.deinit();
         m.checkpoint.deinit();
         m.queue.deinit();

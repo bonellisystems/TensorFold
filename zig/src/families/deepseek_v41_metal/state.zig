@@ -2,6 +2,7 @@
 const std = @import("std");
 const mtl = @import("metal");
 const c = @import("config.zig");
+const loop_mod = @import("loop.zig");
 const opts = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
 
 /// Window ring rows a layer: the 128-key window behind the longest call's rows.
@@ -109,6 +110,9 @@ pub const Cache = struct {
     /// and its final-normed target hidden state (bf16 [5120]). Zero KV rings!
     dfly_picks: ?[c.stages]mtl.Buffer = null,
     dfly_hidden: ?mtl.Buffer = null,
+    /// With R5-A recurrent loop adapter (depth > 1): isolated per-pass 128-tok SWA rings for core layers 24..35.
+    loop_extra_passes: usize = 0,
+    loop_windows: [loop_mod.max_extra_passes]?[loop_mod.core_layers]mtl.Buffer = @splat(null),
     /// Where the last call started, its rows and its first scratch row (a window's keep takes back to a prefix).
     last_start: usize = 0,
     last_rows: usize = 0,
@@ -134,10 +138,21 @@ pub const Cache = struct {
 
     /// `dfly2`: zero stage rings, tiny 16 KiB DFly2 picks+hidden capture buffers instead.
     pub fn initDraftMode(gpa: std.mem.Allocator, device: mtl.Device, capacity: usize, drafts: bool, dfly2: bool) !Cache {
+        return initFull(gpa, device, capacity, drafts, dfly2, 1);
+    }
+
+    pub fn initFull(gpa: std.mem.Allocator, device: mtl.Device, capacity: usize, drafts: bool, dfly2: bool, loop_depth: usize) !Cache {
         var out: Cache = .{ .gpa = gpa, .memory = .{ .gpa = gpa, .device = device }, .capacity = capacity, .windows = undefined, .sources = undefined, .proj_kv = @splat(null), .proj_score = @splat(null), .logits = undefined };
         errdefer out.memory.deinit();
         out.logits = try out.memory.alloc(c.vocab * 2);
         for (&out.windows) |*w| w.* = try out.memory.alloc(ring * c.head_dim * 2);
+        const extra = if (loop_depth > 1) @min(loop_depth - 1, loop_mod.max_extra_passes) else 0;
+        out.loop_extra_passes = extra;
+        for (0..extra) |p| {
+            var lw: [loop_mod.core_layers]mtl.Buffer = undefined;
+            for (&lw) |*w| w.* = try out.memory.alloc(ring * c.head_dim * 2);
+            out.loop_windows[p] = lw;
+        }
         for (&out.sources, c.kv_sources, 0..) |*s, layer, i| {
             const groups = capacity / c.ratios[layer] + 1;
             s.* = .{ .latents = try out.memory.alloc(groups * c.head_dim * 2), .keys = try out.memory.alloc(groups * c.index_dim * 2), .groups = groups };
@@ -163,6 +178,13 @@ pub const Cache = struct {
             out.stage_rings = rings;
         }
         return out;
+    }
+
+    pub fn windowFor(self: *const Cache, layer: usize, loop_pass: usize) mtl.Buffer {
+        if (loop_pass > 0 and layer >= loop_mod.core_start and layer < loop_mod.core_end) {
+            return self.loop_windows[loop_pass - 1].?[layer - loop_mod.core_start];
+        }
+        return self.windows[layer];
     }
 
     pub fn deinit(self: *Cache) void {
@@ -300,17 +322,28 @@ pub const Scratch = struct {
     dfly_prev_ids: mtl.Buffer,
     dfly_slot_pos: mtl.Buffer,
     dfly_segs: mtl.Buffer,
+    /// Recurrent loop adapter scratch buffers (allocated only when loop_active is true).
+    loop_anchor_x: ?mtl.Buffer = null,
+    loop_anchor_pre: ?mtl.Buffer = null,
+    loop_prev_x: ?mtl.Buffer = null,
+    loop_stats: ?mtl.Buffer = null,
+    loop_entry_mid: ?mtl.Buffer = null,
+    loop_lora_mid: ?mtl.Buffer = null,
 
     pub fn init(gpa: std.mem.Allocator, device: mtl.Device, rows: usize) !Scratch {
-        return initScored(gpa, device, rows, score_budget);
+        return initScored(gpa, device, rows, score_budget, false);
+    }
+
+    pub fn initLoop(gpa: std.mem.Allocator, device: mtl.Device, rows: usize, loop_active: bool) !Scratch {
+        return initScored(gpa, device, rows, score_budget, loop_active);
     }
 
     /// The draft head's scratch: its stage attention reads fixed picks, so no index scores.
     pub fn initDraft(gpa: std.mem.Allocator, device: mtl.Device, rows: usize) !Scratch {
-        return initScored(gpa, device, rows, 0);
+        return initScored(gpa, device, rows, 0, false);
     }
 
-    fn initScored(gpa: std.mem.Allocator, device: mtl.Device, rows: usize, score_bytes: usize) !Scratch {
+    fn initScored(gpa: std.mem.Allocator, device: mtl.Device, rows: usize, score_bytes: usize, loop_active: bool) !Scratch {
         var out: Scratch = undefined;
         out.memory = .{ .gpa = gpa, .device = device };
         errdefer out.memory.deinit();
@@ -385,7 +418,7 @@ pub const Scratch = struct {
             gs.* = try m.alloc(rows);
         }
         out.row_seg = try m.alloc(rows);
-        out.attn_segs = try m.alloc(c.layers * @import("forward.zig").max_segs * 32);
+        out.attn_segs = try m.alloc((c.layers + loop_mod.max_extra_passes * loop_mod.core_layers) * @import("forward.zig").max_segs * 32);
         out.engram_kv = try m.alloc(rows * (c.hc + 1) * c.hidden * 2);
         out.logits = try m.alloc(out.logit_rows * c.vocab * 2);
         out.mh = try m.alloc(rows * c.draft_targets.len * c.hidden * 2);
@@ -430,6 +463,22 @@ pub const Scratch = struct {
         out.dfly_prev_ids = try m.alloc(df_s * 4);
         out.dfly_slot_pos = try m.alloc(df_s * c.dfly_block * 4);
         out.dfly_segs = try m.alloc(if (df_s > 0) (c.stages + 1) * @import("forward.zig").max_segs * 32 else 0);
+        if (loop_active) {
+            out.loop_anchor_x = try m.alloc(rows * c.hc * c.hidden * 2);
+            out.loop_anchor_pre = try m.alloc(rows * c.hc * 4);
+            out.loop_prev_x = try m.alloc(rows * c.hc * c.hidden * 2);
+            out.loop_stats = try m.alloc(rows * c.hc * 16);
+            out.loop_entry_mid = try m.alloc(rows * c.hc * loop_mod.entry_rank * 4);
+            // 2 slots for concurrent paired LoRA (wq_a+wkv, w1+w3), sized for split-K partials.
+            out.loop_lora_mid = try m.alloc(2 * loop_mod.loraMidSlotBytes(rows));
+        } else {
+            out.loop_anchor_x = null;
+            out.loop_anchor_pre = null;
+            out.loop_prev_x = null;
+            out.loop_stats = null;
+            out.loop_entry_mid = null;
+            out.loop_lora_mid = null;
+        }
         return out;
     }
 

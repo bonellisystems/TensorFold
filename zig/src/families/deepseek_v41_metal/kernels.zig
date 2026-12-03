@@ -29,6 +29,8 @@ pub const names = [_][:0]const u8{
     "ds_dfly_attend_merge", "ds_dfly_hc_extract_slots", "ds_dfly_hc_embed_norm", "ds_dfly_hc_kv_finish",
     "ds_dfly_hc_qin_norm",  "ds_dfly_hc_swiglu",    "ds_dfly_hc_block_attn", "ds_dfly_hc_final_add",
     "ds_dfly_pick",         "ds_dfly_save_picks",
+    "ds_loop_entry_stats",  "ds_loop_entry_a",      "ds_loop_entry_out",     "ds_loop_cd",
+    "ds_lora_a",            "ds_lora_b_add",
 };
 
 /// A prompt chunk's routed experts in int8 (x a 32 columns and the codes as int8, int32 sums); set before loading.
