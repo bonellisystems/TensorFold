@@ -42,8 +42,8 @@ var conf_mode: u8 = 1;
 var long_drafts = true;
 /// Windows of copied drafts wider than the head's (TF_DS_NO_LONG_COPIES: the head's width, as before).
 var long_copies = true;
-/// The drafts a window must keep for the next pass to run seven rows (TF_DS_LONG_AFTER).
-var long_after: usize = c.draft_block - 1;
+/// The drafts a window must keep for the next pass to run seven rows (TF_DS_LONG_AFTER; measured +8% solo lossless at 2 vs 4).
+var long_after: usize = 2;
 /// TF_DS_PLOG=path: every tried draft's level, head probability and outcome, a line each (a measurement).
 var plog: ?*std.c.FILE = null;
 /// Lossy opt-in (TF_DS_RELAX=tgap[,norep[,solo_only]]): accept drafted token if target max_logit - draft_logit <= tgap
