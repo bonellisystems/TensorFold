@@ -42,10 +42,10 @@ var conf_mode: u8 = 1;
 var long_drafts = true;
 /// Windows of copied drafts wider than the head's (TF_DS_NO_LONG_COPIES: the head's width, as before).
 var long_copies = true;
-/// The drafts a window must keep for the next pass to run seven rows (TF_DS_LONG_AFTER; measured +8% solo lossless at 2 vs 4).
-var long_after: usize = 2;
-/// Multi-stream 7-row draft trigger (TF_DS_MULTI_LONG=pct, TF_DS_MULTI_LONG_MAX=streams; default 25% up to 16 streams).
-var multi_long: usize = 25;
+/// The drafts a window must keep for the next pass to run seven rows (TF_DS_LONG_AFTER; 3 = >=3 accepted drafts, +7.8% solo lossless without prose regression).
+var long_after: usize = 3;
+/// Opt-in multi-stream 7-row draft trigger (TF_DS_MULTI_LONG=pct, TF_DS_MULTI_LONG_MAX=streams; default 0=off, opt-in for homogeneous high-acceptance batches).
+var multi_long: usize = 0;
 var multi_long_max: usize = 16;
 /// TF_DS_PLOG=path: every tried draft's level, head probability and outcome, a line each (a measurement).
 var plog: ?*std.c.FILE = null;
