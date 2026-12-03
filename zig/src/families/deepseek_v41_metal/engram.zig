@@ -195,12 +195,22 @@ const e4m3_table = blk: {
 
 /// One stored row (256 e4m3 values, 8 e8m0 scales) to bf16; e4m3 times a power of two is exact in bf16.
 fn dequantRow(src: *const [c.engram_row]u8, dst: *[c.engram_dim]u16) void {
+    const V8f = @Vector(8, f32);
+    const V8u = @Vector(8, u32);
+    const V8u16 = @Vector(8, u16);
     for (0..c.engram_dim / 32) |blk| {
-        const scale: f32 = @bitCast(@as(u32, src[c.engram_dim + blk]) << 23);
-        for (0..32) |j| {
-            const i = blk * 32 + j;
-            const v: f32 = e4m3_table[src[i]] * scale;
-            dst[i] = @intCast(@as(u32, @bitCast(v)) >> 16);
+        const scale: V8f = @splat(@as(f32, @bitCast(@as(u32, src[c.engram_dim + blk]) << 23)));
+        inline for (0..4) |sub| {
+            const base = blk * 32 + sub * 8;
+            const vals: V8f = .{
+                e4m3_table[src[base + 0]], e4m3_table[src[base + 1]],
+                e4m3_table[src[base + 2]], e4m3_table[src[base + 3]],
+                e4m3_table[src[base + 4]], e4m3_table[src[base + 5]],
+                e4m3_table[src[base + 6]], e4m3_table[src[base + 7]],
+            };
+            const bits: V8u = @bitCast(vals * scale);
+            const out: V8u16 = @intCast(bits >> @as(@Vector(8, u5), @splat(16)));
+            dst[base..][0..8].* = out;
         }
     }
 }
