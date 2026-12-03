@@ -44,6 +44,9 @@ var long_drafts = true;
 var long_copies = true;
 /// The drafts a window must keep for the next pass to run seven rows (TF_DS_LONG_AFTER; measured +8% solo lossless at 2 vs 4).
 var long_after: usize = 2;
+/// Multi-stream 7-row draft trigger (TF_DS_MULTI_LONG=pct, TF_DS_MULTI_LONG_MAX=streams; default 25% up to 16 streams).
+var multi_long: usize = 25;
+var multi_long_max: usize = 16;
 /// TF_DS_PLOG=path: every tried draft's level, head probability and outcome, a line each (a measurement).
 var plog: ?*std.c.FILE = null;
 /// Lossy opt-in (TF_DS_RELAX=tgap[,norep[,solo_only]]): accept drafted token if target max_logit - draft_logit <= tgap
@@ -217,6 +220,8 @@ pub const Metal = struct {
         if (std.c.getenv("TF_DS_ATTEND_NAX_MIN")) |v| fwd.attend_nax_min = std.fmt.parseInt(usize, std.mem.span(v), 10) catch fwd.attend_nax_min;
         if (std.c.getenv("TF_DS_WIDE_DRAFT_ROWS")) |v| fwd.wide_draft_rows = std.fmt.parseInt(usize, std.mem.span(v), 10) catch fwd.wide_draft_rows;
         if (std.c.getenv("TF_DS_LONG_AFTER")) |v| long_after = std.fmt.parseInt(usize, std.mem.span(v), 10) catch long_after;
+        if (std.c.getenv("TF_DS_MULTI_LONG")) |v| multi_long = std.fmt.parseInt(usize, std.mem.span(v), 10) catch multi_long;
+        if (std.c.getenv("TF_DS_MULTI_LONG_MAX")) |v| multi_long_max = std.fmt.parseInt(usize, std.mem.span(v), 10) catch multi_long_max;
         if (std.c.getenv("TF_DS_NO_LEAN") != null) rowp.lean_pairs = false;
         if (std.c.getenv("TF_DS_HYBRID_SINGLE")) |v| fwd.hybrid_single = std.fmt.parseInt(i32, std.mem.span(v), 10) catch 0;
         if (std.c.getenv("TF_DS_SPLIT_STEP_US")) |v| fwd.step_us = std.fmt.parseFloat(f64, std.mem.span(v)) catch fwd.step_us;
@@ -1929,8 +1934,10 @@ pub const Metal = struct {
         var reqs: [max_streams]fwd.DraftSeg = undefined;
         var depths: [max_streams]usize = undefined;
         var n: usize = 0;
-        // a lone stream whose last window kept five drafts or more gets a pass of seven rows (DSpark long_drafts; DFly2 is fixed 5)
+        // a lone stream whose last window kept > long_after drafts (or multi-stream batch with >= multi_long% hitting it) gets 7 draft rows
         var each: usize = if (dfly) c.dfly_drafts else c.draft_block;
+        var long_hits: usize = 0;
+        var long_obs: usize = 0;
         for (requests) |r| {
             if (r.early or r.lanes != null or r.ranks) return error.UnsupportedDeepseekDraft;
             const cache = try self.cacheOf(r.stream);
@@ -1941,7 +1948,8 @@ pub const Metal = struct {
                 cache.len = cache.last_start + kept.len;
                 observe(cache, kept.len);
                 self.syncDflyState(cache, kept.len);
-                if (!dfly and long_drafts and conf_mode != 0 and requests.len == 1 and kept.len > long_after) each = c.draft_rows;
+                long_obs += 1;
+                if (kept.len > long_after) long_hits += 1;
             }
             if (r.depth == 0) continue;
             if (self.drafts == null) return error.DeepseekCheckpointHasNoDraftHead;
@@ -1956,6 +1964,13 @@ pub const Metal = struct {
             n += 1;
         }
         if (n == 0) return;
+        if (!dfly and long_drafts and conf_mode != 0) {
+            if (requests.len == 1) {
+                if (long_hits > 0) each = c.draft_rows;
+            } else if (multi_long > 0 and requests.len <= multi_long_max and long_obs > 0 and long_hits * 100 >= long_obs * multi_long) {
+                each = c.draft_rows;
+            }
+        }
         const t0 = now();
         defer self.stat.draft_ms += now() - t0;
         try fwd.draftMany(self.model, &self.drafts.?, reqs[0..n], each);
